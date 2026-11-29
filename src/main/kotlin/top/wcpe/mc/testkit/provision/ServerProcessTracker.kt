@@ -44,10 +44,10 @@ internal class ServerProcessTracker(
     val process: Process,
     /**
      * 真 JVM 命令行特征：用于在「包装退出且没能快照到子孙」的极端竞态下，仍能从全量进程表
-     * 认出 re-parent 的真 JVM。通常传启动命令里**能唯一标识本轮启动**的片段
-     * （如运行目录内的服务端 jar 名 `.mc-testkit-<key>-server.jar`）。
+     * 认出 re-parent 的真 JVM。**必须传本轮唯一的启动标识**（见 [ServerLauncher] 注入的
+     * 启动令牌系统属性），而不是只按节点名——否则同账号另一项目的同名后端会被误并进来误杀。
      *
-     * re-exec 后的真 JVM 命令行仍引用同一 jar / 运行目录，故按「命令行包含全部特征片段」匹配。
+     * re-exec / PTY 形态的真 JVM 命令行继承本轮启动令牌，故按「命令行包含全部特征片段」匹配。
      * 特征为空时退化：只按 pid 树快照判活（覆盖绝大多数 fork 与退出之间有窗口的真实形态）。
      */
     private val jvmCommandMarkers: List<String> = emptyList(),
@@ -67,12 +67,23 @@ internal class ServerProcessTracker(
     }
 
     /**
+     * 直接进程（包装 / 根）的 [ProcessHandle]，按 pid 解析。
+     *
+     * **不能用 [Process.toHandle]**：pty4j 的 `UnixPtyProcess` / `WinConPtyProcess` / `WinPtyProcess`
+     * 只覆盖了 `pid()`，**没有覆盖 `toHandle()`**——它继承自 JDK 基类 [Process] 的默认实现，
+     * 直接抛 [UnsupportedOperationException]。PTY 形态（serve 附加控制台）下若在构造时调
+     * `process.toHandle()`，启动即崩。按 pid 经 [ProcessHandle.of] 解析则与具体 `Process`
+     * 实现无关，各类进程（含 PTY 分配器）都能拿到句柄；进程已退出 / 实现不支持时返回 null。
+     */
+    private fun rootHandle(): ProcessHandle? = runCatching { ProcessHandle.of(process.pid()).orElse(null) }.getOrNull()
+
+    /**
      * 重扫直接进程的子孙树，把新出现的子孙并入追踪集；包装已退出时退回命令行特征扫描兜底。
      *
      * 两条发现路径互补：
      * - **pid 树**（包装活着时）：子孙还没 re-parent，[ProcessHandle.descendants] 能归属它们；
      * - **命令行特征**（包装已退、或 fork 与退出之间几乎没有窗口的极端竞态）：re-parent 的真 JVM
-     *   虽然不再算子孙，但命令行仍引用同一 jar / 运行目录，可按 [jvmCommandMarkers] 从全量进程表认回。
+     *   虽然不再算子孙，但命令行仍带本轮启动令牌，可按 [jvmCommandMarkers] 从全量进程表认回。
      *
      * 命令行匹配**带启动时刻下界**：只认不早于直接进程启动时刻出现的进程，避免把上一轮残留
      * （同一 jar 路径的旧服务端）误并进来——它们有各自的上轮追踪 / 台账负责，不归本轮。
@@ -80,7 +91,7 @@ internal class ServerProcessTracker(
     @Synchronized
     fun refresh() {
         if (process.isAlive) {
-            process.toHandle().descendants().use { stream ->
+            rootHandle()?.descendants()?.use { stream ->
                 stream.forEach { handle -> trackNew(handle) }
             }
             return
@@ -90,7 +101,7 @@ internal class ServerProcessTracker(
         // 已追踪到活子孙时，包装退出不影响判活，无需付出全表扫描代价。
         val anyAlive = tracked.entries.any { (pid, start) -> descendantAlive(pid, start) }
         if (anyAlive) return
-        val rootStart = process.toHandle().info().startInstant().map(Instant::toEpochMilli).orElse(null)
+        val rootStart = rootHandle()?.info()?.startInstant()?.map(Instant::toEpochMilli)?.orElse(null)
         ProcessHandle.allProcesses().use { stream ->
             stream.forEach { handle ->
                 if (handle.pid() == process.pid()) return@forEach

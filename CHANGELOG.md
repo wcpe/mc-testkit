@@ -8,6 +8,8 @@
 
 ### 修复
 
+- **穿透包装层的进程追踪：启用附加控制台（`attachConsole = true`）后 serve 启动即崩、且正常停服可能误停同账号另一项目的同名后端**：三个相互关联的进程生命周期缺陷。① 服务端 / 代理的判活与收尾此前按「直接子进程」口径，而 paperclip 引导件与 PTY 分配器都是「包装进程先退、真 JVM re-parent 到系统托管」的形态——直接子进程退出被误判为服务端死亡，且真 JVM 漏杀占着端口。现改为按**真 JVM 进程树**口径追踪（`provision/ServerProcessTracker`）：穿透包装层连子孙一起判活 / 收尾，包装退出后 re-parent 的真 JVM 也会被认回。② pty4j 返回的进程不提供 `toHandle()`（继承的 JDK 方法抛 `UnsupportedOperationException`），追踪器登记时直接抛异常，导致 `attachConsole = true` 的 serve 在接入控制台前失败、且常规收尾拿不到刚起的进程；现改用 `ProcessHandle.of(pid)` 解析句柄，不依赖 `Process.toHandle()`。③ 真 JVM re-parent 后、直接进程又被回收时，Linux 上已读不到它的启动时刻，全机扫描只剩「节点名前缀」这一条认领依据——同账号另一项目仍在运行的同名后端会被误当本轮进程停掉。现启动时往 JVM 命令行注入**本轮唯一的启动令牌**（`-Dmc-testkit.launch-token=<uuid>`，自包含 jar / paperclip / classpath 三种形态都注入），穿透包装层兜底认领只认持有本轮令牌的进程；缺乏归属证据的候选一律跳过，不再仅凭节点名前缀或时间范围认领。收尾完成后会把追踪表条目与令牌登记一并移除，避免复用的 Gradle daemon 长期持有已退出的进程条目。
+  回归锚点：`ServerProcessTrackerTest` 覆盖——PTY 真实进程登记 / 判活 / 收尾不抛 `UnsupportedOperationException`；包装退出但子孙真 JVM 存活时不判早夭、穿透收尾能收掉 re-parent 的子孙（负控）；「无本轮令牌的同名后端进程即便命令行相似也不得被并入、更不得被误杀」的跨项目隔离。
 - **发布失败后重跑不可能变绿：三个构件的发布与建 Release 都不幂等**：`v0.18.1` 因发布凭据失效在「发布构件」一步 401 失败，凭据修好后重跑，却先后撞上两处「不可覆盖」——根构件已在别处补发成功、`gh release create` 与已存在的 Release 撞名（`Release.tag_name already exists`）。于是**一次实际成功的补发被拖成红色**，回查发布历史会误以为 0.18.1 没发出去。现四处（根插件、`harness-core`、`bot-core`、GitHub Release）统一按「远端已有该版本则跳过」处理：Maven / npm 构件查远端是否已存在该版本，Release 先 `gh release view` 探测。已存在时只打印核对信息、不再报错，因此**修好凭据后重跑即可收敛**，不必删 Release 或改版本号重来。根构件的幂等判断复用 `VERSION`（与 tag 校验同源），路径按真实 `groupId`（`top.wcpe.mc`）拼成 `top/wcpe/mc/mc-testkit/…`——漏掉 `mc` 段会永远查到 404、静默退化成「每次都重复发布」。已存在的 Release **不重写正文**：正文由 GitHub 从 PR 自动生成，重跑时区间内 PR 没有变化，重新生成收益为零，反而会覆盖人工在网页上补的说明。
 
 ## [0.18.1] - 2026-11-25

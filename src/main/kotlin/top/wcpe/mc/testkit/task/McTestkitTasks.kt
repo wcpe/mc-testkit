@@ -1676,19 +1676,32 @@ object McTestkitTasks {
     /**
      * 为刚启动的服务端 / 代理进程建立真 JVM 追踪（幂等：同一进程重复登记复用原追踪器）。
      *
-     * [key] 是该节点的进程标识（后端 / 代理名）：启动命令里的 jar / classpath 启动器名都带
-     * `.mc-testkit-<key>-` 前缀（见 [ServerLauncher]），用它作命令行特征——包装退出且没能
-     * 快照到子孙的极端竞态下，仍能凭它从全量进程表认出 re-parent 的真 JVM（PTY 形态的子进程
-     * 正是按这条命令行起的）。
+     * 兜底认领凭据用**本轮唯一的启动令牌**（[ServerLauncher] 注入命令行的 `-Dmc-testkit.launch-token`，
+     * 见 [ServerLauncher.launchTokenOf]）：它唯一、不可伪造、随命令行进 JVM——同账号另一项目的同名
+     * 后端（命令行里同样有 `.mc-testkit-<key>-server.jar`）**没有**这个令牌，不会被误并进来误杀。
+     * 取不到令牌（非 launch 起的旧路径进程）时退化为只按 pid 树快照判活，不做全表扫描兜底——
+     * 宁可放弃兜底也不拿「节点名前缀」这种不可靠特征冒险误杀。
      */
     private fun trackServerProcess(process: Process, key: String? = null): ServerProcessTracker =
         serverTrackers.getOrPut(process) {
-            val markers = key?.let { listOf(".mc-testkit-$it-") } ?: emptyList()
+            val token = ServerLauncher.launchTokenOf(process)
+            val markers = if (token != null) listOf("-D${ServerLauncher.LAUNCH_TOKEN_PROPERTY}=$token") else emptyList()
             ServerProcessTracker(process, jvmCommandMarkers = markers)
         }
 
     /** 取某进程已登记的追踪器；未登记时现场补建（兼容直接持有 `Process` 的旧路径），并立即快照一次。 */
     private fun trackerOf(process: Process): ServerProcessTracker = trackServerProcess(process)
+
+    /**
+     * 移除某进程的追踪与启动令牌登记（进程收尾完成后调用）。
+     *
+     * 追踪表 / 令牌表都挂在插件单例上，进程收尾后若不移除，Gradle daemon 会长期持有已退出进程的
+     * 条目；令牌条目移除后，全表扫描兜底也随即失效，不会误认任何残留。
+     */
+    private fun untrackServerProcess(process: Process) {
+        serverTrackers.remove(process)
+        ServerLauncher.unregisterLaunchToken(process)
+    }
 
     private fun destroyProcessQuietly(ctx: TaskExecutionContext, process: Process) {
         try {
@@ -1701,6 +1714,8 @@ object McTestkitTasks {
             }
         } catch (ex: Exception) {
             ctx.warn("收尾机器人进程时异常（已忽略）：${ex.message}")
+        } finally {
+            untrackServerProcess(process)
         }
     }
 
@@ -2190,6 +2205,8 @@ object McTestkitTasks {
             }
         } catch (ex: Exception) {
             ctx.warn("收尾进程树时异常（已忽略）：${ex.message}")
+        } finally {
+            untrackServerProcess(process)
         }
     }
 
@@ -3102,6 +3119,9 @@ object McTestkitTasks {
             ctx.warn("收尾进程时异常（已忽略）：${ex.message}")
         } finally {
             if (pidFile.exists()) pidFile.delete()
+            // 收尾完成后移除追踪与启动令牌登记：防 Gradle daemon 长期持有已退出进程条目，
+            // 令牌失效后全表扫描兜底也不会再误认任何残留（见 untrackServerProcess）
+            untrackServerProcess(tracker.process)
         }
     }
 }

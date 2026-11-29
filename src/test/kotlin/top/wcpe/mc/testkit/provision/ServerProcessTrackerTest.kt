@@ -195,4 +195,111 @@ class ServerProcessTrackerTest {
             process.waitFor(10, TimeUnit.SECONDS)
         }
     }
+
+    // ── 红1 回归：PTY 进程 toHandle() 不受支持 ──
+
+    /**
+     * 派生一个**不带 `-D` 启动令牌**、但命令行带 `.mc-testkit-` 片段的长睡 JVM——
+     * 模拟「同账号另一项目的同名后端」：它也有 `.mc-testkit-<key>-` 命令行特征，但没有本轮令牌。
+     *
+     * 命令行里塞一个 `-Dfake.mc-testkit-s1-server.jar` 参数即可让它携带该片段（JVM 不校验未知 -D）。
+     */
+    private fun spawnCrossProjectSleeper(workDir: File): Process {
+        val source = writeSleeper(workDir)
+        val pb = ProcessBuilder(
+            currentJavaExecutable(),
+            "-Dfake=.mc-testkit-s1-server.jar",
+            source.absolutePath,
+        )
+        pb.directory(workDir)
+        pb.redirectErrorStream(true)
+        pb.redirectOutput(ProcessBuilder.Redirect.appendTo(File(workDir, "cross.log")))
+        return pb.start()
+    }
+
+    @Test
+    @DisplayName("PTY 真实进程登记追踪不得抛 UnsupportedOperationException")
+    @org.junit.jupiter.api.Timeout(40)
+    fun ptyProcessTrackingDoesNotCrashOnToHandle() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(PseudoTerminal.isAvailable(), "当前环境没有可用的 pty4j 原生后端")
+        val workDir = tempDir()
+        // 用 ServerLauncher 以 pty=true 起真实进程：服务端是 PTY 分配器的子进程。
+        // 这会触发 LaunchProbeMain（立即退出）——但我们关注的是「登记 + 判活不炸」，不关注服务端是否长活。
+        val jar = createImmediateExitJarForTracker(File(workDir, "probe.jar"))
+        val process = ServerLauncher.launch(jar = jar, runDirectory = workDir, key = "ptynode", pty = true)
+        try {
+            // 病灶断言：pty4j 的进程不覆盖 toHandle()——若追踪器误用 process.toHandle()，这里构造即抛
+            // UnsupportedOperationException。不抛即通过；再验证判活 / 收尾路径同样不依赖 toHandle()。
+            val tracker = ServerProcessTracker(process, jvmCommandMarkers = emptyList())
+            // 判活与收尾都必须能跑完（进程可能已退出或仍活着，两种都合法，只要不被 toHandle() 绊倒）
+            tracker.isServerAlive()
+            tracker.destroyTreeForcibly()
+            assertTrue(tracker.awaitTreeGone(15), "PTY 进程树收尾后应全部退出")
+        } finally {
+            process.destroyForcibly()
+            process.waitFor(10, TimeUnit.SECONDS)
+        }
+    }
+
+    // ── 红2 回归：跨项目同名后端不得被误认 / 误杀 ──
+
+    @Test
+    @DisplayName("兜底认领只信本轮令牌：无令牌的同名后端进程不得被并入")
+    fun crossProjectSameNameBackendIsNotClaimed() {
+        if (runningOnWindows()) {
+            return
+        }
+        val dir = tempDir()
+        // 本轮「服务端」：包装 fork 出带令牌的 sleeper 后退出
+        val wrapper = spawnWrapperWithToken(dir, "token-of-this-round")
+        val tracker = ServerProcessTracker(wrapper, jvmCommandMarkers = listOf("-D${ServerLauncher.LAUNCH_TOKEN_PROPERTY}=token-of-this-round"))
+        // 「另一项目的同名后端」：命令行带 `.mc-testkit-s1-` 片段但没有本轮令牌
+        val crossProject = spawnCrossProjectSleeper(dir)
+        try {
+            wrapper.waitFor(20, TimeUnit.SECONDS)
+            Thread.sleep(1500)
+            assertFalse(wrapper.isAlive, "前置条件：包装已退出")
+
+            // 触发兜底扫描：只有「带本轮令牌」的进程能被并入；无令牌的跨项目进程即便命令行相似也不得并入
+            assertTrue(tracker.isServerAlive(), "带本轮令牌的真 JVM 应被认回判活")
+            // 收尾只该杀本轮进程，绝不该碰跨项目同名后端
+            tracker.destroyTreeForcibly()
+            tracker.awaitTreeGone(15)
+
+            assertTrue(crossProject.isAlive, "跨项目同名后端（无本轮令牌）不得被误杀——它不归本轮收尾")
+        } finally {
+            tracker.destroyTreeForcibly()
+            crossProject.destroyForcibly()
+            crossProject.waitFor(10, TimeUnit.SECONDS)
+        }
+    }
+
+    /**
+     * 包装 fork 出**带指定启动令牌**的 sleeper 后退出：真 JVM 命令行带 `-Dmc-testkit.launch-token=<token>`，
+     * 与 [ServerLauncher] 注入令牌后的真实形态一致。
+     */
+    private fun spawnWrapperWithToken(workDir: File, token: String): Process {
+        val source = writeSleeper(workDir)
+        val log = File(workDir, "sleeper.log").absolutePath
+        val java = currentJavaExecutable()
+        val script = "\"$java\" \"-D${ServerLauncher.LAUNCH_TOKEN_PROPERTY}=$token\" \"${source.absolutePath}\" >\"$log\" 2>&1 & exit 0"
+        val pb = ProcessBuilder("bash", "-c", script)
+        pb.directory(workDir)
+        return pb.start()
+    }
+
+    /** 造一个会立即退出的可运行 jar（入口经 Class-Path 接上本测试模块与 kotlin-stdlib），供 PTY 启动用。 */
+    private fun createImmediateExitJarForTracker(target: File): File {
+        val entryClassRoot = File(LaunchProbeMain::class.java.protectionDomain.codeSource.location.toURI())
+        val kotlinStdlibJar = File(Unit::class.java.protectionDomain.codeSource.location.toURI())
+        val classPath = listOf(entryClassRoot, kotlinStdlibJar).joinToString(" ") { it.toURI().toString() }
+        val manifest = java.util.jar.Manifest().apply {
+            mainAttributes[java.util.jar.Attributes.Name.MANIFEST_VERSION] = "1.0"
+            mainAttributes[java.util.jar.Attributes.Name.MAIN_CLASS] = LaunchProbeMain::class.java.name
+            mainAttributes[java.util.jar.Attributes.Name.CLASS_PATH] = classPath
+        }
+        target.parentFile?.mkdirs()
+        java.util.jar.JarOutputStream(target.outputStream(), manifest).use { }
+        return target
+    }
 }

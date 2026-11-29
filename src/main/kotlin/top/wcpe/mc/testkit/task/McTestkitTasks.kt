@@ -55,6 +55,7 @@ import top.wcpe.mc.testkit.provision.ProvisionPlatform
 import top.wcpe.mc.testkit.provision.PseudoTerminal
 import top.wcpe.mc.testkit.provision.ServerJarProvisioner
 import top.wcpe.mc.testkit.provision.ServerLauncher
+import top.wcpe.mc.testkit.provision.ServerProcessTracker
 import top.wcpe.mc.testkit.provision.WaterfallModuleProvisioner
 import top.wcpe.mc.testkit.provision.backendServerArgs
 import top.wcpe.mc.testkit.provision.provisionPidFile
@@ -1072,6 +1073,8 @@ object McTestkitTasks {
             process,
             backend.port,
         )
+        // 启动即建真 JVM 追踪（包装还活着时快照子孙），供就绪门 / 收尾穿透包装层判活与收尾
+        trackServerProcess(process, backend.name)
         ctx.info("已后台启动集群后端 ${backend.name} pid=${process.pid()} 端口=${backend.port}")
         return process
     }
@@ -1123,6 +1126,8 @@ object McTestkitTasks {
             pty = pty,
         )
         recordProcessedPid(ctx, layout.proxyPidFile(proxy.name), "$LEDGER_KEY_PROXY/${proxy.name}", process, proxy.port)
+        // 启动即建真 JVM 追踪（PTY 形态下代理是分配器的子进程，包装退出≠代理退出）
+        trackServerProcess(process, proxy.name)
         ctx.info(
             "已启动集群代理 ${proxy.name} pid=${process.pid()} 监听端口=${proxy.port}" +
                 "（servers: ${clusterBackends.joinToString(",") { it.name }}）",
@@ -1475,6 +1480,8 @@ object McTestkitTasks {
             logger = { ctx.info(it) },
         )
         recordProcessedPid(ctx, layout.proxyPidFile(proxy.name), "$LEDGER_KEY_PROXY/${proxy.name}", process, proxy.port)
+        // 启动即建真 JVM 追踪（包装还活着时快照子孙），供收尾穿透包装层
+        trackServerProcess(process, proxy.name)
         ctx.info(
             "已启动压测代理 ${proxy.name} pid=${process.pid()} " +
                 "listeners=${bindings.joinToString(",") { "${it.listenPort}->${it.backendName}" }}",
@@ -1654,12 +1661,42 @@ object McTestkitTasks {
         }
     }
 
+    /**
+     * 服务端 / 代理进程的**真 JVM 追踪表**：`Process` → 其 [ServerProcessTracker]。
+     *
+     * 必须在启动时（包装还活着）就建好追踪器并持续快照子孙——否则包装（PTY 分配器 / 引导层）
+     * 一旦退出，真 JVM re-parent 到 init，事后再也归属不回来，判活与收尾都会漏掉它。
+     * 故各启动辅助函数在 [ServerLauncher.launch] 返回后立刻 [trackServerProcess] 登记，
+     * 收尾辅助函数经 [trackerOf] 取回同一追踪器，保证「判活」与「收尾」共用同一套进程树口径。
+     *
+     * 线程安全：多个场景 / serve 任务可并行起服（Gradle 并行调度），故用并发映射。
+     */
+    private val serverTrackers = java.util.concurrent.ConcurrentHashMap<Process, ServerProcessTracker>()
+
+    /**
+     * 为刚启动的服务端 / 代理进程建立真 JVM 追踪（幂等：同一进程重复登记复用原追踪器）。
+     *
+     * [key] 是该节点的进程标识（后端 / 代理名）：启动命令里的 jar / classpath 启动器名都带
+     * `.mc-testkit-<key>-` 前缀（见 [ServerLauncher]），用它作命令行特征——包装退出且没能
+     * 快照到子孙的极端竞态下，仍能凭它从全量进程表认出 re-parent 的真 JVM（PTY 形态的子进程
+     * 正是按这条命令行起的）。
+     */
+    private fun trackServerProcess(process: Process, key: String? = null): ServerProcessTracker =
+        serverTrackers.getOrPut(process) {
+            val markers = key?.let { listOf(".mc-testkit-$it-") } ?: emptyList()
+            ServerProcessTracker(process, jvmCommandMarkers = markers)
+        }
+
+    /** 取某进程已登记的追踪器；未登记时现场补建（兼容直接持有 `Process` 的旧路径），并立即快照一次。 */
+    private fun trackerOf(process: Process): ServerProcessTracker = trackServerProcess(process)
+
     private fun destroyProcessQuietly(ctx: TaskExecutionContext, process: Process) {
         try {
-            if (process.isAlive) {
-                process.destroy()
-                if (!process.waitFor(10, TimeUnit.SECONDS) && process.isAlive) {
-                    process.destroyForcibly()
+            val tracker = trackerOf(process)
+            if (tracker.isServerAlive()) {
+                tracker.destroyTree()
+                if (!tracker.awaitTreeGone(10) && tracker.isServerAlive()) {
+                    tracker.destroyTreeForcibly()
                 }
             }
         } catch (ex: Exception) {
@@ -1957,6 +1994,8 @@ object McTestkitTasks {
             process,
             backend.port,
         )
+        // 启动即建真 JVM 追踪（serve 的 PTY 附加控制台形态下，服务端是分配器的子进程）
+        trackServerProcess(process, backend.name)
         ctx.info("已起 serve 后端 ${backend.name} pid=${process.pid()} 端口=${backend.port}（桩空闲、不判定）")
         return process
     }
@@ -2128,16 +2167,30 @@ object McTestkitTasks {
         return thread
     }
 
-    /** 收尾一个进程及其后代（PTY 模式下服务端是分配器的子进程：先杀后代再杀分配器更稳）。 */
+    /** 收尾一个进程及其后代（与 [stopProcessQuietly] 同口径：收尾本就穿透包装层按真 JVM 进程树进行）。 */
     private fun stopProcessTreeQuietly(ctx: TaskExecutionContext, process: Process, pidFile: File) {
-        runCatching { process.descendants().forEach { runCatching { it.destroy() } } }
         stopProcessQuietly(ctx, process, pidFile)
+    }
+
+    /** 收尾一个进程及其后代（已持有追踪器的路径直接复用，不重复查表）。 */
+    private fun stopProcessTreeQuietly(ctx: TaskExecutionContext, tracker: ServerProcessTracker, pidFile: File) {
+        stopProcessQuietly(ctx, tracker, pidFile)
     }
 
     /** 只收尾进程树、不碰 pid 文件（shutdown hook 用；pid 文件由 finally 的收尾路径清理）。 */
     private fun destroyProcessTreeQuietly(ctx: TaskExecutionContext, process: Process) {
-        runCatching { process.descendants().forEach { runCatching { it.destroy() } } }
-        destroyProcessQuietly(ctx, process)
+        try {
+            val tracker = trackerOf(process)
+            if (tracker.isServerAlive()) {
+                // 树收尾先温和：真 JVM 有机会跑关服钩子；超时再强杀（见 destroyProcessQuietly 的升级）
+                tracker.destroyTree()
+                if (!tracker.awaitTreeGone(10) && tracker.isServerAlive()) {
+                    tracker.destroyTreeForcibly()
+                }
+            }
+        } catch (ex: Exception) {
+            ctx.warn("收尾进程树时异常（已忽略）：${ex.message}")
+        }
     }
 
     /**
@@ -2355,6 +2408,8 @@ object McTestkitTasks {
             process,
             backend.port,
         )
+        // 启动即建真 JVM 追踪（包装还活着时快照子孙），供收尾穿透包装层
+        trackServerProcess(process, backend.name)
         ctx.info("已起集群 serve 后端 ${backend.name} pid=${process.pid()} 端口=${backend.port}（桩空闲、不判定）")
         return process
     }
@@ -2441,35 +2496,41 @@ object McTestkitTasks {
         )
         val pidFile = provisionPidFile(runDir, backend.name)
         recordProcessedPid(ctx, pidFile, "$LEDGER_KEY_BACKEND/${backend.name}", process, backend.port)
+        // 穿透包装层追踪真 JVM：判活与收尾都按进程树口径，不拿「直接子进程存活」当判据。
+        // 否则包装（PTY 分配器 / 引导层）退出而真 JVM re-parent 仍在 boot 时，会被误判早夭、且真 JVM 漏杀占端口。
+        val tracker = trackServerProcess(process, backend.name)
         try {
             // 等被测后端跑完：以「桩写出结果文件」为权威完成信号（结果文件是真源，见 verify/），
             // 而非死等 JVM 退出——真实后端的依赖（数据源 / Redis 连接池等非守护线程）常使 JVM 在
             // Bukkit.shutdown 后仍不退出。结果出现后给一小段优雅自停窗口，仍不退则强杀，避免空等到超时。
+            //
+            // 活性判据是「真 JVM（进程树）是否还活着」，与 boot 是否完成解耦：包装退出但真 JVM 仍在 boot
+            // 时不判早夭，继续等结果文件直到 resultTimeoutSeconds。
             val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario))
             val deadlineMs = System.currentTimeMillis() + resultTimeoutSeconds * 1000L
-            while (process.isAlive && !resultFile.exists() && System.currentTimeMillis() < deadlineMs) {
+            while (tracker.isServerAlive() && !resultFile.exists() && System.currentTimeMillis() < deadlineMs) {
                 Thread.sleep(2000)
             }
-            if (resultFile.exists() && process.isAlive) {
-                // 结果已写出：给优雅自停窗口；到时仍活则强杀（非守护线程卡住 JVM 时不空等到超时）
-                if (!process.waitFor(BACKEND_SELF_STOP_GRACE_SECONDS, TimeUnit.SECONDS) && process.isAlive) {
+            if (resultFile.exists() && tracker.isServerAlive()) {
+                // 结果已写出：给优雅自停窗口；到时仍活则强杀整棵树（非守护线程卡住 JVM 时不空等到超时）
+                if (!tracker.awaitTreeGone(BACKEND_SELF_STOP_GRACE_SECONDS) && tracker.isServerAlive()) {
                     ctx.info(
                         "后端 ${backend.name} 结果已写出，但 JVM 未在 ${BACKEND_SELF_STOP_GRACE_SECONDS}s 内自停" +
                             "（常因依赖连接池非守护线程），强制结束，不影响结果判定。",
                     )
-                    process.destroyForcibly()
-                    process.waitFor(15, TimeUnit.SECONDS)
+                    tracker.destroyTreeForcibly()
+                    tracker.awaitTreeGone(15)
                 }
             }
             if (!resultFile.exists()) {
-                if (process.isAlive) process.destroyForcibly()
+                if (tracker.isServerAlive()) tracker.destroyTreeForcibly()
                 throw GradleException(
                     "后端 ${backend.name} 在 ${resultTimeoutSeconds}s 内未写出结果文件" +
                         "（桩可能未正常收尾 / 启动失败；场景本身要跑更久时调大 resultTimeoutSeconds）；已强制结束。",
                 )
             }
         } finally {
-            stopProcessTreeQuietly(ctx, process, pidFile)
+            stopProcessTreeQuietly(ctx, tracker, pidFile)
         }
     }
 
@@ -2521,6 +2582,8 @@ object McTestkitTasks {
         // 台账里又没有记录 —— 代理永久占着代理端口，之后每轮都以 bind failed 失败。
         // 集群与压压测的代理早已走 recordProcessedPid，这里是同一件事漏了一处。
         recordProcessedPid(ctx, layout.proxyPidFile(proxy.name), "$LEDGER_KEY_PROXY/${proxy.name}", process, proxy.port)
+        // 启动即建真 JVM 追踪（包装还活着时快照子孙），供收尾穿透包装层
+        trackServerProcess(process, proxy.name)
         ctx.info("已启动代理 ${proxy.name} pid=${process.pid()} 监听端口=${proxy.port}（转发到后端 ${backend.name}:${backend.port}）")
         return process
     }
@@ -3015,13 +3078,24 @@ object McTestkitTasks {
         )
     }
 
-    /** 温和停一个进程并删除其 pid 文件（try/finally 双保险用，吞掉收尾异常不影响主流程结论）。 */
+    /**
+     * 温和停一个进程（连同整棵真 JVM 进程树）并删除其 pid 文件（try/finally 双保险用，吞掉收尾异常不影响主流程结论）。
+     *
+     * 判活与收尾都按**真 JVM 进程树**口径（[ServerProcessTracker]）：包装（PTY 分配器 / 引导层）退出后
+     * re-parent 的真 JVM 也会被一并收掉，不会漏杀残留占端口。先温和（服务端有机会跑关服钩子），
+     * 期限内未退再强杀整棵树。
+     */
     private fun stopProcessQuietly(ctx: TaskExecutionContext, process: Process, pidFile: File) {
+        stopProcessQuietly(ctx, trackerOf(process), pidFile)
+    }
+
+    /** [stopProcessQuietly] 的追踪器形态：已持有追踪器的调用方直接复用，不重复查表。 */
+    private fun stopProcessQuietly(ctx: TaskExecutionContext, tracker: ServerProcessTracker, pidFile: File) {
         try {
-            if (process.isAlive) {
-                process.destroy()
-                if (!process.waitFor(15, TimeUnit.SECONDS) && process.isAlive) {
-                    process.destroyForcibly()
+            if (tracker.isServerAlive()) {
+                tracker.destroyTree()
+                if (!tracker.awaitTreeGone(15) && tracker.isServerAlive()) {
+                    tracker.destroyTreeForcibly()
                 }
             }
         } catch (ex: Exception) {

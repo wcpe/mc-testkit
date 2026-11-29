@@ -38,6 +38,18 @@ object McTestkitEnv {
     const val RESULT_FILE = PREFIX + "RESULT_FILE"
 
     /**
+     * console 命令通道（`E2E_CMD`）鉴权令牌；编排每构建随机生成，同时下发给服务端桩与 bot 进程。
+     * 桩侧未配置该变量时整条命令通道 fail-closed（拒绝一切命令请求）。令牌不进日志。
+     */
+    const val CMD_TOKEN = PREFIX + "CMD_TOKEN"
+
+    /**
+     * console 命令通道的许可发送者玩家名清单（逗号分隔；编排把本轮 bot 用户名下发给桩）。
+     * 第二道闸：令牌正确之外还要求发送者在清单内；清单为空串时按「无 bot 场景」处理——拒绝全部命令。
+     */
+    const val CMD_SENDERS = PREFIX + "CMD_SENDERS"
+
+    /**
      * 本后端的声明名（编排起每个后端时下发，与下发给 bot 的 [CLUSTER_BACKENDS] 同源、有序对应）。
      * 集群/压测下各后端各不相同（如 `s1` / `s2`）；消费方（被测插件或桩）据此 per-backend 派生身份——
      * 典型用法是做 `server-id` 后缀，使同组各服 server-id 不同（跨服归属/转服交接所需）。
@@ -75,6 +87,32 @@ object McTestkitEnv {
 
     /** 机器人生命周期回执文件；只用于 E2E 排障，不包含玩家、IP 或协议载荷。 */
     const val BOT_RECEIPT_FILE = PREFIX + "BOT_RECEIPT_FILE"
+
+    // ── driver 车道（通用进程驱动；编排→driver 下发，消费方自带的真客户端 / 外部进程进程读取）──
+    /** driver 应连接的服务地址（经代理时为代理地址）。 */
+    const val DRIVER_HOST = PREFIX + "DRIVER_HOST"
+
+    /** driver 应连接的服务端口（经代理时为代理端口）。 */
+    const val DRIVER_PORT = PREFIX + "DRIVER_PORT"
+
+    /** 本次执行的场景 id（与下发给桩 / bot 的 [SCENARIO] / [BOT_ACTION] 同源）。 */
+    const val DRIVER_SCENARIO = PREFIX + "DRIVER_SCENARIO"
+
+    /** driver 所连后端的声明名（与 [BACKEND_NAME] 同源）。 */
+    const val DRIVER_BACKEND_NAME = PREFIX + "DRIVER_BACKEND_NAME"
+
+    /** driver 的角色名（`driver("probe")` 声明时下发；匿名 driver 为空串）。 */
+    const val DRIVER_ROLE = PREFIX + "DRIVER_ROLE"
+
+    /** 本场景的结果目录绝对路径（driver 如需落证据文件，写这里使产物随场景归档）。 */
+    const val DRIVER_RESULTS_DIR = PREFIX + "DRIVER_RESULTS_DIR"
+
+    // ── 录屏 / 截图证据（可选降级能力；编排→driver 下发，套件内 JVM 侧读取亦可）──
+    /** 录制证据开关：`1` 表示本 driver 声明要录屏 / 截图证据（`driver { recordEvidence = true }`）。 */
+    const val RECORD = PREFIX + "RECORD"
+
+    /** 视觉证据输出目录绝对路径（编排默认指向结果目录下 `recordings/`；录屏 / 截图落这里随场景归档）。 */
+    const val RECORD_DIR = PREFIX + "RECORD_DIR"
 
     // ── 集群（集群编排）/ 压测（压测编排）──
     /** 集群场景的有序后端名（逗号分隔；编排→机器人下发，bot 据此 `/server <name>` 切换目标，集群编排）。 */

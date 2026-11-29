@@ -12,6 +12,28 @@
   回归锚点：`ServerProcessTrackerTest` 覆盖——PTY 真实进程登记 / 判活 / 收尾不抛 `UnsupportedOperationException`；包装退出但子孙真 JVM 存活时不判早夭、穿透收尾能收掉 re-parent 的子孙（负控）；「无本轮令牌的同名后端进程即便命令行相似也不得被并入、更不得被误杀」的跨项目隔离。
 - **发布失败后重跑不可能变绿：三个构件的发布与建 Release 都不幂等**：`v0.18.1` 因发布凭据失效在「发布构件」一步 401 失败，凭据修好后重跑，却先后撞上两处「不可覆盖」——根构件已在别处补发成功、`gh release create` 与已存在的 Release 撞名（`Release.tag_name already exists`）。于是**一次实际成功的补发被拖成红色**，回查发布历史会误以为 0.18.1 没发出去。现四处（根插件、`harness-core`、`bot-core`、GitHub Release）统一按「远端已有该版本则跳过」处理：Maven / npm 构件查远端是否已存在该版本，Release 先 `gh release view` 探测。已存在时只打印核对信息、不再报错，因此**修好凭据后重跑即可收敛**，不必删 Release 或改版本号重来。根构件的幂等判断复用 `VERSION`（与 tag 校验同源），路径按真实 `groupId`（`top.wcpe.mc`）拼成 `top/wcpe/mc/mc-testkit/…`——漏掉 `mc` 段会永远查到 404、静默退化成「每次都重复发布」。已存在的 Release **不重写正文**：正文由 GitHub 从 PR 自动生成，重跑时区间内 PR 没有变化，重新生成收益为零，反而会覆盖人工在网页上补的说明。
 
+## [0.20.0] - 2026-11-26
+
+### 新增
+
+- **`fail(message, facts)` 重载：FAIL 结果支持明细键字段，与 `pass(message, facts)` 对齐**：此前桩判 FAIL 只能写一句话，磁盘结果键的明细全挤进 message；现 `ResultWriter` / `HarnessPlugin` / `Outcome` 三处各加 `fail` 的 `Map<String, String>` 重载，明细键与 PASS 同口径写入结果文件（`fail` 键逐个落盘、键名同样做合法性校验）。纯加性变更：旧 `fail(message)` 行为不变，消费方既有场景零改动。
+
+### 安全
+
+- **console 命令通道（`E2E_CMD`）补上鉴权——此前任何入服玩家发一条插件消息即得 console 全权**（offline serve / 手测模式下是真漏洞）：协议升 v2 `E2E_CMD:<token>:<id>:<command>`，双闸校验——①通道令牌：编排每构建用 SecureRandom 生成，经 `MC_TESTKIT_E2E_CMD_TOKEN` 同时下发给后端桩与 bot 进程 env，桩侧未配置或请求令牌不符即拒绝（fail-closed，不设 legacy 旁路）；②发送者名单：`MC_TESTKIT_E2E_CMD_SENDERS`（逗号分隔，编排下发本轮 bot 用户名）不在名单内的发送者同样拒绝，名单为空串时按「无 bot 场景」拒绝一切请求。令牌不进日志、不进回执。bot 侧 `sendCommandPayload` 默认读 `MC_TESTKIT_E2E_CMD_TOKEN`（可显式传第 4 参），缺失时在发送前中文报错而不是等超时。**破坏性**：v1 帧 `E2E_CMD:<id>:<command>` 不再受理——`@wcpe/mc-testkit-bot` 与 `harness-core` 须同版本配套使用（本版配对为 harness-core **0.4.0** + bot **0.3.0**，旧 bot 发 v1 帧一律被拒）。
+
+## [0.20.1] - 2026-11-27
+
+### 修复
+
+- **输出泵读侧 IOException 不再误判构建失败，且豁免范围收窄到 read 本身**：收尾杀进程时 Java 进程流关闭竞态必然抛 Stream closed，此前被外层 catch 当输出故障判败；现 read 处就地豁免视为预期终结。写侧与截断回调抛出的 IOException 不再被同一 catch 掩盖，如实判败。
+
+## [0.19.0] - 2026-11-25
+
+### 新增
+
+- **driver 车道：通用进程驱动 DSL（`scenario { driver { } }`），编排像管 bot 一样管真客户端 / 外部驱动进程**：`DriverSpec` 声明消费方自带的任意可执行命令——`command`（必填）+ `args(...)` + `env(name, value)` + `workDir`（相对工程根）+ `killTimeoutSeconds`（默认 15）。calcite 真客户端、自研压测器、外部探针不再需要消费方自己写 Gradle 任务拉进程并自管生命周期。生命周期语义按 A 方案实证口径定死：场景结束（PASS / FAIL / 中断）必收尾——温和 destroy、限时未退升级强杀，杀不净由进程监管判本次执行不可信；「完成即退出」（真客户端观测端口由开转关后退 0）由 driver 自己兑现，判定权仍在结果文件。新增任务 `launch<Key>Driver`（在服务端就绪门之前拉起，driver 自行重试等端口开放）与聚合 `e2e<Key>WithDriver`；产物同 bot 口径——`driver-<key>.log` / `driver-<key>.pid`（带启动时刻）落结果目录、台账登记 `driver/<key>` 供 `stopE2eProcesses` 跨轮收尾、输出经同一输出预算计限额。契约 env 新增 `…DRIVER_HOST` / `…DRIVER_PORT` / `…DRIVER_SCENARIO` / `…DRIVER_BACKEND_NAME` / `…DRIVER_ROLE` / `…DRIVER_RESULTS_DIR`，业务 env 原样透传。多 driver 用具名 `driver("<角色>") { }`（角色名须唯一），driver 与 bot 可同时声明、独立起名独立收尾。当前只支持直连单后端场景：经代理 / 集群 / 压测声明 driver 在配置期中文报错（另行扩展，不静默忽略）；`command` 空白、`killTimeoutSeconds <= 0`、角色名重复同样配置期中文报错。`argsFromFile(path)` 支持从构建期冻结的启动模板读参数（每行一个参数，读在拉起时刻）；`launchAfterReady = true` 声明分阶段拉起——该 driver 不在就绪前起跑，改由 verify 在后端端口可连后体内拉起（LAN Host→Join 类先等上游信号再放下游的拓扑；应用级就绪回执仍由 driver 脚本自重试）。`recordEvidence = true` 声明录屏 / 截图证据：注入 `…RECORD=1` + `…RECORD_DIR`（默认 `<结果目录>/recordings/`），driver 用自己的捕获能力落证据（calcite 走自身截图、服务端侧走 ffmpeg 屏幕捕获），JVM 套件可读 harness-core 新 `McTestkitRecorder`（`available()`/`screenshot`/`start`+`stop`）；可选降级是硬规则——ffmpeg 缺失、无显示环境或未声明时只告警返回 null，测试照常 PASS、永不改判定，无头环境正确跑。契约见 `docs/API.md` §3.1 / §3.2 / §3.3；校验回归锚点 `DriverValidationTest`、降级锚点 `McTestkitRecorderTest`。
+
 ## [0.18.1] - 2026-11-25
 
 ### 修复

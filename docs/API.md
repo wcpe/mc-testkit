@@ -89,6 +89,20 @@ mcTestkit {
         backends("s1", "s2"); via = "wf"
         bot { username = "P"; action = "cross-server"; count = 8 }   // 复制 8 份：username P1..P8、BOT_INDEX 1..8，各自经代理 /server 切
     }
+    // driver 车道（通用进程驱动）：消费方自带的任意命令（calcite 真客户端 / 外部驱动），
+    // 编排像管 bot 一样管它的生命周期——按场景起、场景结束必杀净
+    scenario("calcite-pilot") {
+        backend = "s1"
+        driver {
+            command = "node"
+            // workDir 已是 calcite：脚本路径相对它写，端口用后端 s1 实际监听的 25565
+            args("join.mjs", "127.0.0.1", "25565", "CalcitePilot", "../build/calcite/evidence.json")
+            workDir = "calcite"             // 相对工程根；缺省 = 工程根
+            env("CALCITE_MC_VERSION", "1.20.1")
+            killTimeoutSeconds = 15         // 温和收尾上限，超时升级强杀（默认 15）
+        }
+        // 多 driver：driver("probe") { command = "java"; args(...) } —— 多 driver 时各自须唯一角色名
+    }
     // 持久手测（serve，FR-17，ADR-0011）·**新增第 5 个顶层块**：起拓扑挂住供真人客户端手测，不跑 bot、不判定
     serve("dev") {
         backend = "s1"            // 起哪个后端（null=默认/单后端）
@@ -170,6 +184,17 @@ scenario("batch-admin") {
 > **持久手测 serve（FR-17，ADR-0011）经新增第 5 个顶层块** `serve("name") { backend = …; via = … }` 引入：声明「把后端（+ 可选经代理）拉起并**挂住**供真人客户端手测」。这是 DSL 由「四块」演进为「五块」的**加法、非破坏**变更（既有声明不受影响，按 SemVer minor；不改既有四块语义）。与 `scenario` 区别：serve **不跑 bot、不判 PASS/FAIL**，只起服并阻塞到手动停。`backend` 省略=默认/单后端，`via` 省略=直连（设了 `via` 则该代理须 `routesTo` 目标后端，配置期校验）。声明 `backends(...)`（与 `backend` 互斥、须配 `via`）即**集群 serve**（FR-18）：N 后端 + 代理整套挂起，真人经代理 `/server` 切服手测（复用 FR-10 集群编排）。可选 `bot { }` / `bot("角色") { }`（FR-19，多 bot 规则同 FR-16）：serve 起声明的 bot 把环境驱到某状态、**不判定**，挂住「人机混场」让真人同时连入——bot 应是**自驱** action（serve 桩空闲、不发 `E2E_READY`，勿复用等桩 ready 的场景 action）。
 
 > 经 **Velocity 代理**走 modern forwarding（代理 `velocity.toml` + 后端 `paper-global proxies.velocity`，共享 forwarding secret，见 ADR-0010）：支持单后端经代理 / 集群 `/server` 切换 / 崩溃接管 fallback；**不支持压测钉服**（Velocity 单端口无「一端口对一后端」，`stress + via=velocity` 配置期中文报错）。Velocity 用自有版本号（env `…VELOCITY_VERSION` 缺省 `3.5.1`，即受控的最新 3.x，非后端 MC 版本）；Waterfall/BungeeCord 经代理写 `config.yml`、Velocity 写 `velocity.toml` + `forwarding.secret`。
+
+**driver 车道（通用进程驱动，`scenario { driver { } }`，加法扩展）**：`DriverSpec` 声明消费方自带的任意可执行命令——`command`（必填）+ `args(...)` + `argsFromFile(path)`（每行一个参数，空行与 `#` 注释忽略；读在拉起时刻，供消费方构建期冻结的启动模板）+ `env(name, value)` + `workDir`（相对工程根，缺省工程根）+ `killTimeoutSeconds`（默认 15）+ `launchAfterReady`（默认 false；true 时该 driver 不在 `launch<Key>Driver` 里起，改由 verify 在后端端口就绪后体内拉起，用于 LAN Host→Join 等分阶段拓扑——编排只保证后起于端口开放，应用级就绪回执仍由 driver 脚本自重试）+ `recordEvidence`（默认 false；true 注入 `…RECORD=1` + `…RECORD_DIR`，见「录屏 / 截图证据」）。calcite 真客户端、自研压测器、外部探针都走这条车道，替代消费方自己写 Gradle 任务拉进程（A 方案）。编排像管 bot 一样管它的生命周期：
+
+- **启动**：`launch<Key>Driver` 任务在 prepare 之后、服务端就绪门**之前**拉起（先于 verify 起服——真客户端 / 外部驱动自行重试等端口开放，与 A 方案实证的时序一致）；聚合任务 `e2e<Key>WithDriver` = launch + verify。
+- **收尾（不议价）**：场景结束（PASS / FAIL / 中断）必收尾——先温和 `destroy`，`killTimeoutSeconds` 内未退升级 `destroyForcibly`；杀不净由进程监管把本次执行判不可信（即便结果文件写的是 PASS）。中途某个 driver 起失败时，已起的先收掉再抛错，不留残留。
+- **「完成即退出」由 driver 自己兑现**：真客户端类驱动观测「端口由开转关」后退 0 即为完成退出（A 方案实证语义，端口语义在 driver 脚本侧，框架不解析协议）；driver 提前退出只记日志，判定权仍在结果文件。
+- **产物同 bot 口径**：`driver-<key>.log` / `driver-<key>.pid`（pid 带启动时刻）落结果目录，台账登记 `driver/<key>`，跨轮残留由 `stopE2eProcesses` 按台账核对身份后收尾；输出经同一输出预算计限额。
+- **契约 env**（下发给 driver，见 §3.3）：`…DRIVER_HOST` / `…DRIVER_PORT` / `…DRIVER_SCENARIO` / `…DRIVER_BACKEND_NAME` / `…DRIVER_ROLE` / `…DRIVER_RESULTS_DIR`；业务 env 经 `env(name, value)` 原样透传。
+- **录屏 / 截图证据（可选降级，永不改判定）**：`driver { recordEvidence = true }` 注入 `…RECORD=1` 与 `…RECORD_DIR`（默认 `<结果目录>/recordings/`）。driver 用自己的捕获能力落证据——calcite 真客户端截图走 calcite 自身能力；JVM 侧套件（harness-core 消费方、外部 JVM 驱动）可调 `McTestkitRecorder`：`available()` 探测、`screenshot(name)` 截一帧、`start(name)`/`Recording.stop()` 录一段 mp4，服务端侧走 ffmpeg 屏幕捕获（Linux x11grab 须 DISPLAY、Windows gdigrab、macOS avfoundation）。**降级硬规则**：ffmpeg 缺失、无显示环境、未声明录制或开录失败时全部只打中文告警并返回 null——测试照常 PASS，只是没有人工验收的截图 / 视频证据，无头环境必须正确跑。
+- **范围**：当前只支持**直连单后端**场景；经代理 / 集群 / 压测声明 driver 在配置期中文报错（另行扩展，不静默忽略）。`command` 空白、`killTimeoutSeconds <= 0`、多 driver 角色名重复同样配置期中文报错。
+- driver 与 bot 可同时声明（bot 连真服驱动游戏内行为，driver 跑场景外进程），两者独立起名、独立收尾。
 
 **机器人目录定位（Gradle 属性，非 DSL 块）**：消费方照抄 `template/bot` 到其项目；编排经 Gradle 属性 `mcTestkit.botDir` 定位（缺省相对**根工程**的 `e2e-bot`，入口脚本固定 `<botDir>/src/connectAndWait.js`）。目录命名不同的用 `-PmcTestkit.botDir=<目录>` 覆盖（相对路径相对根工程解析，绝对路径直接采用），保证可移植、不写死本机绝对路径。这是 FR-04 唯一新增可配项，刻意走 Gradle 属性而非新增 DSL 顶层块（保持 §3.1 冻结形态不变）。
 
@@ -260,6 +285,8 @@ dependencies {
 | `e2e<Key>Via<Proxy>` | 经对应代理跑某场景 |
 | `launch<Key>Bot` | 启动该场景的 mineflayer 机器人 |
 | `e2e<Key>WithBot` | 一键「启动机器人 + 验证」 |
+| `launch<Key>Driver` | 启动该场景的进程驱动（driver 车道：`scenario { driver { } }` 声明时注册；声明多 driver 时起多个进程） |
+| `e2e<Key>WithDriver` | 一键「启动进程驱动 + 验证」（driver 车道） |
 | `npmInstallE2eBot` | 安装机器人 mineflayer 依赖（固定名） |
 | `syncE2eRuntimeCache` | 运行库/下载缓存回写到持久缓存（固定名）。**由各终态任务（`e2e<Key>` / `e2e<Key>Via<Proxy>` / `e2e<Key>Cluster` / `e2e<Key>Stress` / `serve<Key>`）经 `finalizedBy` 自动执行**，通常无需手工调用；按后端分别回写 `server-base/<backendName>/` |
 | `purgeE2eRuntimeCache` | 清空持久缓存（固定名） |
@@ -341,12 +368,13 @@ dependencies {
 用于覆盖默认值、提供 jar / 模板路径、调节规模与超时（须可移植、不写死本机绝对路径）。前缀固定 `MC_TESTKIT_E2E_`（ADR-0006，本期不做 DSL 可配）。已冻结的核心名（**全集随 FR-02/04/06 补全，前缀与风格不变**）：
 
 - 服务端/模板：`…MINECRAFT_VERSION`、`…SERVER_TEMPLATE_DIR`、`…PLUGIN_UNDER_TEST_JAR`、`…PAPER_JAR`/`…FOLIA_JAR`/`…SPIGOT_JAR`（后端 jar 覆盖，离线/CI 逃生口）。其中旧全局 `…SERVER_TEMPLATE_DIR` 的相对值按 JVM / Gradle 当前工作目录解析；新增节点 `templateDirectory(envOrPath)` 的相对值才按应用项目 `Project.projectDir` 解析。
-- 桩↔编排交接（编排起后端时下发，桩据此判定）：`…SCENARIO`（本次场景 id = **DSL 场景名原样下发**，桩据此选场景；故 DSL 场景名须与桩 `ScenarioName` id、机器人 `action` 用**同一个 kebab-case id**、三处一致，否则桩无法匹配场景而判失败）、`…RESULT_FILE`（结果文件**绝对路径** = verify 读取处，桩写到这里二者对齐）、`…BACKEND_NAME`（**本后端的声明名**，编排起**每个**后端时下发，与 `…CLUSTER_BACKENDS` 同源、有序对应；集群/压测下各服各不相同，消费方据此 per-backend 派生身份——典型用法是拼不同 `server-id` 后缀。编排只「告诉每个后端它是谁」，不规定怎么用，见 FR-12）。
+- 桩↔编排交接（编排起后端时下发，桩据此判定）：`…SCENARIO`（本次场景 id = **DSL 场景名原样下发**，桩据此选场景；故 DSL 场景名须与桩 `ScenarioName` id、机器人 `action` 用**同一个 kebab-case id**、三处一致，否则桩无法匹配场景而判失败）、`…RESULT_FILE`（结果文件**绝对路径** = verify 读取处，桩写到这里二者对齐）、`…CMD_TOKEN`（console 命令通道令牌，每构建随机生成；桩未配置时通道 fail-closed，见 §3.4.1）、`…CMD_SENDERS`（命令通道许可发送者名单，逗号分隔的 bot 用户名）、`…BACKEND_NAME`（**本后端的声明名**，编排起**每个**后端时下发，与 `…CLUSTER_BACKENDS` 同源、有序对应；集群/压测下各服各不相同，消费方据此 per-backend 派生身份——典型用法是拼不同 `server-id` 后缀。编排只「告诉每个后端它是谁」，不规定怎么用，见 FR-12）。
 - **持久手测保留场景 id**（FR-17，ADR-0011）：serve 起后端时经 `…SCENARIO` 下发保留 id `__mc_testkit_serve__`（契约常量 `McTestkitContract.SERVE_SCENARIO_ID`），告诉桩**空闲**（不驱动 / 不判定 / 不关服）；`template/harness` 据此空闲（未同步新模板的老桩遇此未知 id 在 `onEnable` 抛错被禁用、服务端照常挂起，对任何桩都安全）。serve **不下发** `…RESULT_FILE`（不判定）。此 id 用双下划线前后缀与消费方 kebab-case 业务场景名划清边界。
 - 代理（jar/版本/端口）：`…WATERFALL_JAR`/`…WATERFALL_VERSION`、`…VELOCITY_JAR`/`…VELOCITY_VERSION`、`…BUNGEECORD_JAR`/`…BUNGEECORD_VERSION`、`…PROXY_PORT`、`…PROXY_BASE_PORT`。
 - 节点 Java（FR-22）：`MC_TESTKIT_JAVA_HOME_<主版本>`，如 `MC_TESTKIT_JAVA_HOME_25`。显式声明的 proxy `javaVersion` 缺失时启动前中文失败；backend 继续沿用 MC 版本段选择并可通过 `jvmArg`/`javaAgent` 注入诊断参数。
 - 机器人：`…BOT_ACTION`（场景 action / 场景 id，机器人内核据此分发）、`…BOT_HOST`/`…BOT_PORT`/`…BOT_USERNAME`/`…BOT_AUTH`/`…BOT_VERSION`、`…BOT_CONNECT_TIMEOUT_MS`/`…BOT_RETRY_DELAY_MS`/`…BOT_READY_TIMEOUT_MS`、`…BOT_RECEIPT_FILE`（机器人**就绪回执文件**的绝对路径，位于结果目录 `bot-<key>.receipt.jsonl`；机器人就绪/超时状态落此文件，供编排判机器人是否入服，属框架 ↔ 机器人契约，消费方一般不需改动）。
 - 集群（FR-10）：`…CLUSTER_BACKENDS`（集群场景的**有序后端名**，逗号分隔；编排起 bot 时下发，bot 据此经代理 `/server <name>` 逐个切换到后续后端）。
+- driver 车道：`…DRIVER_HOST`/`…DRIVER_PORT`（连接目标，经代理时为代理地址）、`…DRIVER_SCENARIO`（本次场景 id，与桩 / bot 同源）、`…DRIVER_BACKEND_NAME`（所连后端声明名）、`…DRIVER_ROLE`（`driver("<角色>")` 的角色名，匿名 driver 为空串）、`…DRIVER_RESULTS_DIR`（结果目录绝对路径——driver 要落证据文件就写这里，随场景归档）；`driver { env(name, value) }` 声明的业务 env 原样透传（契约项在先，业务项可覆盖同名片段）。`driver { recordEvidence = true }` 额外注入 `…RECORD=1` 与 `…RECORD_DIR`（视觉证据输出目录，默认 `<结果目录>/recordings/`；见 §3.2 driver 车道「录屏 / 截图证据」）。
 - 压测（FR-11）：`…STRESS_DURATION_SECONDS`（施压秒数，编排→bot 与桩）、`…BOT_INDEX`（每 bot 进程序号；FR-16 同质批量复制亦复用）、`…STRESS_RANDOM_SEED`（共享随机种子；bot 用 `seed xor botIndex` 播种 RNG 使各 bot 可复现且互异）。规模（服数 / 每服 bot 数）由 DSL `backends(...)` + `stress { botsPerServer }` 表达，不走 env。经代理时机器人协议版本仍由编排固定为后端版本（环境契约，FR-05）。
 - 单场景多 bot（FR-16）：**不新增 env**，复用 `…BOT_USERNAME`（多进程时编排强制下发**唯一**名，盖过消费方单值 override）、`…BOT_ACTION`（各 bot 各自的分发动作）、`…BOT_INDEX`（同质 `count = N` 复制时下发 1..N，桩据此按 index 聚合）；集群下每个 bot 仍各自收到 `…CLUSTER_BACKENDS` 以经代理 `/server` 切换。规模（份数 / 角色）由 DSL `bot { count }` + 多个 `bot("角色")` 表达，不走 env（ADR-0009）。
 - 机器人协议版本（`…BOT_VERSION`）经代理时由编排自动固定为后端版本（环境契约，FR-05）。
@@ -366,7 +394,7 @@ dependencies {
 - `E2E_ASSERT:<name>`：机器人触发一条**服务端断言**（桩据结果自行写 PASS/FAIL 并关服）。
 - `E2E_ASSERT_DONE:<name>:<outcome>`：桩回报断言已执行完毕（仅回执用，不替代结果文件）。
 - `E2E_PROBE_RESULT:<name>:<text>`：桩回报一条**取证**的只读结果——**不写结果文件、不关服**，判定权留在机器人/编排侧。
-- `E2E_CMD:<id>:<command>` / `E2E_CMD_DONE:<id>:<PASS|FAIL>:<output>`：console 命令通道（FR-30，见 §3.4.1）。
+- `E2E_CMD:<token>:<id>:<command>` / `E2E_CMD_DONE:<id>:<PASS|FAIL>:<output>`：console 命令通道（FR-30，见 §3.4.1；v2 带鉴权令牌）。
 
 > 以上 8 条为**冻结的框架核心协议**。集群 / 崩溃接管等场景的桩↔bot 还可约定**场景特定标记**——如 `template/harness` 里 bot 到达 / 落到目标后端后发的「到达确认」标记 `E2E_CLUSTER_ARRIVED`，及崩溃接管（FR-15）示例里 bot 触发默认后端模拟宕机的 `E2E_TRIGGER_CRASH`（桩收到即 `Runtime.halt`）——均属 template / 消费方约定、**不进**冻结协议；真实跨服一致性 / 接管判定由消费方桩按业务替换。
 
@@ -376,14 +404,16 @@ dependencies {
 
 | 方向 | 消息 | 说明 |
 |---|---|---|
-| bot → 桩 | `E2E_CMD:<id>:<command>` | 请求以 console 身份执行 `<command>`；`<id>` 由机器人生成，用于配对 |
+| bot → 桩 | `E2E_CMD:<token>:<id>:<command>` | 请求以 console 身份执行 `<command>`；`<token>` 为通道鉴权令牌（见下「鉴权」），`<id>` 由机器人生成，用于配对 |
 | 桩 → bot | `E2E_CMD_DONE:<id>:<PASS\|FAIL>:<output>` | 执行结果；`<output>` 为单行化的结果说明 / 失败原因 |
 
 **为什么不用聊天**（三条都是通道本身的属性，没有实现技巧能绕过）：聊天有 256 字符硬上限，长命令（带 NBT 的 `/give`、长 `/execute` 链）会被**静默截断**；控制流量会污染其他玩家的聊天记录；测试控制流不该出现在任何玩家屏幕上。
 
+**鉴权（v2，fail-closed）**：这条通道的命令以 console 身份执行（等价控制台全权），任何能入服的玩家都可发插件消息，因此必须上锁。双闸：①**通道令牌**——编排每构建用 SecureRandom 生成令牌，经 `MC_TESTKIT_E2E_CMD_TOKEN` 同时下发给后端桩与 bot 进程 env；请求令牌不符（或桩侧未配置令牌、或旧版 `E2E_CMD:<id>:<command>` 帧）一律拒绝，不执行；②**发送者名单**——`MC_TESTKIT_E2E_CMD_SENDERS`（逗号分隔，编排下发本轮 bot 用户名）不在名单内的发送者同样拒绝；名单为空串时按「无 bot 场景」拒绝一切请求。拒绝时若有可解析 id 会以 `E2E_CMD_DONE:<id>:FAIL` 回执让发送方早死；令牌**不进日志、不回执**。
+
 **通道名**：`mc-testkit:cmd`。1.13+ 要求 `namespace:path` 形式的 `Identifier`，1.12 及更早是裸字符串（旧版上限 20 字符）——该名对两段格式都合法，故**同一常量覆盖全部支持版本**。桩基类 `McTestkitHarnessPlugin` 在 `onEnable` 自动注册入站 + 出站通道，消费方**无需任何接线**；覆盖 `onDisable()` 时须调用 `super.onDisable()`（否则重载后同一通道堆积多个注册，一条命令被执行多次）。
 
-**解析规则（必须按此实现）**：请求在**首个**冒号处切出 `<id>`，其余全部是 `<command>`；回执**最多切 4 段**——第 1 段前缀、第 2 段 `<id>`、第 3 段判定、第 4 段 `<output>` 全文。`<output>` 是最后一段，**可以含冒号**（如 `已给予 minecraft:stone x1`），按无上限切分会把它截断成 `stone x1`——这是静默失真。`<output>` 中的换行 / 回车由桩侧压成空格（一条回执不该在日志里断成几行）。
+**解析规则（必须按此实现）**：请求在**前两个**冒号处切出 `<token>` 与 `<id>`，其余全部是 `<command>`；回执**最多切 4 段**——第 1 段前缀、第 2 段 `<id>`、第 3 段判定、第 4 段 `<output>` 全文。`<output>` 是最后一段，**可以含冒号**（如 `已给予 minecraft:stone x1`），按无上限切分会把它截断成 `stone x1`——这是静默失真。`<output>` 中的换行 / 回车由桩侧压成空格（一条回执不该在日志里断成几行）。
 
 **执行语义与线程**：桩收到请求后**投主线程**执行 `server.dispatchCommand(server.getConsoleSender(), command)`（命令会读写世界对象，Folia 上跨线程直接抛线程检查异常、Paper 的 `AsyncCatcher` 也会拦），回执也在主线程发。`<PASS>` 只表示「命令被服务端接受并执行」（`dispatchCommand` 返回 `true`），**不表示**「世界状态已符合预期」——后者是服务端断言要回答的问题。
 
@@ -391,7 +421,7 @@ dependencies {
 
 **旧服务端降级**：该 API 自 Paper 1.16 起提供；纯 Spigot / 更早的 Paper 上不存在，此时回退到真实 console 发送者，`<output>` 退化为**执行结果说明**（命令未被接受的原因 / 抛出的异常类型与消息），业务输出只留在服务端控制台日志。回退是降级而非失败：命令照常执行。桩用反射调用它，避免在缺该方法的服务端上抛 `NoSuchMethodError` 把降级变成崩溃。
 
-**机器人侧**：`@wcpe/mc-testkit-bot/lib/commands` 提供通信原语 `sendCommandPayload(bot, id, command)` / `waitForCommandResult(bot, id, timeoutMs)`。它在首次发送前调用 mineflayer 的 `registerChannel(name, parser, custom=true)` 声明通道——**这一步不能省**：服务端把回执发给某个玩家前会检查该玩家是否声明过接收这个通道（已核对 Paper 1.20.1 / 1.20.4 的 `CraftPlayer.sendPluginMessage`；旧版服务端未逐一核对，但声明通道是协议标准动作，对旧版同样必需），未声明则**静默丢弃**，机器人侧只会看到超时。「发命令 → 拿到结构化结果」的高层封装见 §3.4.2，本层不做、也不替调用方重试。
+**机器人侧**：`@wcpe/mc-testkit-bot/lib/commands` 提供通信原语 `sendCommandPayload(bot, id, command)`（令牌默认读 `MC_TESTKIT_E2E_CMD_TOKEN`，也可显式传第 4 参） / `waitForCommandResult(bot, id, timeoutMs)`。它在首次发送前调用 mineflayer 的 `registerChannel(name, parser, custom=true)` 声明通道——**这一步不能省**：服务端把回执发给某个玩家前会检查该玩家是否声明过接收这个通道（已核对 Paper 1.20.1 / 1.20.4 的 `CraftPlayer.sendPluginMessage`；旧版服务端未逐一核对，但声明通道是协议标准动作，对旧版同样必需），未声明则**静默丢弃**，机器人侧只会看到超时。「发命令 → 拿到结构化结果」的高层封装见 §3.4.2，本层不做、也不替调用方重试。
 
 **版本**：需要桩升级 `harness-core` 才有这条能力（旧桩照常工作，只是没有它）。通道对 1.8–1.21 的协议线形态一致（包名 `custom_payload`、字段 `channel` + `data`），无需按版本分支。
 
@@ -516,9 +546,45 @@ bot 先起、后端后起，不存在「全部节点已就绪」的时刻。在�
 | `SleepHook` | 沉降等待（等异步模块就绪等） |
 | `HookChain` | 按序串联多个钩子，任一步失败即中断 |
 
-**自动任务**：`before<Key>Scenario` / `after<Key>Scenario` **仅在声明了对应钩子时注册**，且自身不接线——由各场景形态的任务接：`e2e<Key>` / `launch<Key>Bot` / `e2e<Key>Via<Proxy>` / `e2e<Key>Cluster` / `e2e<Key>Stress` 上 `dependsOn(before<Key>Scenario)`、`finalizedBy(after<Key>Scenario)`
+**自动任务**：`before<Key>Scenario` / `after<Key>Scenario` **仅在声明了对应钩子时注册**，且自身不接线——由各场景形态的任务接：`e2e<Key>` / `launch<Key>Bot` / `e2e<Key>Via<Proxy>` / `e2e<Key>Stress` 上 `dependsOn(before<Key>Scenario)`、`finalizedBy(after<Key>Scenario)`
 （早期版本让钩子任务自己 `dependsOn(prepareE2e<Key>)` 是错的：集群场景不生成该任务，声明 `beforeScenario` 会报 `Task with path 'prepareE2e…' not found`）。
 `readyScenario` **不生成任务**——它需要「节点已就绪」这一时刻，由集群任务在端口就绪门之后、bot 启动之前直接调用。
+**集群形态下 `beforeScenario` 由集群任务体内承载**（不是 `dependsOn`）：集群没有独立 prepare 任务——每后端 `prepareRunDirectory` 与代理 `stageProxyRuntime` 都在 `e2e<Key>Cluster` 体内做、且都会重建运行目录。若钩子仍挂前置任务，其向 `plugins/` 等目录的写入（接入配置、外部插件 jar）会被随后的目录重建抹掉。因此集群任务的时序固定为：全部后端 prepare + 代理 stage → `beforeScenario` → 逐后端起动 → 起代理（目录不再重建）→ 就绪门 → `readyScenario` → bot。直连 / 经代理形态语义不变（`before<Key>Scenario` 依赖独立 prepare 任务，同样在「目录就绪后、起服前」执行）。
+
+#### `beaconBroker { }` — Beacon broker 测试环境一键供给
+
+`scenario` 上的 `beaconBroker { }` 块把上面的三段时序打包成一条声明，为「消费方插件依赖 Beacon 控制面/agent 链路」的场景提供现成的 broker 测试环境：
+
+```kotlin
+scenario("broker-messaging") {
+    backends("s1", "s2"); via = "wf"
+    beaconBroker {
+        port = 18848                     // 控制面 http-addr 端口（默认 18848）
+        // version = "1.5.0"             // Beacon 版本（GitHub release 坐标）
+        // adminPassword / authSecret    // 缺省读 env BEACON_ADMIN_PASSWORD / BEACON_AUTH_SECRET，再缺省用 e2e 内置值
+        // namespaceName / namespaceCode = "e2e"
+        // injectAgents = true           // 向 plugins/ 注入 BeaconAgent.jar / BeaconAgentProxy.jar 并写接入 config.yml
+        // approveIdentities = true      // ready 钩子轮询批准 agent 身份（挂 readyScenario，仅集群/直连+代理就绪门形态）
+        // serverIds = mapOf("s1" to "s1") // 后端名 → approve 绑定的 serverId 覆盖
+        // messagingProbe = true         // 全部 active 后自跑 send→poll→ack 探针自证投递链
+        // expectedSha256 = "…"          // 供给产物 SHA-256 校验
+    }
+    resultTimeoutSeconds = 900
+}
+```
+
+接线语义：
+
+- **供给**：按平台标签（`darwin|linux|windows-amd64|arm64`）从 `releaseBaseUrl`（默认 GitHub release 坐标 `…/download/v<version>/`）供给 `beacon-<version>-<tag>` 控制面二进制与 `BeaconAgent/BeaconAgentProxy` jar，走 `ExternalArtifactProvisioner` 缓存（`resultsDir/beacon-cache`），`expectedSha256` 可钉校验。
+- **起控制面**：写 `config.yml`（sqlite + admin 凭据）起 `beacon -config`，TCP 就绪门后登录并 `ensureNamespace`（已存在则轮换取回明文 token），接入凭据落 `resultsDir/beacon-broker-<场景>.properties`（endpoint / adminUser / adminPassword / namespaceId / namespaceCode / bootstrapToken，运行时生成、非仓库凭据）。
+- **接入**：每后端写 `plugins/BeaconAgent/config.yml`（`beacon.endpoints` + `bootstrap-token`）并注入 `BeaconAgent.jar`；代理同型注入 `BeaconAgentProxy.jar`。
+- **approve 链**：`readyScenario` 轮询 `GET /admin/v2/agent-identities`，对 pending 身份走 `approve → approval-requests/approve` 二级批准，绑定 serverId（后端名或 `serverIds` 覆盖，代理为 `proxy`）；期望数全部 `active` 才算就绪。
+- **消息自检**：`messagingProbe` 注册两个临时身份（`mctk-probe-a/b`，kind backend），同样走完 approve 链，再真实 `send→poll→ack` 一轮——broker 投递链可用与否当场有结论，不依赖服务端内 agent 行为。
+- **收尾**：自动挂 `afterScenario(StopPidHook("hook-<场景>-beacon.pid"))` 收控制面进程；台账登记端口，残留进程可被 `stopE2eProcesses` 兜底。
+
+适用形态：集群（`backends + via`）与直连/经代理场景均可（`approveIdentities` 的 ready 钩子只在有就绪门的形态生效，其他形态配置期按 `readyScenario` 既有规则抛中文错）。
+
+**隔离与可重跑**：控制面 sqlite 库在每轮起动前清库（`beacon.db*`），上轮残留身份不混进本轮 approve 链；namespace token 只读凭据文件不再轮换（轮换会踢掉已接入 agent）。
 
 ### 3.6 结果文件（测试结论真源，已冻结）
 
@@ -610,10 +676,10 @@ stop 任务不受这道检查拦截：它们按进程台账收掉之前的构建
 
 桩与机器人的协议胶水以可发布构件提供，消费方依赖构件而非照抄 / 手写（见 docs/specs/fr-09-shared-harness-bot.md）：
 
-- **`harness-core`**：`top.wcpe.mc:harness-core:0.2.0`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
-- **`@wcpe/mc-testkit-bot`**：`@wcpe/mc-testkit-bot@0.2.0`（npm）。mineflayer 公共内核 `runBot({ scenarios })`（端口探测 / 重试 / action 分发 / 断线重连 / 优雅收尾），子路径 `@wcpe/mc-testkit-bot/lib/{messages,random,normalize,env,commands,exec}`（`commands` 为命令通道通信原语、`exec` 为命令执行 API，见 §3.4.1 / §3.4.2；`exec` 的两个函数在 `commands` 上也有惰性别名）。
+- **`harness-core`**：`top.wcpe.mc:harness-core:0.4.0`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
+- **`@wcpe/mc-testkit-bot`**：`@wcpe/mc-testkit-bot@0.3.0`（npm）。mineflayer 公共内核 `runBot({ scenarios })`（端口探测 / 重试 / action 分发 / 断线重连 / 优雅收尾），子路径 `@wcpe/mc-testkit-bot/lib/{messages,random,normalize,env,commands,exec}`（`commands` 为命令通道通信原语、`exec` 为命令执行 API，见 §3.4.1 / §3.4.2；`exec` 的两个函数在 `commands` 上也有惰性别名）。
 
-**消费方接线**：桩插件 `implementation("top.wcpe.mc:harness-core:0.2.0")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
+**消费方接线**：桩插件 `implementation("top.wcpe.mc:harness-core:0.4.0")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
 
 ## 5. 编程 API：复用下载/运行基建（FR-23，ADR-0017）
 

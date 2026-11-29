@@ -40,7 +40,10 @@ import top.wcpe.mc.testkit.contract.McTestkitEnv
 import top.wcpe.mc.testkit.contract.McTestkitResultFile
 import top.wcpe.mc.testkit.contract.McTestkitRunDirectories
 import top.wcpe.mc.testkit.contract.McTestkitTaskNames
+import top.wcpe.mc.testkit.driver.DriverLauncher
+import top.wcpe.mc.testkit.driver.driverLogFile
 import top.wcpe.mc.testkit.dsl.BotSpec
+import top.wcpe.mc.testkit.dsl.DriverSpec
 import top.wcpe.mc.testkit.dsl.HookContext
 import top.wcpe.mc.testkit.dsl.McTestkitExtension
 import top.wcpe.mc.testkit.dsl.ProxyPlatform
@@ -173,6 +176,24 @@ internal class TaskExecutionContext(
 
     /** 接手结果目录（[RunOutputService.attach]）并返回本次构建的输出预算；会起 bot / 钩子进程的路径用它。 */
     fun outputBudget(): OutputBudget = outputService.get().attach(layout.resultsDir)
+
+    /**
+     * 本次构建的 console 命令通道令牌，下发给服务端桩与 bot 进程 env，桩据此鉴权（fail-closed）。
+     *
+     * 委托给构建服务 [RunOutputService.commandChannelToken]：配置缓存复用时各任务拿到本上下文的
+     * 独立副本，字段级缓存会让后端任务与 bot 任务摇出不同令牌（回归 finding BUG-0001）。
+     */
+    fun commandChannelToken(): String = outputService.get().commandChannelToken()
+
+    /**
+     * 下发给后端桩的命令通道 env：令牌 + 许可发送者名单（本轮 bot 用户名）。
+     *
+     * [senders] 为空时下发空串——桩按「无 bot 场景」拒绝一切 console 命令请求（无合法来源）。
+     */
+    fun commandChannelEnv(senders: List<String>): Map<String, String> = mapOf(
+        McTestkitEnv.CMD_TOKEN to commandChannelToken(),
+        McTestkitEnv.CMD_SENDERS to senders.joinToString(","),
+    )
 
     /** 接手结果目录后做健康检查；读判定结果前后调用，上一次构建遗留的隐患与本次的输出失败都在这里抛出。 */
     fun checkRunHealthy() {
@@ -684,6 +705,36 @@ object McTestkitTasks {
         val beforeHooks = hookTasks.before
         val afterHooks = hookTasks.after
 
+        val hasDrivers = scenario.driverSpecs.isNotEmpty()
+        // 分阶段：launchAfterReady=false 的随 launchDriver 在就绪前拉起；=true 的由 verify
+        // 在后端端口就绪后体内拉起（LAN Host→Join 类先等上游信号再放下游的拓扑）。
+        val hasPreReadyDrivers = scenario.driverSpecs.any { !it.launchAfterReady }
+        val hasPostReadyDrivers = scenario.driverSpecs.any { it.launchAfterReady }
+
+        // driver 车道：launch<Key>Driver 先起消费方进程（真客户端 / 外部驱动重试等服务端就绪），
+        // verify 随后起服务端跑场景；收尾由 verify 的 finally 统一杀净（监管温和→强杀）。
+        val launchDriver: TaskProvider<DefaultTask>? = if (hasPreReadyDrivers) {
+            registerTask(project, McTestkitTaskNames.launchDriver(scenario.name)) { task ->
+                task.group = TASK_GROUP
+                task.description = "启动场景 ${scenario.name} 的进程驱动（driver 车道：声明多 driver 时起多个进程）"
+                task.dependsOn(prepare)
+                beforeHooks?.let { task.dependsOn(it) }
+                task.doLast {
+                    // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
+                    launchScenarioDrivers(
+                        ctx,
+                        scenario,
+                        host = "127.0.0.1",
+                        port = backend.port,
+                        backendName = backend.name,
+                        staged = false,
+                    )
+                }
+            }
+        } else {
+            null
+        }
+
         val launch: TaskProvider<DefaultTask>? = if (hasBots) {
             registerTask(project, McTestkitTaskNames.launchBot(scenario.name)) { task ->
                 task.group = TASK_GROUP
@@ -709,12 +760,15 @@ object McTestkitTasks {
             task.group = TASK_GROUP
             task.description = "运行场景 ${scenario.name}（直连后端），读结果判 PASS/FAIL"
             task.dependsOn(prepare)
-            // 有 bot 时 verify 须在 launch 之后（机器人先连上，后端跑完才有结果）
+            // 有 bot / driver 时 verify 须在对应 launch 之后（驱动先起跑，后端跑完才有结果）
             if (launch != null) {
                 task.mustRunAfter(launch)
             }
-            // 无 bot 时没有 launch 任务承载「场景前」时序，钩子改挂到 verify 之前
-            if (launch == null) beforeHooks?.let { task.dependsOn(it) }
+            if (launchDriver != null) {
+                task.mustRunAfter(launchDriver)
+            }
+            // 无 launch 任务承载「场景前」时序时，钩子改挂到 verify 之前
+            if (launch == null && launchDriver == null) beforeHooks?.let { task.dependsOn(it) }
             // 收尾：场景后钩子在判定结束后执行（含失败路径）
             afterHooks?.let { task.finalizedBy(it) }
             // 收尾：回写持久运行库缓存（下次冷启动恢复用；失败路径同样执行）
@@ -722,11 +776,44 @@ object McTestkitTasks {
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 try {
-                    runBackendForeground(ctx, backend, scenario.name, scenario.resultTimeoutSeconds, mavenSources)
+                    runBackendForeground(
+                        ctx,
+                        backend,
+                        scenario.name,
+                        scenario.resultTimeoutSeconds,
+                        mavenSources,
+                        // 服务端侧录屏证据：场景有 driver 声明 recordEvidence 时桩 JVM 也拿到契约 env
+                        // （桩内套件可读 McTestkitRecorder 走同一组 env，无头环境照降级不误判）
+                        recordEnv = if (hasDrivers && scenario.driverSpecs.any { it.recordEvidence }) {
+                            mapOf(
+                                McTestkitEnv.RECORD to "1",
+                                McTestkitEnv.RECORD_DIR to File(ctx.layout.resultsDir, "recordings").absolutePath,
+                            )
+                        } else {
+                            emptyMap()
+                        },
+                        onBackendReady = if (hasPostReadyDrivers) {
+                            {
+                                ctx.info("后端端口已就绪，拉起 launchAfterReady 分阶段 driver")
+                                launchScenarioDrivers(
+                                    ctx,
+                                    scenario,
+                                    host = "127.0.0.1",
+                                    port = backend.port,
+                                    backendName = backend.name,
+                                    staged = true,
+                                )
+                            }
+                        } else {
+                            null
+                        },
+                        commandSenders = BotProcessPlanner.commandSenders(scenario.name, scenario.botSpecs),
+                    )
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 成功 / 失败都收尾全部 bot（多 bot 防残留；单 bot 已自停为安全 no-op）
+                    // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
                     if (hasBots) stopScenarioBots(ctx, scenario)
+                    if (hasDrivers) stopScenarioDrivers(ctx, scenario)
                 }
             }
         }
@@ -749,12 +836,29 @@ object McTestkitTasks {
         // 依赖插件的产物来源（ADR-0026）：同样自动接线，保证注入前它已构建完成
         pluginSourceFiles.forEach { prepare.get().dependsOn(it) }
 
-        // 有 bot 的场景：一键「启动机器人 + 验证」
+        // 聚合入口 = 本场景声明的全部驱动 + 验证：bot 与 driver 同时声明时缺一方
+        // 会让场景等不到结果（复核发现的真实缺口），两侧各自带上对方已声明的 launch。
+        // 有 bot 的场景：一键「启动机器人（+ 已声明的进程驱动）+ 验证」
         if (launch != null) {
             registerTask(project, McTestkitTaskNames.withBot(scenario.name)) { task ->
                 task.group = TASK_GROUP
                 task.description = "一键运行场景 ${scenario.name}：启动机器人 + 验证"
                 task.dependsOn(launch, verify)
+                launchDriver?.let { task.dependsOn(it) }
+            }
+        }
+
+        // 有 driver 的场景：一键「启动进程驱动（driver 车道）+ 验证」（全部 launchAfterReady 时无 launch 任务，直接挂 verify）
+        if (hasDrivers) {
+            registerTask(project, McTestkitTaskNames.withDriver(scenario.name)) { task ->
+                task.group = TASK_GROUP
+                task.description = "一键运行场景 ${scenario.name}：启动进程驱动（driver 车道）+ 验证"
+                if (launchDriver != null) {
+                    task.dependsOn(launchDriver, verify)
+                } else {
+                    task.dependsOn(verify)
+                }
+                launch?.let { task.dependsOn(it) }
             }
         }
 
@@ -865,7 +969,14 @@ object McTestkitTasks {
                         protocolVersion = ProxyProtocolVersion.forBackend(backend.version),
                     )
                     // ④ 前台起后端（自停 waitFor）
-                    runBackendForeground(ctx, backend, scenario.name, scenario.resultTimeoutSeconds, mavenSources)
+                    runBackendForeground(
+                        ctx,
+                        backend,
+                        scenario.name,
+                        scenario.resultTimeoutSeconds,
+                        mavenSources,
+                        commandSenders = BotProcessPlanner.commandSenders(scenario.name, scenario.botSpecs),
+                    )
                     // ⑤ 只认结果文件判定
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
@@ -932,8 +1043,10 @@ object McTestkitTasks {
             hookTasks.after?.let { task.finalizedBy(it) }
             // 收尾：回写持久运行库缓存（与集群收尾同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
-            // 场景前/就绪后钩子由统一注册的 before 任务与体内调用承载；集群路径需在起服前显式等 before
-            hookTasks.before?.let { task.dependsOn(it) }
+            // 就绪后钩子由体内调用承载；场景前钩子在集群体内执行（见 ① 与 ①'）：
+            // 集群没有独立 prepare 任务——每后端 prepare 都在本任务体内进行，若 before 仍挂
+            // dependsOn 则钩子的运行目录写入会被随后的 prepare 抹掉（接入配置、外部插件 jar 丢失）。
+            // 故集群路径不接 before<Key>Scenario 依赖、改在体内「全部 prepare 后、全部起服前」调用。
             val clusterHookCtx = hookContext(
                 ctx,
                 scenario.name,
@@ -960,22 +1073,8 @@ object McTestkitTasks {
                             PortTarget(proxy.port, "集群代理 ${proxy.name}"),
                         stopTaskName = stopName,
                     )
-                    // 场景前钩子已由 before<Key>Scenario 任务承载（task.dependsOn 保证在起服前执行），
-                    // 故此处不再重复调用——重复执行会让「起控制面」这类非幂等钩子起两份进程。
-
-                    // ① 每后端独立运行目录 prepare + BungeeCord 模式 + 后台起（同 SCENARIO / RESULT_FILE）
-                    val sameVersionPredecessors = sameVersionStartupPredecessors(
-                        clusterBackends.map { backend -> backend.name to backend.version },
-                    )
+                    // ① 每后端独立运行目录 prepare + BungeeCord 模式（先全部备好，不起服）
                     clusterBackends.forEach { backend ->
-                        sameVersionPredecessors[backend.name]?.let { predecessor ->
-                            val prior = clusterBackends.first { candidate -> candidate.name == predecessor }
-                            awaitPortOpen(ctx, prior.port, "同版本集群后端 ${prior.name}")
-                            copyRuntimeCaches(
-                                layout.clusterBackendRunDir(prior.name),
-                                layout.clusterBackendRunDir(backend.name),
-                            )
-                        }
                         val runDir = layout.clusterBackendRunDir(backend.name)
                         prepareRunDirectory(
                             ctx,
@@ -989,10 +1088,46 @@ object McTestkitTasks {
                         } else {
                             BackendBungeeCordConfig.apply(runDir, backend.version)
                         }
-                        backendProcesses[backend.name] =
-                            startBackendBackground(ctx, backend, runDir, scenario.name, resultFile, mavenSources)
                     }
-                    // ② 后台起集群代理（单 listener + N 具名 server）
+                    // ①'' 代理运行目录也要先 stage 好：stageProxyRuntime 会整目录重建，
+                    //     钩子写入须在 stage 之后，否则注入的接入配置/外部插件 jar 被抹掉。
+                    val preStagedProxyVersion = stageClusterProxyRuntime(
+                        ctx,
+                        proxy,
+                        clusterBackends,
+                        runtime.proxies.getValue(proxy.name),
+                        layout.proxyRunDir,
+                    )
+                    // ①' 场景前钩子：后端与代理运行目录已备、全部进程未起——钩子可安全向
+                    //     plugins/ 等目录写入（外部依赖进程、接入配置、外部插件 jar）。
+                    runBeforeHooks(ctx, scenario.beforeHooks, clusterHookCtx)
+
+                    // ② 逐后端后台起（同 SCENARIO / RESULT_FILE）；同版本缓存接力移到起动段
+                    val sameVersionPredecessors = sameVersionStartupPredecessors(
+                        clusterBackends.map { backend -> backend.name to backend.version },
+                    )
+                    clusterBackends.forEach { backend ->
+                        sameVersionPredecessors[backend.name]?.let { predecessor ->
+                            val prior = clusterBackends.first { candidate -> candidate.name == predecessor }
+                            awaitPortOpen(ctx, prior.port, "同版本集群后端 ${prior.name}")
+                            copyRuntimeCaches(
+                                layout.clusterBackendRunDir(prior.name),
+                                layout.clusterBackendRunDir(backend.name),
+                            )
+                        }
+                        val runDir = layout.clusterBackendRunDir(backend.name)
+                        backendProcesses[backend.name] =
+                            startBackendBackground(
+                                ctx,
+                                backend,
+                                runDir,
+                                scenario.name,
+                                resultFile,
+                                mavenSources,
+                                commandSenders = BotProcessPlanner.commandSenders(scenario.name, scenario.botSpecs),
+                            )
+                    }
+                    // ② 后台起集群代理（单 listener + N 具名 server；目录已在 ①'' stage，不再重建）
                     proxyProcess = startClusterProxyBackground(
                         ctx,
                         proxy,
@@ -1001,6 +1136,7 @@ object McTestkitTasks {
                         scenario.name,
                         resultFile,
                         mavenSources,
+                        preStagedVersion = preStagedProxyVersion,
                     )
                     // ②' 确定性就绪门：等全部后端 + 代理端口可连再起 bot（不靠 bot 盲重试赛慢启动，慢 CI 上稳）
                     clusterBackends.forEach { awaitPortOpen(ctx, it.port, "集群后端 ${it.name}") }
@@ -1046,6 +1182,7 @@ object McTestkitTasks {
         scenario: String,
         resultFile: File,
         sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
+        commandSenders: List<String> = emptyList(),
     ): Process {
         val layout = ctx.layout
         val jar = resolveBackendJar(ctx, backend, sources)
@@ -1061,7 +1198,7 @@ object McTestkitTasks {
                     McTestkitEnv.SCENARIO to scenario,
                     McTestkitEnv.RESULT_FILE to resultFile.absolutePath,
                     McTestkitEnv.BACKEND_NAME to backend.name,
-                ),
+                ) + ctx.commandChannelEnv(commandSenders),
             ),
             javaPath = resolveBackendJava(ctx, backend),
             logger = { ctx.info(it) },
@@ -1089,21 +1226,12 @@ object McTestkitTasks {
         resultFile: File? = null,
         sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
         pty: Boolean = false,
+        preStagedVersion: String? = null,
     ): Process {
         val layout = ctx.layout
         val proxyRunDir = layout.proxyRunDir
-        val requestedVersion = proxyDownloadVersion(proxy, clusterBackends.first().version)
-        stageProxyRuntime(
-            proxyRunDir,
-            resources,
-            writeFrameworkConfiguration = {
-                writeClusterProxyConfiguration(ctx, proxyRunDir, proxy, clusterBackends)
-            },
-            preparePlatformRuntime = {
-                provisionWaterfallModulesIfNeeded(ctx, proxy.platform, requestedVersion, proxyRunDir)
-            },
-            logger = { ctx.info(it) },
-        )
+        val requestedVersion = preStagedVersion
+            ?: stageClusterProxyRuntime(ctx, proxy, clusterBackends, resources, proxyRunDir)
         val jar = resolveNodeJar(ctx, proxy.platform.name.lowercase(), requestedVersion, proxy.mavenServer, sources)
         val process = ServerLauncher.launch(
             jar = jar,
@@ -1133,6 +1261,34 @@ object McTestkitTasks {
                 "（servers: ${clusterBackends.joinToString(",") { it.name }}）",
         )
         return process
+    }
+
+    /**
+     * 只做集群代理运行目录的 stage（清旧目录、铺框架配置、备平台模块），不起进程——
+     * 返回代理实际使用版本。集群任务把它与进程起动拆开，以便在「目录已铺好、进程未起」
+     * 的窗口跑场景前钩子（钩子可安全向 plugins/ 写入接入配置与外部插件 jar，
+     * 不会被 stageProxyRuntime 的目录重建抹掉）。
+     */
+    private fun stageClusterProxyRuntime(
+        ctx: TaskExecutionContext,
+        proxy: ResolvedProxy,
+        clusterBackends: List<ResolvedBackend>,
+        resources: ProxyRuntimeResources,
+        proxyRunDir: File,
+    ): String {
+        val requestedVersion = proxyDownloadVersion(proxy, clusterBackends.first().version)
+        stageProxyRuntime(
+            proxyRunDir,
+            resources,
+            writeFrameworkConfiguration = {
+                writeClusterProxyConfiguration(ctx, proxyRunDir, proxy, clusterBackends)
+            },
+            preparePlatformRuntime = {
+                provisionWaterfallModulesIfNeeded(ctx, proxy.platform, requestedVersion, proxyRunDir)
+            },
+            logger = { ctx.info(it) },
+        )
+        return requestedVersion
     }
 
     /**
@@ -1221,9 +1377,16 @@ object McTestkitTasks {
         port: Int,
         label: String,
         timeoutSeconds: Long = PORT_READINESS_TIMEOUT_SECONDS,
+        process: Process? = null,
     ) {
         val deadlineMs = System.currentTimeMillis() + timeoutSeconds * 1000L
         while (System.currentTimeMillis() < deadlineMs) {
+            // 守着进程等：后端已退出时端口永远不会开，不必空等满上限
+            if (process != null && !process.isAlive) {
+                throw GradleException(
+                    "$label 在端口 $port 就绪前已退出（退出码 ${process.exitValue()}）；将收尾全部进程。",
+                )
+            }
             try {
                 java.net.Socket().use { socket ->
                     socket.connect(java.net.InetSocketAddress("127.0.0.1", port), 2000)
@@ -1362,6 +1525,11 @@ object McTestkitTasks {
                     val stressOpNames = scenario.botSpec?.let { bot ->
                         BotProcessPlanner.stressOpUsernames(action, bot, stressBackends.size, stress.botsPerServer)
                     } ?: emptyList()
+                    // 命令通道名单与 op 无关（文档定死 execCommand 走服务端权限、bot 不需 OP）：
+                    // 许可发送者 = 本轮实际起的全部压测 bot 用户名
+                    val stressSenderNames = scenario.botSpec?.let { bot ->
+                        BotProcessPlanner.stressUsernames(action, bot, stressBackends.size, stress.botsPerServer)
+                    } ?: emptyList()
                     stressBackends.forEach { backend ->
                         val runDir = layout.clusterBackendRunDir(backend.name)
                         prepareRunDirectory(
@@ -1380,6 +1548,7 @@ object McTestkitTasks {
                                 scenario.name,
                                 stressResultFile(layout, scenario.name, backend.name),
                                 mavenSources,
+                                commandSenders = stressSenderNames,
                             )
                     }
 
@@ -1528,6 +1697,8 @@ object McTestkitTasks {
                     McTestkitEnv.BOT_INDEX to i.toString(),
                     McTestkitEnv.STRESS_RANDOM_SEED to stress.randomSeed.toString(),
                     McTestkitEnv.STRESS_DURATION_SECONDS to stress.durationSeconds.toString(),
+                    // console 命令通道令牌（与本 run 后端桩同一令牌；桩 fail-closed 鉴权）
+                    McTestkitEnv.CMD_TOKEN to ctx.commandChannelToken(),
                 )
                 val environment = connection.toEnvironment(extraEnv, ctx::readEnv)
                 processes += BotLauncher.launch(
@@ -1914,7 +2085,14 @@ object McTestkitTasks {
                 awaitPortOpen(ctx, proxy.port, "代理 ${proxy.name}")
             }
             // ③ 前台起后端：下发哨兵场景 id 使桩空闲、不关服（ADR-0011），不下发 RESULT_FILE（serve 不判定）
-            backendProcess = startServeBackend(ctx, backend, backendRunDir, mavenSources, pty = attachEnabled)
+            backendProcess = startServeBackend(
+                ctx,
+                backend,
+                backendRunDir,
+                mavenSources,
+                pty = attachEnabled,
+                commandSenders = BotProcessPlanner.commandSenders(serveName, botSpecs),
+            )
             // ③' PTY 模式：服务端 stdout 是终端流，先接上输出泵（落日志 + 推给附加控制台）再等就绪
             if (attachEnabled) {
                 attach = startAttachConsole(ctx, backendProcess, backendLogFile)
@@ -1979,6 +2157,7 @@ object McTestkitTasks {
         runDir: File,
         sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
         pty: Boolean = false,
+        commandSenders: List<String> = emptyList(),
     ): Process {
         val jar = resolveBackendJar(ctx, backend, sources)
         val process = ServerLauncher.launch(
@@ -1993,7 +2172,7 @@ object McTestkitTasks {
                     // 哨兵场景：告诉桩进入空闲（不驱动 / 不关服，ADR-0011）；serve 不判定故不下发 RESULT_FILE
                     McTestkitEnv.SCENARIO to McTestkitContract.SERVE_SCENARIO_ID,
                     McTestkitEnv.BACKEND_NAME to backend.name,
-                ),
+                ) + ctx.commandChannelEnv(commandSenders),
             ),
             javaPath = resolveBackendJava(ctx, backend),
             logger = { ctx.info(it) },
@@ -2323,7 +2502,13 @@ object McTestkitTasks {
                 } else {
                     BackendBungeeCordConfig.apply(runDir, backend.version)
                 }
-                backendProcesses[backend.name] = startServeClusterBackend(ctx, backend, runDir, mavenSources)
+                backendProcesses[backend.name] = startServeClusterBackend(
+                    ctx,
+                    backend,
+                    runDir,
+                    mavenSources,
+                    commandSenders = BotProcessPlanner.commandSenders(serveName, botSpecs),
+                )
             }
             // ② 后台起集群代理（单 listener + N 具名 server，供真人 /server 切换）
             proxyProcess = startClusterProxyBackground(
@@ -2399,6 +2584,7 @@ object McTestkitTasks {
         backend: ResolvedBackend,
         runDir: File,
         sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
+        commandSenders: List<String> = emptyList(),
     ): Process {
         val layout = ctx.layout
         val jar = resolveBackendJar(ctx, backend, sources)
@@ -2413,7 +2599,7 @@ object McTestkitTasks {
                 mapOf(
                     McTestkitEnv.SCENARIO to McTestkitContract.SERVE_SCENARIO_ID,
                     McTestkitEnv.BACKEND_NAME to backend.name,
-                ),
+                ) + ctx.commandChannelEnv(commandSenders),
             ),
             javaPath = resolveBackendJava(ctx, backend),
             logger = { ctx.info(it) },
@@ -2484,6 +2670,9 @@ object McTestkitTasks {
         resultTimeoutSeconds: Long,
         sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
         stopTaskName: String? = McTestkitTaskNames.STOP_PROCESSES,
+        onBackendReady: (() -> Unit)? = null,
+        recordEnv: Map<String, String> = emptyMap(),
+        commandSenders: List<String> = emptyList(),
     ) {
         val layout = ctx.layout
         val runDir = layout.backendRunDir(backend.name)
@@ -2506,7 +2695,7 @@ object McTestkitTasks {
                     McTestkitEnv.SCENARIO to scenario,
                     McTestkitEnv.RESULT_FILE to resultFilePath,
                     McTestkitEnv.BACKEND_NAME to backend.name,
-                ),
+                ) + recordEnv + ctx.commandChannelEnv(commandSenders),
             ),
             javaPath = resolveBackendJava(ctx, backend),
             logger = { ctx.info(it) },
@@ -2517,6 +2706,12 @@ object McTestkitTasks {
         // 否则包装（PTY 分配器 / 引导层）退出而真 JVM re-parent 仍在 boot 时，会被误判早夭、且真 JVM 漏杀占端口。
         val tracker = trackServerProcess(process, backend.name)
         try {
+            // 分阶段拉起点：后端端口可连（≈服务端就绪）后回调，供 launchAfterReady driver 此刻起跑。
+            // 判据与集群路径就绪门同源（awaitPortOpen）：端口迟迟不开等满上限即中文失败收尾。
+            if (onBackendReady != null) {
+                awaitPortOpen(ctx, backend.port, "后端 ${backend.name}", process = process)
+                onBackendReady()
+            }
             // 等被测后端跑完：以「桩写出结果文件」为权威完成信号（结果文件是真源，见 verify/），
             // 而非死等 JVM 退出——真实后端的依赖（数据源 / Redis 连接池等非守护线程）常使 JVM 在
             // Bukkit.shutdown 后仍不退出。结果出现后给一小段优雅自停窗口，仍不退则强杀，避免空等到超时。
@@ -2655,6 +2850,114 @@ object McTestkitTasks {
     internal const val PROCESS_LIFETIME_SLACK_SECONDS = 600L
 
     /**
+     * driver 进程的唯一 key（日志 / pid / 台账基名）：`driver-<场景>`、多 driver 时追加
+     * `-<role|index>`。场景名必带——结果目录一次构建可跑多场景，同名匿名 driver 会互相
+     * 覆盖日志 / pid / 台账（复核发现的真实缺口）。
+     */
+    internal fun driverKey(scenario: ScenarioSpec, spec: DriverSpec, index: Int): String {
+        val scenarioPart = scenario.name.replace(Regex("[^A-Za-z0-9_.-]"), "-")
+        return when {
+            spec.role != null -> "$scenarioPart-${spec.role}"
+            scenario.driverSpecs.size == 1 -> scenarioPart
+            else -> "$scenarioPart-${index + 1}"
+        }
+    }
+
+    /**
+     * 起一个场景的 driver 进程（driver 车道：真客户端 / 外部驱动与 bot 同口径生命周期）。
+     *
+     * 起在 launch<Key>Driver 任务里（服务端就绪之前），driver 自行重试等端口开放；
+     * 「完成即退出」（如真客户端观测端口由开转关）由 driver 自己兑现，编排只负责场景收尾杀净。
+     * 中途起失败时已起的先收掉再抛（同 [launchBots] 的防残留口径）。
+     *
+     * @param host driver 连接目标地址（直连为 127.0.0.1；经代理时为代理地址）。
+     * @param port driver 连接目标端口（直连为后端端口；经代理为代理端口）。
+     */
+    private fun launchScenarioDrivers(
+        ctx: TaskExecutionContext,
+        scenario: ScenarioSpec,
+        host: String,
+        port: Int,
+        backendName: String,
+        staged: Boolean,
+    ): List<BotProcessHandle> {
+        val started = mutableListOf<BotProcessHandle>()
+        try {
+            scenario.driverSpecs.forEachIndexed { index, spec ->
+                if (spec.launchAfterReady != staged) return@forEachIndexed
+                val key = driverKey(scenario, spec, index)
+                val workDir = spec.workDir?.takeIf { it.isNotBlank() }
+                    ?.let { File(ctx.projectDir, it) }
+                    ?: ctx.projectDir
+                // 契约 env 在先、业务 env 在后：业务项可按场景需要覆盖同名片段（同 bot env 口径）
+                val environment = mapOf(
+                    McTestkitEnv.DRIVER_HOST to host,
+                    McTestkitEnv.DRIVER_PORT to port.toString(),
+                    McTestkitEnv.DRIVER_SCENARIO to scenario.name,
+                    McTestkitEnv.DRIVER_BACKEND_NAME to backendName,
+                    McTestkitEnv.DRIVER_ROLE to (spec.role ?: ""),
+                    McTestkitEnv.DRIVER_RESULTS_DIR to ctx.layout.resultsDir.absolutePath,
+                ) + spec.env + if (spec.recordEvidence) {
+                    val recordDir = File(ctx.layout.resultsDir, "recordings")
+                    mapOf(
+                        McTestkitEnv.RECORD to "1",
+                        McTestkitEnv.RECORD_DIR to recordDir.absolutePath,
+                    )
+                } else {
+                    emptyMap()
+                }
+                val resolvedArgs = spec.args + spec.argsFiles.flatMap { argsFile ->
+                    val file = File(ctx.projectDir, argsFile)
+                    require(file.isFile) {
+                        "场景 ${scenario.name} 的 driver「$key」声明的参数文件不存在：${file.absolutePath}" +
+                            "（由构建期生成时请先跑生成它的任务）"
+                    }
+                    file.readLines()
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() && !it.startsWith("#") }
+                }
+                started += DriverLauncher.launch(
+                    key = key,
+                    // 拓扑校验期已拦空白命令
+                    command = spec.command!!,
+                    args = resolvedArgs,
+                    workDir = workDir,
+                    environment = environment,
+                    resultsDir = ctx.layout.resultsDir,
+                    budget = ctx.outputBudget(),
+                    lifetimeMs = scenarioProcessLifetimeMs(scenario),
+                    logger = { ctx.info(it) },
+                )
+            }
+        } catch (ex: Exception) {
+            if (started.isNotEmpty()) {
+                ctx.warn("有 ${started.size} 个 driver 已启动但后续 driver 启动失败，先收掉这些再报错")
+                started.forEach { handle -> runCatching { handle.stop { ctx.info(it) } } }
+            }
+            throw ex
+        }
+        return started
+    }
+
+    /**
+     * 停掉场景的全部 driver：先按该 driver 声明的 `killTimeoutSeconds` 给温和收尾窗口
+     * （覆盖监管默认的短升级阈值），限时未退升级强杀——driver 可能正在落视觉证据，
+     * 不打满窗口就强杀会截断证据文件。没起过或已自停的是安全 no-op。
+     */
+    private fun stopScenarioDrivers(ctx: TaskExecutionContext, scenario: ScenarioSpec) {
+        val supervisor = ctx.runBudget().supervisor
+        scenario.driverSpecs.forEachIndexed { index, spec ->
+            val process = supervisor.stopLogWithGrace(
+                driverLogFile(ctx.layout.resultsDir, driverKey(scenario, spec, index)),
+                spec.killTimeoutSeconds * 1000,
+            )
+            if (process != null && !supervisor.awaitStopped(process, spec.killTimeoutSeconds * 1000)) {
+                ctx.warn("driver「${driverKey(scenario, spec, index)}」在 ${spec.killTimeoutSeconds}s 收尾窗口后仍未退净")
+            }
+        }
+    }
+
+    /**
      * 起一组 bot 进程（单场景多 bot 多 bot 展开 + 每进程 env 装配；**场景与 serve 共用**，serve 人机混场）。
      *
      * 按 [BotProcessPlanner.expand] 逐 plan 起进程；进程数 >1 强制唯一 `BOT_USERNAME`、同质复制下发 `BOT_INDEX`、
@@ -2767,6 +3070,8 @@ object McTestkitTasks {
         val environment = connection.toEnvironment(
             extraEnvironment = extraEnv + mapOf(
                 McTestkitEnv.BOT_RECEIPT_FILE to receiptFile.absolutePath,
+                // console 命令通道令牌（与本 run 后端桩同一令牌；桩 fail-closed 鉴权）
+                McTestkitEnv.CMD_TOKEN to ctx.commandChannelToken(),
             ),
             override = ctx::readEnv,
         )

@@ -10,13 +10,37 @@ import top.wcpe.mc.testkit.bot.OutputBudget
 import top.wcpe.mc.testkit.bot.ProcessIdentity
 import top.wcpe.mc.testkit.bot.ProcessLedger
 import top.wcpe.mc.testkit.contract.McTestkitTaskNames
+import top.wcpe.mc.testkit.driver.LEDGER_KEY_DRIVER
 import java.io.File
 import java.util.*
 
 /** 每个顶层 Gradle 构建一份（含配置缓存复用时的任务副本）；结果目录的接手规则见 [RunOutputState]。 */
+/** 生成一个新的 console 命令通道令牌（SecureRandom 24 字节 hex）；每次构建由 [RunOutputService] 持有一份。 */
+internal fun generateCommandChannelToken(): String {
+    val bytes = ByteArray(24)
+    java.security.SecureRandom().nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(it) }
+}
+
 abstract class RunOutputService : BuildService<BuildServiceParameters.None>, AutoCloseable {
     val budget: OutputBudget by lazy { OutputBudget.fromConfig() }
     private val runId = UUID.randomUUID().toString()
+
+    /**
+     * 本次构建的 console 命令通道令牌（SecureRandom 24 字节 hex），惰性生成一次。
+     *
+     * 放在构建服务而非任务上下文：配置缓存复用时每个任务拿到的是**各自反序列化的**上下文副本，
+     * 字段级令牌会让「起后端的任务」与「起 bot 的任务」各自摇出不同令牌、同一通道全部被拒；
+     * 构建服务实例在同一次顶层构建内对全部任务副本唯一，令牌因此天然对齐。
+     * 令牌不进日志、不落盘（只经 env 下发给桩与 bot 进程）。
+     */
+    @Volatile
+    private var commandChannelTokenValue: String? = null
+
+    /** 返回本次构建的通道令牌（同一次构建内恒定）。 */
+    @Synchronized
+    fun commandChannelToken(): String =
+        commandChannelTokenValue ?: generateCommandChannelToken().also { commandChannelTokenValue = it }
     private val states = linkedSetOf<File>()
 
     /** 本次接手的状态文件。拒绝接手的保持原样，拒绝就会持续到隐患消除，而不是只挡住一次构建。 */
@@ -60,14 +84,40 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
         return budget
     }
 
+    private val heartbeatThreads = java.util.concurrent.ConcurrentHashMap<File, Thread>()
+
     private fun own(state: File) {
-        state.writeText(RunOutputState.running(runId, ProcessIdentity.current()))
+        val content = RunOutputState.running(runId, ProcessIdentity.current())
+        writeStateAtomic(state, content)
         owned += state
+        // 心跳：Gradle 守护进程长命共享，pid 存活无法区分「daemon 忙跑本构建」与「daemon 空闲、
+        // 本构建早已结束」——持有期间每 15s 重写同一内容刷新 mtime，下一次构建据此判断持有构建
+        // 是否还在写。daemon 线程不拦 JVM 退出；close 先停心跳再写终态，避免终态被心跳覆写。
+        val thread = Thread {
+            try {
+                while (!Thread.currentThread().isInterrupted) {
+                    Thread.sleep(HEARTBEAT_INTERVAL_MILLIS)
+                    writeStateAtomic(state, content)
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Exception) {
+                // 心跳写失败（目录被清等）不影响构建本身，静默停跳即可——下一次构建按 mtime 过期处理。
+            }
+        }
+        thread.isDaemon = true
+        thread.name = "mc-testkit-output-heartbeat"
+        heartbeatThreads[state] = thread
+        thread.start()
     }
 
     /** 进程台账里身份核对得上、仍存活、又不归本次构建监管的 bot 与钩子进程：往结果目录写日志的只有它们。 */
     private fun liveWriters(resultsDir: File): List<String> = ProcessLedger.records(resultsDir)
-        .filter { it.key.startsWith("$LEDGER_KEY_BOT/") || it.key.startsWith("$LEDGER_KEY_HOOK/") }
+        .filter {
+            it.key.startsWith("$LEDGER_KEY_BOT/") ||
+                it.key.startsWith("$LEDGER_KEY_HOOK/") ||
+                it.key.startsWith("$LEDGER_KEY_DRIVER/")
+        }
         .filter { !budget.supervisor.owns(it.pid) && it.matchesLiveProcess() }
         .map { it.key }
 
@@ -100,6 +150,9 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     }
 
     override fun close() {
+        heartbeatThreads.values.forEach { it.interrupt() }
+        heartbeatThreads.values.forEach { it.join(2000) }
+        heartbeatThreads.clear()
         val supervisor = budget.supervisor
         supervisor.close()
         val truncated = budget.truncatedSinks()
@@ -110,11 +163,24 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
             )
         }
         val record = RunOutputState.closed(runId, budget.usedBytes(), budget.failureReason(), supervisor.survivors())
-        owned.forEach { it.writeText(record) }
+        owned.forEach { writeStateAtomic(it, record) }
         checkHealthy()
     }
 
+    /** 状态文件一律原子写：先写同目录临时文件再改名——截空再写会让并发接手方读到空文件误判可接手。 */
+    private fun writeStateAtomic(state: File, content: String) {
+        // 临时文件名带本次构建 runId：两个并发构建共用同一目录时各写各的临时文件，
+        // 否则一方会把另一方刚截空的临时文件改名发布出去，正式记录变成半成品。
+        val tmp = File(state.parentFile, state.name + "." + runId + ".tmp")
+        tmp.writeText(content)
+        if (!tmp.renameTo(state)) {
+            state.writeText(content)
+            tmp.delete()
+        }
+    }
+
     private companion object {
+        private const val HEARTBEAT_INTERVAL_MILLIS = 15_000L
         val logger = Logging.getLogger(RunOutputService::class.java)
     }
 }

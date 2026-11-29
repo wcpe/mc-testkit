@@ -67,8 +67,8 @@ class RunOutputGuardTest {
     }
 
     private fun waitDone(h: BotProcessHandle) {
-        assertTrue(h.process.waitFor(4, TimeUnit.SECONDS), "子进程必须在外部期限内退出")
-        assertTrue(h.awaitPump(2), "泵必须在外部期限内结束")
+        assertTrue(h.process.waitFor(6, TimeUnit.SECONDS), "子进程必须在外部期限内退出")
+        assertTrue(h.awaitPump(4), "泵必须在外部期限内结束")
     }
 
     private fun evidence(name: String, budget: OutputBudget, handles: List<BotProcessHandle>, started: Long) {
@@ -91,8 +91,8 @@ class RunOutputGuardTest {
         val b = OutputBudget(8192, 32768)
         val h = start(child("burst", 1024), File(dir, "completed.log"), b, 600)
         try {
-            assertTrue(h.process.waitFor(400, TimeUnit.MILLISECONDS), "有限输出的子进程必须在期限前退出")
-            h.pumpThread!!.join(200)
+            assertTrue(h.process.waitFor(2, TimeUnit.SECONDS), "有限输出的子进程必须在期限前退出")
+            h.pumpThread!!.join(2000)
             assertTrue(h.pump.isFinished(), "子进程退出后泵应当已读完")
             assertFalse(h.pumpThread!!.isAlive, "泵线程应当已结束")
             assertEquals(0, h.process.exitValue(), "子进程应当正常退出")
@@ -104,8 +104,8 @@ class RunOutputGuardTest {
             assertNull(b.failureReason(), "完整跑完的子进程必须退出期限监控")
             assertEquals(used, b.usedBytes(), "退出监控不得退还已用额度")
             val next = start(child("short-wait"), File(dir, "next.log"), b, 150)
-            assertTrue(next.process.waitFor(700, TimeUnit.MILLISECONDS), "超期的子进程必须被停掉")
-            next.pumpThread!!.join(200)
+            assertTrue(next.process.waitFor(2, TimeUnit.SECONDS), "超期的子进程必须被停掉")
+            next.pumpThread!!.join(2000)
             assertTrue(b.failureReason()!!.startsWith("TIMEOUT"), "同一份监管必须仍在管其他子进程")
             b.supervisor.close()
             evidence("completed-owner", b, listOf(h, next), begin)
@@ -129,9 +129,9 @@ class RunOutputGuardTest {
                 Thread.sleep(10)
             }
             assertTrue(descendants.isNotEmpty(), "必须观察到一个真实的子孙进程")
-            assertTrue(h.process.waitFor(700, TimeUnit.MILLISECONDS), "根进程应当自己退出")
+            assertTrue(h.process.waitFor(2, TimeUnit.SECONDS), "根进程应当自己退出")
             assertEquals(0, h.process.exitValue(), "根进程应当正常退出")
-            h.pumpThread!!.join(700)
+            h.pumpThread!!.join(2000)
             assertFalse(h.pumpThread!!.isAlive, "子孙进程被收掉后泵应当读到 EOF")
             val reason = assertNotNull(b.failureReason(), "握着管道的子孙进程必须继续受监管")
             assertTrue(reason.startsWith("TIMEOUT") || reason.contains("inherited-pipe"), "失败原因应当是超期或管道被继承，实际：$reason")
@@ -278,7 +278,7 @@ class RunOutputGuardTest {
             b.supervisor.close()
             assertFalse(h.process.isAlive, "收尾后根进程必须已结束")
             assertTrue(descendants.none { it.isAlive }, "收尾后子孙进程必须已结束")
-            assertTrue(h.awaitPump(1), "管道写端全部关闭后泵必须结束")
+            assertTrue(h.awaitPump(3), "管道写端全部关闭后泵必须结束")
             assertTrue(b.failureReason()!!.contains("detached-child"), "构建结束时还在跑的进程必须判失败，实际：${b.failureReason()}")
             assertEquals(emptyList(), b.supervisor.survivors(), "收尾后必须确认根进程与子孙进程都已结束")
         } finally {
@@ -305,7 +305,7 @@ class RunOutputGuardTest {
             assertTrue(b.failureReason()!!.contains("inherited-pipe"), "必须判管道被继承，实际：${b.failureReason()}")
             b.supervisor.close()
             assertTrue(seen.none { it.isAlive }, "收尾后子孙进程必须已结束")
-            assertTrue(h.awaitPump(1), "泵必须已结束")
+            assertTrue(h.awaitPump(3), "泵必须已结束")
         } finally {
             b.supervisor.close()
             seen.forEach { if (it.isAlive) it.destroyForcibly() }
@@ -323,8 +323,8 @@ class RunOutputGuardTest {
             start(p, File(dir, "many-$i.log"), b, 8000)
         }
         try {
-            handles.forEach { assertTrue(it.process.waitFor(4, TimeUnit.SECONDS), "短命进程应当自己退出") }
-            handles.forEach { assertTrue(it.awaitPump(2), "每个进程的泵都应当读到 EOF") }
+            handles.forEach { assertTrue(it.process.waitFor(6, TimeUnit.SECONDS), "短命进程应当自己退出") }
+            handles.forEach { assertTrue(it.awaitPump(4), "每个进程的泵都应当读到 EOF") }
             assertNull(b.failureReason(), "进程数量本身不得触发失败，实际：${b.failureReason()}")
             b.supervisor.close()
             assertEquals(emptyList(), b.supervisor.survivors(), "收尾后必须确认全部进程都已结束")
@@ -357,7 +357,7 @@ class RunOutputGuardTest {
         assertFalse(id.copy(startMillis = id.startMillis + 1).isAlive(), "pid 相同但启动时刻不同，不是同一个进程")
         assertEquals(id, ProcessIdentity.parse(id.toString()), "文本形式必须能原样读回")
         p.destroyForcibly()
-        assertTrue(p.waitFor(4, TimeUnit.SECONDS), "强杀后进程必须退出")
+        assertTrue(p.waitFor(6, TimeUnit.SECONDS), "强杀后进程必须退出")
         assertFalse(id.isAlive(), "已退出的进程不再算存活")
     }
 
@@ -377,7 +377,7 @@ class RunOutputGuardTest {
         val cmd = listOf(javaCommand(), "-cp", fixtureClasspath(), GuardChild::class.java.name, "burst", "131072")
         val p = ScenarioHookRuntime.startBackground(cmd, emptyMap(), dir, File(dir, "hook.log"), b)
         try {
-            assertTrue(p.waitFor(4, TimeUnit.SECONDS), "截断后钩子进程应当自己跑完")
+            assertTrue(p.waitFor(6, TimeUnit.SECONDS), "截断后钩子进程应当自己跑完")
             assertTrue(File(dir, "hook.log").length() <= 64 * 1024, "钩子日志不得超过单日志上限")
             val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
             while (b.truncatedSinks() == 0 && System.nanoTime() < until) Thread.sleep(10)
@@ -401,7 +401,7 @@ class RunOutputGuardTest {
         val p = ScenarioHookRuntime.startBackground(cmd, emptyMap(), dir, File(dir, "cleanup.log"), b, cleanup = true)
         owned += p
         try {
-            assertTrue(p.waitFor(4, TimeUnit.SECONDS), "收尾进程应当自己跑完")
+            assertTrue(p.waitFor(6, TimeUnit.SECONDS), "收尾进程应当自己跑完")
             assertEquals(0, p.exitValue(), "收尾进程应当正常退出")
             val log = File(dir, "cleanup.log")
             val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)

@@ -627,7 +627,7 @@ bot 进程与场景钩子后台进程（`ExecHook`）的 stdout / stderr 合流�
 | `CHILD_EXIT code=<n>` | 受监管进程非零退出 |
 | `TIMEOUT log=<日志文件名>` | 超过监管期限：场景 `resultTimeoutSeconds` + 600 秒宽限，压测另加 `stress.durationSeconds`（见 FR-32）；serve 的 bot 不设期限 |
 | `RUN_FAIL inherited-pipe-or-descendant` | 根进程已退出，子孙进程仍在或仍握着输出管道 |
-| `RUN_FAIL descendant-count` | 单个进程的子孙超过 1024 个 |
+| `RUN_FAIL descendant-count` | 单个进程**同时存活**的子孙超过 1024 个（按当前存活计，已退出的不计；fork 密集但并发低的良性进程不误判） |
 | `RUN_FAIL detached-child-at-build-end` | 构建结束时仍有既没停止、也没退出的受监管进程（随即被杀掉） |
 | `RUN_FAIL stop-deadline` / `RUN_FAIL pump-stop-deadline` / `RUN_FAIL cleanup-deadline` | 停止 / 收尾期限内无法确认进程已退出、日志已写完 |
 | `IOFAIL sink=<文件名> <异常>` | 写日志失败 |

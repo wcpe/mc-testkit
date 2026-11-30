@@ -334,6 +334,47 @@ class RunOutputGuardTest {
     }
 
     @Test
+    @DisplayName("fork 密集型长寿命守护件不误判溢出：累计 fork 超上限但并发存活极低")
+    fun forkIntensiveBenignDaemonIsNotFalsePositiveOverflow() {
+        // 小型顶桩 maxDescendants=4：churn 守护件按小批量（每批并发 2 < 4）循环 fork 累计 10 个短命孙进程，
+        // 累计见过的不同 pid 远超 4，但同一时刻并发存活恒为 2。累计口径必误判溢出，并发口径（本修复）不会。
+        val b = OutputBudget(64 * 1024, 1024 * 1024, maxDescendants = 4)
+        start(child("churn-descendant", 10), File(dir, "churn.log"), b, 8000)
+        try {
+            // 等够 3 秒（约 5 批、覆盖多个 100ms 扫描周期），期间累计观察数确定性越顶桩 4——若按累计口径早该判溢出。
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3000)
+            while (System.nanoTime() < deadline) Thread.sleep(50)
+            val reason = b.failureReason()
+            assertTrue(
+                reason == null || !reason.contains("descendant-count"),
+                "fork 密集但并发存活的守护件不得误判 descendant-count 溢出，实际：$reason",
+            )
+        } finally {
+            b.supervisor.close()
+        }
+    }
+
+    @Test
+    @DisplayName("真溢出仍被抓：同时 fork 超出上限的并发存活子孙")
+    fun genuineConcurrentOverflowIsStillCaught() {
+        // 小型顶桩 maxDescendants=4：fanout 一次性同时 fork 6 个长寿命孙进程，并发存活数 genuinely 越上限。
+        val b = OutputBudget(64 * 1024, 1024 * 1024, maxDescendants = 4)
+        start(child("fanout-descendant", 6), File(dir, "fanout.log"), b, 8000)
+        try {
+            // 扫描间隔 100ms，等够 2.5 秒让监管线程观察并判定。
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2500)
+            while (b.failureReason()?.contains("descendant-count") != true && System.nanoTime() < deadline) {
+                Thread.sleep(50)
+            }
+            val reason = b.failureReason()
+            assertNotNull(reason, "并发存活子孙真越上限必须判失败")
+            assertTrue(reason.contains("descendant-count"), "并发真溢出必须以 descendant-count 判失败，实际：$reason")
+        } finally {
+            b.supervisor.close()
+        }
+    }
+
+    @Test
     @DisplayName("收尾前存活记录未知，收尾后确认受监管进程都已结束")
     fun closeConfirmsEveryOwnedProcessGone() {
         val b = OutputBudget(64 * 1024, 96 * 1024)
@@ -478,6 +519,9 @@ object GuardChild {
                 kotlin.system.exitProcess(0)
             }
             "sleep" -> Thread.sleep(5000)
+            // 短促但可被扫描可靠观察的小睡：约 400ms 远大于 100ms 扫描间隔，保证监管线程一定看得到，
+            // 又会自行退出——churn 守护件的孙进程用它，避免「太短命扫描漏看、负向用例变空转」。
+            "mini-nap" -> Thread.sleep(400)
             "long-sleep" -> Thread.sleep(60000)
             "tree" -> {
                 ProcessBuilder(javaCommand(), "-cp", fixtureClasspath(), GuardChild::class.java.name, "long-sleep")
@@ -498,6 +542,47 @@ object GuardChild {
                 Thread.sleep(1000)
                 // 子孙进程还握着继承来的 stdout 管道时退出。
                 kotlin.system.exitProcess(0)
+            }
+            // fork 密集但良性的守护看守件：按「小批量并发」循环 fork 短命孙进程——每批同时起 2 个（并发恒定 2，
+            // 远低于顶桩 4），两个都跑完再下一批，自身始终长寿命。孙进程存活约 400ms（mini-nap）确保被 100ms 扫描
+            // 观察。累计见过的不同 pid 随批数持续上涨（每批 +2），但同一时刻并发存活恒为 2——用于「不误判溢出」的
+            // 负向用例。批量并发是为让累计在观察窗口内确定性越顶：逐个串行 fork 每轮耗 JVM 启动 + 400ms 太久，
+            // 窗口内累计达不到顶桩之上，负向用例便空转通过、检验不到累计口径与并发口径的差异。
+            "churn-descendant" -> {
+                val total = args[1].toInt()
+                var forked = 0
+                while (forked < total) {
+                    val batch = mutableListOf<Process>()
+                    repeat(minOf(2, total - forked)) {
+                        batch += ProcessBuilder(
+                            javaCommand(),
+                            "-cp",
+                            fixtureClasspath(),
+                            GuardChild::class.java.name,
+                            "mini-nap",
+                            "0",
+                        ).inheritIO().start()
+                    }
+                    forked += batch.size
+                    batch.forEach { it.waitFor() }
+                }
+                // 全部 fork 完后继续长寿命驻留，期间不再新增子孙（观察溢出口径是否回落/收敛）。
+                Thread.sleep(60000)
+            }
+            // 真溢出：一次性同时 fork N 个长寿命孙进程，并发存活数 genuinely 越上限——用于「真溢出仍被抓」的正向用例。
+            "fanout-descendant" -> {
+                val count = args[1].toInt()
+                repeat(count) {
+                    ProcessBuilder(
+                        javaCommand(),
+                        "-cp",
+                        fixtureClasspath(),
+                        GuardChild::class.java.name,
+                        "long-sleep",
+                        "0",
+                    ).inheritIO().start()
+                }
+                Thread.sleep(60000)
             }
         }
     }

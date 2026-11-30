@@ -66,6 +66,13 @@ class RunOutputGuardTest {
         return h
     }
 
+    /**
+     * 造一个子孙数顶桩为 [cap] 的预算：上限经 internal 可变属性在首次触碰惰性 `supervisor` 之前注入，
+     * 不改公开构造签名（生产恒用默认 1024，小顶桩只为让溢出语义在测试里低成本触发）。
+     */
+    private fun budgetWithDescendantCap(cap: Int): OutputBudget =
+        OutputBudget(64 * 1024, 1024 * 1024).apply { maxDescendants = cap }
+
     private fun waitDone(h: BotProcessHandle) {
         assertTrue(h.process.waitFor(6, TimeUnit.SECONDS), "子进程必须在外部期限内退出")
         assertTrue(h.awaitPump(4), "泵必须在外部期限内结束")
@@ -338,11 +345,22 @@ class RunOutputGuardTest {
     fun forkIntensiveBenignDaemonIsNotFalsePositiveOverflow() {
         // 小型顶桩 maxDescendants=4：churn 守护件按小批量（每批并发 2 < 4）循环 fork 累计 10 个短命孙进程，
         // 累计见过的不同 pid 远超 4，但同一时刻并发存活恒为 2。累计口径必误判溢出，并发口径（本修复）不会。
-        val b = OutputBudget(64 * 1024, 1024 * 1024, maxDescendants = 4)
-        start(child("churn-descendant", 10), File(dir, "churn.log"), b, 8000)
+        val b = budgetWithDescendantCap(4)
+        val root = child("churn-descendant", 10)
+        start(root, File(dir, "churn.log"), b, 8000)
         try {
-            // 等够 3 秒（约 5 批、覆盖多个 100ms 扫描周期），期间累计观察数确定性越顶桩 4——若按累计口径早该判溢出。
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3000)
+            // 先确认回归条件确曾触发：监管累计准入观察树的不同子孙数越过旧上限（> 4）。若观察不足，
+            // 负向用例就空转通过、检验不到累计/并发口径差异——故轮询等累计数越顶，而非固定睡一段时间。
+            val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6000)
+            while (b.supervisor.admittedTotalOf(root) <= 4 && System.nanoTime() < observed) {
+                Thread.sleep(50)
+            }
+            assertTrue(
+                b.supervisor.admittedTotalOf(root) > 4,
+                "必须先确认监管已观察到超过旧上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），负向用例才算真正触发回归条件",
+            )
+            // 回归条件确曾触发后，再给一两个扫描周期让潜在误判浮现，断言仍不判 descendant-count。
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
             while (System.nanoTime() < deadline) Thread.sleep(50)
             val reason = b.failureReason()
             assertTrue(
@@ -351,15 +369,19 @@ class RunOutputGuardTest {
             )
         } finally {
             b.supervisor.close()
+            // churn 孙进程虽短命自行退出，收尾仍按根进程整棵子孙树兜底强杀，不把在飞孙进程漏成孤儿。
+            root.toHandle().descendants().forEach { it.destroyForcibly() }
+            if (root.isAlive) root.destroyForcibly()
         }
     }
 
     @Test
     @DisplayName("真溢出仍被抓：同时 fork 超出上限的并发存活子孙")
     fun genuineConcurrentOverflowIsStillCaught() {
-        // 小型顶桩 maxDescendants=4：fanout 一次性同时 fork 6 个长寿命孙进程，并发存活数 genuinely 越上限。
-        val b = OutputBudget(64 * 1024, 1024 * 1024, maxDescendants = 4)
-        start(child("fanout-descendant", 6), File(dir, "fanout.log"), b, 8000)
+        // 小型顶桩 maxDescendants=4：fanout 一次性同时 fork 6 个长寿命孙进程，并发存活数确实越上限。
+        val b = budgetWithDescendantCap(4)
+        val root = child("fanout-descendant", 6)
+        start(root, File(dir, "fanout.log"), b, 8000)
         try {
             // 扫描间隔 100ms，等够 2.5 秒让监管线程观察并判定。
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2500)
@@ -371,6 +393,45 @@ class RunOutputGuardTest {
             assertTrue(reason.contains("descendant-count"), "并发真溢出必须以 descendant-count 判失败，实际：$reason")
         } finally {
             b.supervisor.close()
+            // 溢出时顶桩只收进前 4 个孙进程进观察树，越顶的第 5/6 个不在树里、监管器不会替我们收——
+            // 测试自己按根进程的整棵子孙树兜底强杀，不把可存活 60 秒的孙进程漏成孤儿（`owned` 只跟踪根进程）。
+            root.toHandle().descendants().forEach { it.destroyForcibly() }
+            if (root.isAlive) root.destroyForcibly()
+        }
+    }
+
+    @Test
+    @DisplayName("恰好顶在上限且高周转的守护件不误报溢出：进程在剔除后退出腾出名额")
+    fun boundaryChurnAtExactCapIsNotFalsePositiveOverflow() {
+        // 边界回归（快照遍历期间进程退出致误超限那处 BUG 的现实形态）：boundary 守护件始终保持并发存活数
+        // 恒等于上限 4（一个退出立刻补一个）、从不越上限，持续高周转。 buggy 形态下「恰好顶在上限、有进程在
+        // 剔除之后退出」会让死条目占位 + 同进程被当新候选而误报超限；修复后表满被拦时再剔死条目复核，
+        // 腾出名额即准入，不误报。总 fork 16 个（并发 4 的 4 倍）保证高周转覆盖多个扫描周期。
+        val b = budgetWithDescendantCap(4)
+        val root = child("boundary-churn-descendant", 4)
+        start(root, File(dir, "boundary-churn.log"), b, 8000)
+        try {
+            // 先确认回归条件确曾触发：累计准入观察树的不同子孙数越上限（> 4，高周转必然达到）。
+            val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6000)
+            while (b.supervisor.admittedTotalOf(root) <= 4 && System.nanoTime() < observed) {
+                Thread.sleep(50)
+            }
+            assertTrue(
+                b.supervisor.admittedTotalOf(root) > 4,
+                "必须先确认监管在边界高周转下累计观察到超过上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），才算真正踩到边界回归条件",
+            )
+            // 回归条件确曾触发后再给几个扫描周期，断言仍不判 descendant-count。
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+            while (System.nanoTime() < deadline) Thread.sleep(50)
+            val reason = b.failureReason()
+            assertTrue(
+                reason == null || !reason.contains("descendant-count"),
+                "恰好顶在上限、并发从不越限的高周转守护件不得误报 descendant-count 溢出，实际：$reason",
+            )
+        } finally {
+            b.supervisor.close()
+            root.toHandle().descendants().forEach { it.destroyForcibly() }
+            if (root.isAlive) root.destroyForcibly()
         }
     }
 
@@ -569,7 +630,7 @@ object GuardChild {
                 // 全部 fork 完后继续长寿命驻留，期间不再新增子孙（观察溢出口径是否回落/收敛）。
                 Thread.sleep(60000)
             }
-            // 真溢出：一次性同时 fork N 个长寿命孙进程，并发存活数 genuinely 越上限——用于「真溢出仍被抓」的正向用例。
+            // 真溢出：一次性同时 fork N 个长寿命孙进程，并发存活数确实越上限——用于「真溢出仍被抓」的正向用例。
             "fanout-descendant" -> {
                 val count = args[1].toInt()
                 repeat(count) {
@@ -582,6 +643,47 @@ object GuardChild {
                         "0",
                     ).inheritIO().start()
                 }
+                Thread.sleep(60000)
+            }
+            // 恰好顶在上限的边界守护件：始终保持 N 个并发存活（一个退出立刻补一个），持续高周转。
+            // 并发数恒等于上限、从不越上限——用于「顶到上限且有进程在剔除后退出也不误报溢出」的边界回归用例
+            // （正是快照遍历期间进程退出致误超限那处 BUG 的现实形态）。args[1] 为并发数，args[2] 为总 fork 数上限。
+            "boundary-churn-descendant" -> {
+                val concurrency = args[1].toInt()
+                // args[2] 缺省时总 fork 数取并发数的 4 倍（保证足够高周转覆盖多个扫描周期）
+                val totalForks = if (args.size > 2) args[2].toInt() else concurrency * 4
+                fun spawnGrandchild() = ProcessBuilder(
+                    javaCommand(),
+                    "-cp",
+                    fixtureClasspath(),
+                    GuardChild::class.java.name,
+                    "mini-nap",
+                    "0",
+                ).inheritIO().start()
+                val live = ArrayDeque<Process>()
+                var forked = 0
+                // 先补满并发池
+                while (live.size < concurrency && forked < totalForks) {
+                    live += spawnGrandchild()
+                    forked++
+                }
+                // 高周转主循环：只要池里有人退出就补一个新的，保持并发恒定，直到达到总 fork 数。
+                while (forked < totalForks) {
+                    val it = live.iterator()
+                    while (it.hasNext()) {
+                        val g = it.next()
+                        if (!g.isAlive) {
+                            it.remove()
+                            if (forked < totalForks) {
+                                live += spawnGrandchild()
+                                forked++
+                            }
+                        }
+                    }
+                    Thread.sleep(20)
+                }
+                // 等池里最后一批跑完后继续长寿命驻留。
+                live.forEach { it.waitFor() }
                 Thread.sleep(60000)
             }
         }

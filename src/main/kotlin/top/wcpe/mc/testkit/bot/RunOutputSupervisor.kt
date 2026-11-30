@@ -29,6 +29,9 @@ internal class RunOutputSupervisor(
          * 复用了同一 pid 的新进程由快照以新句柄重新登记、不会被这条已剔除的旧句柄误代表。
          */
         val tree = LinkedHashSet<ProcessHandle>()
+
+        /** 累计准入过观察树的不同子孙数（不随剔除减少）：仅供测试确认「回归条件确曾触发」，生产逻辑不读。 */
+        var admittedTotal = 0
         var stopping = false
         var stoppedAt = 0L
         var escalated = false
@@ -172,6 +175,14 @@ internal class RunOutputSupervisor(
     @Synchronized
     fun owns(pid: Long): Boolean = children.any { !it.retired && it.process.pid() == pid && it.process.isAlive }
 
+    /**
+     * [process] 这棵登记进程累计准入过观察树的不同子孙数（不随剔除减少）。仅测试用以确认
+     * 「回归条件（累计观察越旧上限）确曾触发」——否则负向用例可能因观察不足而空转通过。未登记返回 0。
+     */
+    @Synchronized
+    fun admittedTotalOf(process: Process): Int =
+        children.firstOrNull { it.process === process }?.admittedTotal ?: 0
+
     /** 本 JVM 当前全部子孙进程；一次调用只扫一遍进程表。 */
     private fun scan(): List<ProcessHandle> = ProcessHandle.current().descendants().use { it.toList() }
 
@@ -192,10 +203,37 @@ internal class RunOutputSupervisor(
         snapshot.forEach { ph ->
             if (ph.pid() in roots) return@forEach
             val c = ownerOf(ph, roots, byPid, owners) ?: return@forEach
-            if (c.tree.any { it.pid() == ph.pid() && it.isAlive }) return@forEach
-            if (c.tree.size < maxDescendants) c.tree += ph else overflow = true
+            // 去重按完整 ProcessHandle 身份（pid 相等）而非「此刻是否存活」：快照在遍历前抓取，
+            // 候选进程可能在剔除之后、遍历到它之前退出——若把存活当去重条件，已退出的旧条目仍占名额、
+            // 同一进程又被当新候选，恰好顶到上限时即便没有第 max+1 个也会误报超限。
+            if (ph in c.tree) return@forEach
+            // 已退出的候选不计：它只是快照抓过之后正常退出的进程，不该占名额也不该触发超限。
+            if (!ph.isAlive) return@forEach
+            if (c.tree.size < maxDescendants) {
+                if (c.tree.add(ph)) c.admittedTotal++
+            } else if (!tryAdmitOrOverflow(c, ph)) {
+                overflow = true
+            }
         }
         if (overflow) budget.fail("RUN_FAIL descendant-count")
+    }
+
+    /**
+     * 候选 [ph] 在表尺寸达上限时的准入裁决，返回 true 表示已妥善处置（准入或本就不该算溢出），false 表示真溢出。
+     *
+     * 快照是过去式，遍历期间表内条目可能已退出，「尺寸达上限」可能是死条目占位造成的假象。故先把 [c] 的树
+     * 再剔一遍死条目：剔除后腾出名额则准入 [ph]（不是溢出）；仍满员才数**仍存活**的条目——只有存活数仍达上限、
+     * 且 [ph] 此刻仍是与之不同的**新**存活进程，才是真的第 max+1 个并发存活子孙（返回 false）。恰好顶在上限、
+     * 有进程在剔除后正常退出的情形，复核后腾出名额被准入，不误报。
+     */
+    private fun tryAdmitOrOverflow(c: Child, ph: ProcessHandle): Boolean {
+        pruneTree(c)
+        if (!ph.isAlive) return true
+        if (c.tree.size < maxDescendants) {
+            if (c.tree.add(ph)) c.admittedTotal++
+            return true
+        }
+        return false
     }
 
     /**

@@ -640,6 +640,12 @@ object NodeRuntimeProbeMain {
             appendLine("agent-sentinel=${System.getProperty("node.runtime.agent.sentinel").orEmpty()}")
             appendLine("backend-name=${System.getenv("MC_TESTKIT_E2E_BACKEND_NAME").orEmpty()}")
             appendLine("scenario=${System.getenv("MC_TESTKIT_E2E_SCENARIO").orEmpty()}")
+            // 钩子端到端证据：进程起动时读cwd下钩子写入的哨兵文件——文件在起动时刻仍存在，
+            // 证明钩子的写入存活过了全部 prepare/stage 重建（没有该文件的用例不输出该行，行为不变）
+            val hookSentinel = Path.of("hook-sentinel.txt")
+            if (Files.exists(hookSentinel)) {
+                appendLine("hook-sentinel=${Files.readString(hookSentinel).trim()}")
+            }
         }
         Files.writeString(
             Path.of("runtime-probe.properties"),

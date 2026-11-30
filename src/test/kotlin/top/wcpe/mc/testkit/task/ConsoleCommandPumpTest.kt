@@ -154,20 +154,25 @@ class ConsoleCommandPumpTest {
     fun stopForwardingOnceTargetExits() {
         val sink = ByteArrayOutputStream()
         val targetAlive = AtomicBoolean(true)
-        // 输入足够长，确保线程会在中途观察到「目标已退出」
         val source = ByteArrayInputStream("cmd1\ncmd2\ncmd3\n".toByteArray(StandardCharsets.UTF_8))
 
+        // 确定性构造而非竞态：handler 在泵循环内、写 cmd1 之前把「目标存活」翻为 false，
+        // 于是 cmd1 仍被投递（翻转发生在它自己的存活检查之后），而下一次循环读 cmd2 时
+        // `if (!targetAlive()) break` 必然命中——不依赖线程调度先后，慢 CI / 快 CI 都稳定。
+        // （旧写法在泵启动后才从测试线程翻标志，内存流太小，泵常在被翻标志前就吃完了全部输入。）
         val pump = startConsoleCommandPump(
             source = source,
             sink = sink,
             targetAlive = { targetAlive.get() },
+            handler = ConsoleLineHandler { line ->
+                if (line == "cmd1") targetAlive.set(false)
+                line
+            },
         )
-        // 让线程跑起来后立刻标记目标退出
-        targetAlive.set(false)
         awaitPump(pump)
 
         val delivered = sink.toString(StandardCharsets.UTF_8.name()).lines().filter { it.isNotEmpty() }
-        assertTrue(delivered.size < 3, "目标退出后不应继续投递全部命令，实际投递：$delivered")
+        assertEquals(listOf("cmd1"), delivered, "目标退出后只应投递退出前已进行中的 cmd1，实际投递：$delivered")
     }
 
     @Test

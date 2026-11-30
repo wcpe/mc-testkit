@@ -104,6 +104,45 @@ internal fun provisionStagedServerJar(runDirectory: File, key: String): File =
 object ServerLauncher {
 
     /**
+     * 启动令牌系统属性名：每次启动注入 `-Dmc-testkit.launch-token=<uuid>` 到服务端 JVM 命令行。
+     *
+     * 该令牌是**本轮启动的唯一标识**：穿透包装层兜底认领真 JVM 时按它从全量进程表认回——
+     * 同账号另一项目的同名后端（命令行里同样有 `.mc-testkit-<key>-server.jar`）**没有**这个令牌，
+     * 从而不会被误并进来误杀（见 [ServerProcessTracker]）。
+     */
+    internal const val LAUNCH_TOKEN_PROPERTY = "mc-testkit.launch-token"
+
+    /**
+     * 本 JVM 内「进程 → 其启动令牌」的登记表（穿透包装层兜底认领的唯一凭据来源）。
+     *
+     * 进程对象作弱生命周期的 key 即可：编排侧进程收尾后会把它从追踪表一并移除（见编排层），
+     * 不会随 Gradle daemon 长期累积。
+     */
+    private val launchTokens = java.util.concurrent.ConcurrentHashMap<Process, String>()
+
+    /** 登记某进程的启动令牌（[launch] 内部调用）。 */
+    private fun registerLaunchToken(process: Process, token: String) {
+        launchTokens[process] = token
+    }
+
+    /**
+     * 取某进程启动时注入的令牌；未登记（非 [launch] 起的进程 / 旧路径）时返回 null。
+     *
+     * 兜底认领真 JVM 只信这个令牌：它唯一、不可伪造、随命令行进 JVM，比节点名前缀可靠。
+     */
+    internal fun launchTokenOf(process: Process): String? = launchTokens[process]
+
+    /**
+     * 移除某进程的启动令牌登记（进程收尾后调用，防 Gradle daemon 长期持有已退出进程的条目）。
+     *
+     * 防误杀的关键 invariant：令牌只在「本轮追踪还活着」期间有效；条目移除后，即便全量进程表
+     * 扫到带该令牌的残留进程（理论上只剩本轮自己的孤儿），也不再被任何后续操作认领。
+     */
+    internal fun unregisterLaunchToken(process: Process) {
+        launchTokens.remove(process)
+    }
+
+    /**
      * 后台启动一个服务端 / 代理进程。
      *
      * @param jar 要运行的 jar（由 [ServerJarProvisioner] 解析得到）。
@@ -142,7 +181,13 @@ object ServerLauncher {
         if (pidFile.exists()) pidFile.delete()
         provisionClasspathFile(runDirectory, key).takeIf(File::exists)?.delete()
 
-        val bare = buildCommand(jar, runDirectory, key, jvmArgs, serverArgs, javaPath, logger)
+        // 注入本轮唯一的启动令牌到 JVM 命令行（-D 系统属性，放在 jar / 主类之前属 JVM 参数）：
+        // 穿透包装层兜底认领真 JVM 时按它认回，同账号另一项目的同名后端没有这个令牌，不会被误杀。
+        // 令牌写在命令行里（而非环境变量）：re-exec / PTY 形态的真 JVM 命令行继承它，且可在全量
+        // 进程表的命令行视图中读到（环境变量读不到）。
+        val launchToken = java.util.UUID.randomUUID().toString()
+        val jvmArgsWithToken = jvmArgs + "-D$LAUNCH_TOKEN_PROPERTY=$launchToken"
+        val bare = buildCommand(jar, runDirectory, key, jvmArgsWithToken, serverArgs, javaPath, logger)
         val process: Process
         if (pty) {
             logger("按 pty4j 启动（附加控制台）：优先使用 Windows ConPTY，服务端将拿到真终端")
@@ -170,6 +215,8 @@ object ServerLauncher {
             process.destroyForcibly()
             throw IllegalStateException("无法写入 pid 文件 ${pidFile.absolutePath}，已强制结束刚启动的进程以免残留。", ex)
         }
+        // 登记启动令牌：穿透包装层的兜底认领只信它（见 launchTokenOf / ServerProcessTracker）
+        registerLaunchToken(process, launchToken)
         logger("已启动进程：key=$key pid=${process.pid()} jar=${jar.name} log=${logFile.absolutePath}")
         return process
     }

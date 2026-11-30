@@ -26,7 +26,7 @@ template/
     src/main/kotlin/com/example/e2e/
       McTestkitE2eHarnessPlugin.kt  # 桩主体：入服派发场景、发控制消息、写结果文件、收尾关服
       HarnessConfig.kt              # 读 config.yml 的场景配置（纯数据）
-      ScenarioName.kt               # 场景枚举（内置 smoke / example-bot / cross-server / continuous-stress / multi-bot / crash-takeover / serve 空闲）
+      ScenarioName.kt               # 场景枚举（内置 smoke / example-bot / cross-server / continuous-stress / multi-bot / crash-takeover / quit-reconnect / serve 空闲）
       ScenarioResultWriter.kt       # 把 PASS/FAIL 写成 <scenario>.properties（测试结论真源）
     src/main/resources/
       plugin.yml                    # 桩插件描述
@@ -39,6 +39,7 @@ template/
       lib/{env,messages,normalize}.js  # 环境变量读取 / 消息等待 / 文本归一（纯函数）
       scenarios/exampleBot.js    # 机器人驱动示例（同目录还有 crossServerBot / continuousStress / multiBot / crashTakeover / execCommandDemo）
       scenarios/execCommandDemo.js  # 示范 execCommand：以服务端 console 身份执行命令（FR-31，不需 bot 有 OP）
+      scenarios/quitReconnect.js # 受控重连示例：quit → 离场 ≥30s → 同身份重进（桩侧三态观测判定）
   README.md       # 本文件
 ```
 
@@ -50,7 +51,7 @@ template/
 
 1. **结果文件**：桩把结论写成 `<scenario>.properties`，键 `status`（`PASS`/`FAIL`）+ `message`。编排的 verify 任务**只认这个文件**判定。见 `ScenarioResultWriter.kt`。
 2. **控制协议**：桩经聊天通道向机器人发 `E2E_READY:<scenario>` 等消息（载荷走 `:` 后缀）。见桩里的 `sendControlMessage` 与机器人 `lib/messages.js`。跨服 / 崩溃接管示例还另用 **template 约定标记**（`E2E_CLUSTER_ARRIVED` 到达确认、`E2E_TRIGGER_CRASH` 触发默认后端模拟宕机）——属示例约定、**非冻结契约**，消费方可按业务替换。
-3. **环境变量**：机器人连接 / 超时等参数以 `MC_TESTKIT_E2E_BOT_` 为前缀（如 `MC_TESTKIT_E2E_BOT_HOST` / `_PORT` / `_USERNAME` / `_VERSION` / `_CONNECT_TIMEOUT_MS` / `_RETRY_DELAY_MS` / `_READY_TIMEOUT_MS`）。由编排在启动机器人时注入。见 `connectAndWait.js`。
+3. **环境变量**：机器人连接 / 超时等参数以 `MC_TESTKIT_E2E_BOT_` 为前缀（如 `MC_TESTKIT_E2E_BOT_HOST` / `_PORT` / `_USERNAME` / `_VERSION` / `_CONNECT_TIMEOUT_MS` / `_RETRY_DELAY_MS` / `_READY_TIMEOUT_MS` / `_RECONNECT_DELAY_MS`）。由编排在启动机器人时注入。见 `connectAndWait.js`。
 
 > 这些名字是 mc-testkit 的冻结契约，**不要在模板里改名**，否则编排与桩 / 机器人对不上。改场景逻辑、加新场景是自由的；改协议 / 结果文件键 / env 名不是。
 
@@ -135,3 +136,4 @@ npm run connect-and-wait
 - 桩骨架已**兼容 Folia**：`plugin.yml` 声明 `folia-supported: true`（否则 Folia 拒绝加载插件），运行期探测到 Folia 时改用 `GlobalRegionScheduler` 调度（否则用 Bukkit 调度器），同一份桩可直接用于 Paper 或 Folia 后端、无需改代码（用反射调用，不引入对 Folia 专有 API 的编译依赖）。仅在 Paper 上跑可删 `folia-supported`（Paper 忽略它）。
 - **持久手测 serve 空闲场景**（`ScenarioName.SERVE`，持久手测 serve）：mc-testkit 的 `serve<Key>` 任务（起拓扑挂住供真人客户端手测）经保留场景 id `__mc_testkit_serve__` 下发，桩据此**空闲**——不驱动任何场景、不挂超时、不写结果、不关服。这是 serve 模式的对接点，**不要删**（删了 serve 起服后桩会默认跑 `smoke` 把服务端关掉）；它不是业务场景，无需为它写 bot。
 - **执行服务端命令**（FR-31）：`execCommand(bot, 'time set day')` 走**插件消息 console 通道**，服务端以 console 身份执行，**不需要 bot 有 OP**；`await` 后直接判 `result.ok`，不会 reject。**它拿不到命令的业务输出**——`ok` 只表示「命令被服务端接受并执行」，`output` 是执行结果说明（未被接受的原因 / 抛出的异常）。要看执行效果，用服务端断言或由桩在命令后检查世界状态；实际输出仍在服务端控制台日志里。反过来，`bot.chat('/time set day')` 走玩家权限路径，**必须** `bot { op = true }`，但正因如此才会真的过一遍被测插件的命令拦截与权限校验。示范见 `bot/src/scenarios/execCommandDemo.js`（action `exec-command-demo`，需照第 3 节在桩侧与编排侧同步登记同一个 id 才能真正跑起来）。
+- **受控重连（quit → 离场 N 秒 → 同身份重进）**：`bot/src/scenarios/quitReconnect.js` + 桩侧 `QUIT_RECONNECT` 分支演示完整范式——bot 用 `reconnectOnDisconnect({ delayMs })` 向内核逐次指定离场窗口下界（自断开的 end 事件起计，服务端可见离场必然 ≥ 该值），桩侧用三态状态机观测判定：首进采样登记身份 → quit 瞬间记时并挂**离场期中段采样**（`runLater`，验证窗口过半时该身份仍离线）→ 重进终采比对 UUID（同身份）并断言实际离场窗口 ≥ 场景约定下界。会话租约 TTL、离场清场、重进恢复类业务把三态采样点的读取替换为自己的插件内部状态即可。进程级缺省延迟可用契约 env `MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS` 覆盖（缺省 3000，崩溃接管语义不变）；**注意 bot 包须 ≥ 0.4.0**——旧版内核不认识 `delayMs`，会按 3 秒缺省重连，桩侧会以「离场窗口不足」如实判负。

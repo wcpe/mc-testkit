@@ -41,6 +41,15 @@ class McTestkitContractTest {
     }
 
     @Test
+    @DisplayName("断线重连延迟环境变量应保持固定契约")
+    fun useStableReconnectDelayEnvironmentVariable() {
+        // 机器人内核据此解析「end 事件 → 发起重连」的进程级缺省延迟（缺省 3000ms，崩溃接管语义）；
+        // 拼写一经发布即契约——消费方经 bot { env(...) } 或 shell env 按名覆盖
+        assertEquals("MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS", McTestkitEnv.BOT_RECONNECT_DELAY_MS)
+        assertTrue(McTestkitEnv.BOT_RECONNECT_DELAY_MS.startsWith(McTestkitEnv.PREFIX))
+    }
+
+    @Test
     @DisplayName("不同命名风格的声明应生成稳定的任务名称")
     fun generateStableTaskNamesAcrossNamingStyles() {
         assertEquals("prepareE2eBuySuccess", McTestkitTaskNames.prepare("buySuccess"))

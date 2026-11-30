@@ -11,7 +11,9 @@ const { normalizeText, formatReason } = require('./lib/normalize')
 // 职责（通用内核，不含任何业务场景）：
 // 1. 读 MC_TESTKIT_E2E_* 契约环境变量（docs/API.md §3.3）组装连接 / 超时 / 压测配置；
 // 2. 裸 TCP 探测端口 → mineflayer 登录 → spawn 后按 action 从注入的 scenarios 表取场景驱动；
-// 3. 连接失败按重试间隔重连直到总超时；崩溃接管场景支持「断线后经代理重连到存活后端」；
+// 3. 连接失败按重试间隔重连直到总超时；断线重连（崩溃接管 / 受控重连）支持
+//    「断线 → 按可配延迟 → 重连」：崩溃接管经代理 fallback 到存活后端，受控重连可指定
+//    更大的离场窗口（如 quit 后 ≥30s 再同身份重进）；
 // 4. 优雅收尾（SIGINT / SIGTERM），不残留连接。
 //
 // 场景驱动函数签名：async ({ bot, config, log, reconnectOnDisconnect }) => {}
@@ -21,17 +23,20 @@ const { normalizeText, formatReason } = require('./lib/normalize')
 const STRESS_BOT_EARLY_STOP_SECONDS = 10
 // 压测 bot 最短施压秒数下限（避免极短时长配置把施压窗口压到 0）
 const STRESS_BOT_MIN_DURATION_SECONDS = 5
-// 崩溃接管：当前后端宕机断线后，等这么久再经代理重连——给宕机后端端口关闭 + 代理感知留时间，
-// 避免重连又落回正在退出的后端
-const RECONNECT_AFTER_CRASH_DELAY_MS = 3000
+// 断线重连延迟的缺省毫秒数：崩溃接管场景下，给宕机后端端口关闭 + 代理感知留时间，
+// 避免重连又落回正在退出的后端。可用环境变量 MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS 覆盖（契约，
+// docs/API.md §3.3），场景也可在 reconnectOnDisconnect({ delayMs }) 逐次指定更大的离场窗口
+//（如「玩家 quit → 离场 ≥30s → 同身份重进」的会话状态机验收）。
+const RECONNECT_DELAY_FALLBACK_MS = 3000
 
 /**
  * 启动一个 mc-testkit E2E 机器人。
  *
  * @param {Object} options
  * @param {Object<string, Function>} options.scenarios action → 场景驱动函数（见文件头注释的签名）。
+ * @param {Object} [options.deps] 测试注入接缝（可选，非契约）：覆盖 net/mineflayer/定时器等副作用依赖。
  */
-function runBot({ scenarios }) {
+function runBot({ scenarios, deps = {} }) {
   const config = {
     // 场景动作：决定分发到哪个场景驱动，须与桩侧场景 id、编排声明一致
     action: envValue('MC_TESTKIT_E2E_BOT_ACTION', 'unspecified'),
@@ -48,6 +53,10 @@ function runBot({ scenarios }) {
     connectTimeoutMs: envInt('MC_TESTKIT_E2E_BOT_CONNECT_TIMEOUT_MS', 300000),
     retryDelayMs: envInt('MC_TESTKIT_E2E_BOT_RETRY_DELAY_MS', 3000),
     readyTimeoutMs: envInt('MC_TESTKIT_E2E_BOT_READY_TIMEOUT_MS', 60000),
+    // 断线重连延迟（毫秒）：「end 事件 → 发起重连」的间隔。崩溃接管只需几秒（给端口关闭留时间），
+    // 而「玩家离场 N 秒再同身份重进」类会话状态机验收需要几十秒——故开成契约 env，
+    // 场景还可在 reconnectOnDisconnect({ delayMs }) 逐次覆盖本值
+    reconnectDelayMs: envInt('MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS', RECONNECT_DELAY_FALLBACK_MS),
     // ── 压测维度（压测编排；仅 continuous-stress 场景用）──
     // 每 bot 序号 + 共享种子：seed ^ botIndex 播种确定性 RNG，使各 bot 可复现且互异
     botIndex: envInt('MC_TESTKIT_E2E_BOT_INDEX', 0),
@@ -60,6 +69,14 @@ function runBot({ scenarios }) {
       ) * 1000
   }
 
+  // 测试注入接缝（deps，非契约）：默认取真实实现；单测注入假件钉「断线 → 延迟 → 重连」的时序，
+  // 不起真服。connectMineflayer / 端口探测 / 定时器三处副作用都可替换。
+  const createConnection = deps.createConnection || net.createConnection
+  const createBot = deps.createBot || mineflayer.createBot
+  const setTimeoutImpl = deps.setTimeout || setTimeout
+  const clearTimeoutImpl = deps.clearTimeout || clearTimeout
+  const exitProcess = deps.exitProcess || ((code) => process.exit(code))
+
   let startedAt = Date.now()
   let currentBot = null
   let spawned = false
@@ -67,9 +84,12 @@ function runBot({ scenarios }) {
   let retryTimer = null
   let scenarioStarted = false
   let portProbeInFlight = false
-  // 崩溃接管：场景登记期望重连后，下面两个变量驱动「断线 → 经代理 fallback 重连到存活后端」
+  // 崩溃接管 / 受控重连：场景登记期望重连后，下面三个变量驱动「断线 → 延迟 → 重连」
   let reconnectExpected = false
   let reconnectPending = null
+  // 本次重连的延迟覆盖（毫秒；null 表示用 config.reconnectDelayMs）：
+  // reconnectOnDisconnect({ delayMs }) 逐次指定，生效后复位——下一次登记不带参数时回到 env/缺省
+  let reconnectDelayOverrideMs = null
 
   function log(message) {
     console.log(`[E2E-BOT][${config.action}] ${message}`)
@@ -77,7 +97,7 @@ function runBot({ scenarios }) {
 
   function clearRetryTimer() {
     if (retryTimer) {
-      clearTimeout(retryTimer)
+      clearTimeoutImpl(retryTimer)
       retryTimer = null
     }
   }
@@ -91,11 +111,11 @@ function runBot({ scenarios }) {
     const elapsed = Date.now() - startedAt
     if (elapsed >= config.connectTimeoutMs) {
       log(`连接超时，停止重试。最后原因: ${reason}`)
-      process.exit(1)
+      exitProcess(1)
       return
     }
     log(`连接失败，${config.retryDelayMs}ms 后重试。原因: ${reason}`)
-    retryTimer = setTimeout(waitForServerPort, config.retryDelayMs)
+    retryTimer = setTimeoutImpl(waitForServerPort, config.retryDelayMs)
   }
 
   // 优雅收尾：移除监听、断开 bot、延迟退出，避免残留连接。
@@ -113,7 +133,7 @@ function runBot({ scenarios }) {
         // 忽略断开异常
       }
     }
-    setTimeout(() => process.exit(code), 50)
+    setTimeoutImpl(() => exitProcess(code), 50)
   }
 
   // action → 场景驱动分发表：消费方经 scenarios 注入自己的 action → 驱动函数。
@@ -127,10 +147,21 @@ function runBot({ scenarios }) {
     }
   }
 
-  // 场景登记「断线后重连」（崩溃接管）：设置期望并返回一个在「重连后再次 spawn」时 resolve（带新 bot）
-  // 的 Promise。默认后端宕机会断开本连接，经代理 fallback 重连到存活后端后，新 bot 经此 Promise 交回场景。
-  function reconnectOnDisconnect() {
+  // 场景登记「断线后重连」（崩溃接管 / 受控重连）：设置期望并返回一个在「重连后再次 spawn」时
+  // resolve（带新 bot）的 Promise。默认后端宕机会断开本连接，经代理 fallback 重连到存活后端后，
+  // 新 bot 经此 Promise 交回场景。
+  //
+  // options.delayMs（可选）：本次重连的「断线 → 发起重连」延迟覆盖（毫秒），自 end 事件起计——
+  // 服务端可见的离场窗口必然 ≥ 该值（重连登录还要再花一点时间）。缺省用
+  // MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS（再缺省 3000ms）。崩溃接管只需几秒（给宕机后端端口关闭
+  // 留时间）；「玩家 quit → 离场 ≥30s → 同身份重进」类会话状态机验收在此传 30000。
+  // 覆盖只生效一次：本次重连落地后复位，下一次登记不带参数即回到 env / 缺省。
+  function reconnectOnDisconnect(options = {}) {
     reconnectExpected = true
+    const override = options && Number.isFinite(options.delayMs) && options.delayMs >= 0
+      ? Math.round(options.delayMs)
+      : null
+    reconnectDelayOverrideMs = override
     return new Promise((resolve) => {
       reconnectPending = resolve
     })
@@ -157,7 +188,7 @@ function runBot({ scenarios }) {
       return
     }
     portProbeInFlight = true
-    const socket = net.createConnection({ host: config.host, port: config.port }, () => {
+    const socket = createConnection({ host: config.host, port: config.port }, () => {
       portProbeInFlight = false
       socket.end()
       connectMineflayer()
@@ -187,7 +218,7 @@ function runBot({ scenarios }) {
       `端口已开放，开始 mineflayer 登录 ${config.host}:${config.port}，用户名=${config.username}，auth=${config.auth}` +
         `${config.version ? `，version=${config.version}` : ''}`
     )
-    const bot = mineflayer.createBot(options)
+    const bot = createBot(options)
     currentBot = bot
     let settledBeforeSpawn = false
 
@@ -262,15 +293,19 @@ function runBot({ scenarios }) {
       }
       log(`连接结束: ${formatted}`)
       if (reconnectExpected && !exiting) {
-        // 场景期望重连（崩溃接管）：当前后端已宕机，刷新重试预算后经代理重连——代理 fallback 到存活后端
+        // 场景期望重连（崩溃接管 / 受控重连）：刷新重试预算后按解析出的延迟重连。
+        // 延迟自本 end 事件起计——服务端在断开即刻已把玩家判离线，故服务端可见的离场窗口
+        // 必然 ≥ 该值（端口探测 + 登录握手只会让它更长），场景可据此钉「离场 ≥N 秒」的下界。
         spawned = false
         startedAt = Date.now()
-        log(`连接结束，${RECONNECT_AFTER_CRASH_DELAY_MS}ms 后经代理重连到存活后端…`)
-        setTimeout(() => {
+        const delayMs = reconnectDelayOverrideMs !== null ? reconnectDelayOverrideMs : config.reconnectDelayMs
+        reconnectDelayOverrideMs = null
+        log(`连接结束，${delayMs}ms 后重连（离场窗口下界，可经 env 或 reconnectOnDisconnect({ delayMs }) 调整）…`)
+        setTimeoutImpl(() => {
           if (!exiting) {
             waitForServerPort()
           }
-        }, RECONNECT_AFTER_CRASH_DELAY_MS)
+        }, delayMs)
         return
       }
       shutdown(0)

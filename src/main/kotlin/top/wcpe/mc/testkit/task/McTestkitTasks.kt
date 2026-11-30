@@ -703,7 +703,6 @@ object McTestkitTasks {
         val hasBots = scenario.botSpecs.isNotEmpty()
         // 钩子任务已在场景分发处统一注册（registerScenarioHookTasks），此处只接线
         val beforeHooks = hookTasks.before
-        val afterHooks = hookTasks.after
 
         // 场景前钩子必须排在 prepare **之后**：钩子的契约语义是「运行目录准备完成之后、服务端启动之前」
         // （见 ScenarioSpec.beforeScenario 文档），而 prepare 的 cleanRunDirPreservingRuntimeCaches 会清掉
@@ -777,10 +776,20 @@ object McTestkitTasks {
             }
             // 无 launch 任务承载「场景前」时序时，钩子改挂到 verify 之前
             if (launch == null && launchDriver == null) beforeHooks?.let { task.dependsOn(it) }
-            // 收尾：场景后钩子在判定结束后执行（含失败路径）
-            afterHooks?.let { task.finalizedBy(it) }
+            // 场景后钩子**不挂 finalizedBy、改在体内 finally 配对执行**：同场景直连 + 经代理双入口同跑时，
+            // 任务去重会让 finalizer 触发的 after 只跑一次，而 before 钩子在双入口各跑一次（本路径任务层 +
+            // 经代理体内）——先起的外部依赖进程 pid 被后起者覆盖后漏收。体内按入口配对后起几次收几次
+            // （详见集群路径同注）。收尾时机与原 finalizedBy 一致（判定结束、进程收尾之后）。
             // 收尾：回写持久运行库缓存（下次冷启动恢复用；失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
+            // 钩子上下文：场景后钩子在体内调用时需要与任务层同一份上下文快照
+            val directHookCtx = hookContext(
+                ctx,
+                scenario.name,
+                listOf(backend.name),
+                viaProxy?.name,
+                scenarioProcessLifetimeMs(scenario),
+            )
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 try {
@@ -819,9 +828,14 @@ object McTestkitTasks {
                     )
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
-                    if (hasBots) stopScenarioBots(ctx, scenario)
-                    if (hasDrivers) stopScenarioDrivers(ctx, scenario)
+                    try {
+                        // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
+                        if (hasBots) stopScenarioBots(ctx, scenario)
+                        if (hasDrivers) stopScenarioDrivers(ctx, scenario)
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行）
+                        runAfterHooks(ctx, scenario.afterHooks, directHookCtx)
+                    }
                 }
             }
         }
@@ -936,8 +950,9 @@ object McTestkitTasks {
             // 场景前钩子**不接任务层 dependsOn**——它若跑在任务层，其时代理运行目录尚未 stage，
             // 钩子写入代理 plugins/ 的接入配置 / 外部插件 jar 会被随后体内 stageProxyRuntime 的整目录重建抹掉
             // （beaconBroker 经代理形态 hook 必失效的病灶）。改在体内「代理目录 stage 完成后、起代理前」调用，
-            // 与集群路径同一形态（见 ②'）。场景后钩子仍挂 finalizedBy，与停代理同层收尾。
-            hookTasks.after?.let { task.finalizedBy(it) }
+            // 与集群路径同一形态（见 ②'）。场景后钩子同样不挂 finalizedBy、改在体内 finally 配对执行：
+            // 同场景直连 + 经代理双入口同跑时任务去重会让 finalizer 触发的 after 只跑一次，
+            // 先起的外部依赖进程 pid 被后起者覆盖后漏收（起几次收几次的配对见集群路径同注）。
             // 收尾：回写持久运行库缓存（与场景后钩子同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
             // 钩子上下文：场景前钩子在体内调用时需要与任务层同一份上下文快照
@@ -1011,9 +1026,15 @@ object McTestkitTasks {
                     // ⑥ 只认结果文件判定
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 双保险：先停掉本次构建起的全部 bot（多 bot 防残留），再收尾代理（即便 finalizedBy 未触发）
-                    if (scenario.botSpecs.isNotEmpty()) stopScenarioBots(ctx, scenario)
-                    proxyProcess?.let { stopProcessQuietly(ctx, it, proxyPidFile) }
+                    try {
+                        // 双保险：先停掉本次构建起的全部 bot（多 bot 防残留），再收尾代理（即便 finalizedBy 未触发）
+                        if (scenario.botSpecs.isNotEmpty()) stopScenarioBots(ctx, scenario)
+                        proxyProcess?.let { stopProcessQuietly(ctx, it, proxyPidFile) }
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾抛异常
+                        // 也不跳过外部依赖收尾）
+                        runAfterHooks(ctx, scenario.afterHooks, viaHookCtx)
+                    }
                 }
             }
         }
@@ -1070,8 +1091,10 @@ object McTestkitTasks {
             }
             // 正常 / 失败 / 中断三路径都收尾（finalizedBy）；任务体内再 try/finally 双保险
             task.finalizedBy(stopName)
-            // 场景后钩子（统一注册）同样挂 finalizedBy：与集群收尾同层，三路径都执行
-            hookTasks.after?.let { task.finalizedBy(it) }
+            // 场景后钩子**不挂 finalizedBy、改在体内 finally 配对执行**：Gradle 任务一次构建只执行一次，
+            // 若同场景多入口（直连 + 经代理）都靠 finalizer 触发同一个 after 任务，任务去重会使收尾只跑
+            // 一次——而场景前钩子已改体内按入口各跑一次（起外部依赖进程），前后失配导致先起的那份进程
+            // 的 pid 被后起者覆盖、永远漏收。体内按入口配对后，起几次就收几次，pid 覆盖前已被收尾。
             // 收尾：回写持久运行库缓存（与集群收尾同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
             // 就绪后钩子由体内调用承载；场景前钩子在集群体内执行（见 ① 与 ①'）：
@@ -1192,14 +1215,21 @@ object McTestkitTasks {
                     // ⑤ 只认结果文件判定
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 双保险收尾：全部 bot（自停兜底）+ 后端 + 代理（即便 finalizedBy 未触发）
-                    botProcesses.forEach { destroyBotQuietly(ctx, it) }
-                    backendProcesses.forEach { (name, proc) ->
-                        stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name))
+                    try {
+                        // 双保险收尾：全部 bot（自停兜底）+ 后端 + 代理（即便 finalizedBy 未触发）
+                        botProcesses.forEach { destroyBotQuietly(ctx, it) }
+                        backendProcesses.forEach { (name, proc) ->
+                            stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name))
+                        }
+                        proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(proxy.name)) }
+                        // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
+                        ctx.checkRunHealthy()
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾 / 健康判定
+                        // 抛异常也不跳过外部依赖收尾；after 语义本就是服务端进程死后再收外部依赖，
+                        // 与此前 finalizedBy 的时机一致）
+                        runAfterHooks(ctx, scenario.afterHooks, clusterHookCtx)
                     }
-                    proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(proxy.name)) }
-                    // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
-                    ctx.checkRunHealthy()
                 }
             }
         }
@@ -1516,7 +1546,8 @@ object McTestkitTasks {
             // 钩子若跑在任务层（stress 任务开始之前），其写入的接入配置 / 外部插件 jar 会被随后体内
             // prepareRunDirectory 的目录清理与 stageProxyRuntime 的整目录重建**必然抹掉**（非竞态，100% 复现）。
             // 改在体内「全部后端 prepare + 代理 stage 完成后、全部进程未起」调用，与集群路径同一形态（见 ①'）。
-            hookTasks.after?.let { task.finalizedBy(it) }
+            // 场景后钩子同样不挂 finalizedBy、改在体内 finally 配对执行（起几次外部依赖就收几次，
+            // 任务去重导致的 pid 覆盖漏收问题见集群路径同注）。
             // 收尾：回写持久运行库缓存（与压测后钩子同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
             // 钩子上下文：场景前钩子在体内调用时需要与任务层同一份上下文快照
@@ -1673,12 +1704,18 @@ object McTestkitTasks {
                     // ⑤ 聚合判定：每服结果文件都须 PASS（只认结果文件，业务不变量由消费方桩在其中体现）
                     verifyStressResults(ctx, layout, scenario.name, stressBackends)
                 } finally {
-                    // 双保险收尾：全部 bot（自停兜底）+ 全部后端 + 代理
-                    botProcesses.forEach { destroyBotQuietly(ctx, it) }
-                    backendProcesses.forEach { (name, proc) -> stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name)) }
-                    proxy?.let { p -> proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(p.name)) } }
-                    // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
-                    ctx.checkRunHealthy()
+                    try {
+                        // 双保险收尾：全部 bot（自停兜底）+ 全部后端 + 代理
+                        botProcesses.forEach { destroyBotQuietly(ctx, it) }
+                        backendProcesses.forEach { (name, proc) -> stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name)) }
+                        proxy?.let { p -> proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(p.name)) } }
+                        // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
+                        ctx.checkRunHealthy()
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾 / 健康判定
+                        // 抛异常也不跳过外部依赖收尾）
+                        runAfterHooks(ctx, scenario.afterHooks, stressHookCtx)
+                    }
                 }
             }
         }

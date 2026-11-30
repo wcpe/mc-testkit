@@ -157,6 +157,66 @@ class TaskOrchestrationFunctionalTest {
     }
 
     @Test
+    @DisplayName("选择性运行两个共享非首后端的压测（跳过中间场景）时，后者在任务图中排在前者之后")
+    fun selectiveStressRunKeepsSerialOrder() {
+        write("settings.gradle.kts", """rootProject.name = "consumer"""")
+        write(
+            "build.gradle.kts",
+            """
+            plugins {
+                id("top.wcpe.mc-testkit")
+            }
+
+            mcTestkit {
+                backend("s1") { port = 25571 }
+                backend("s2") { port = 25572 }
+                backend("s3") { port = 25573 }
+                scenario("stressA") {
+                    backends("s1", "s2")
+                    stress {
+                        botsPerServer = 1
+                        durationSeconds = 10
+                    }
+                }
+                // 中间场景：与两个压测共享 s2，但本次运行不请求它——
+                // 若串行只靠相邻链传递，链在此断裂、两个压测并行踩踏 s2
+                scenario("directX") { backend = "s2" }
+                scenario("stressB") {
+                    backends("s2", "s3")
+                    stress {
+                        botsPerServer = 1
+                        durationSeconds = 10
+                    }
+                }
+                dependencies {
+                    pluginUnderTest = "MC_TESTKIT_E2E_PLUGIN_UNDER_TEST_JAR"
+                }
+            }
+            """.trimIndent(),
+        )
+
+        val output = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("e2eStressAStress", "e2eStressBStress", "--dry-run", "--stacktrace")
+            .build()
+            .output
+
+        val aIdx = output.indexOf(":e2eStressAStress ")
+        val bIdx = output.indexOf(":e2eStressBStress ")
+        assertTrue(aIdx >= 0, "dry-run 应列出 :e2eStressAStress\n$output")
+        assertTrue(bIdx >= 0, "dry-run 应列出 :e2eStressBStress\n$output")
+        assertTrue(
+            aIdx < bIdx,
+            "跳过中间 directX 只跑两个压测时，stressB 应排在 stressA 之后（a=$aIdx b=$bIdx）\n$output",
+        )
+        assertTrue(
+            !output.contains(":e2eDirectX "),
+            "中间场景 directX 不应出现在本次选择性运行集里\n$output",
+        )
+    }
+
+    @Test
     @DisplayName("withBot 任务应依赖 launch 与 verify 任务")
     fun wireWithBotTaskToLaunchAndVerifyTasks() {
         writeFullConsumer()

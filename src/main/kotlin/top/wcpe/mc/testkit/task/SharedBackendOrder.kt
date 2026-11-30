@@ -46,12 +46,19 @@ fun sharedBackendOrderEdges(
     fun addChain(groups: Collection<List<ScenarioSpec>>) {
         groups.forEach { group ->
             if (group.size < 2) return@forEach
-            group.zipWithNext { previous, next ->
-                val previousTasks = scenarioRuntimeTaskNames(previous)
-                if (previousTasks.isEmpty()) return@zipWithNext
-                scenarioRuntimeTaskNames(next).forEach { nextTask ->
-                    // 同一场景被多组归组时会多次成为 next：边取并集即可（mustRunAfter 只保证顺序，
-                    // 多一条约束只会更慢，不会改变执行内容），但同一条边不重复登记。
+            // 组内**全序对**加边（i < j 时 j 的全部运行期任务排在 i 的全部运行期任务之后），
+            // 而不是只把相邻场景连成链：mustRunAfter 是点对点约束、**不传递**——链式串行依赖
+            // 「中间场景也在本次运行集」这一隐含前提。反例（链式会漏）：stressA(s1,s2) → directX(s2)
+            // → stressB(s2,s3) 只声明出相邻边后，`./gradlew e2eStressAStress e2eStressBStress`
+            // 选择性运行两个压测时 directX 不在执行图里，链断裂，两个压测并行、在共享后端 s2 上
+            // 互清运行目录、互争端口。全序对边让任意子集的运行集都保有直接约束。
+            // 组规模通常很小（同一后端上的场景屈指可数），O(n²) 的边数量可控；
+            // 同一场景被多组归组时会多次成为 next：边取并集去重（多一条约束只会更慢，漏串才会踩踏）。
+            group.forEachIndexed { index, next ->
+                val nextTasks = scenarioRuntimeTaskNames(next)
+                if (nextTasks.isEmpty()) return@forEachIndexed
+                val previousTasks = group.subList(0, index).flatMap { scenarioRuntimeTaskNames(it) }
+                nextTasks.forEach { nextTask ->
                     addEdge(nextTask, previousTasks.filter { it != nextTask })
                 }
             }

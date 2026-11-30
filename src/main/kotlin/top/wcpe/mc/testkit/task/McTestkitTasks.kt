@@ -763,7 +763,7 @@ object McTestkitTasks {
             null
         }
 
-        val verify = registerTask(project, McTestkitTaskNames.verify(scenario.name)) { task ->
+        val verify = registerTask(project, McTestkitTaskNames.verify(scenario.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description = "运行场景 ${scenario.name}（直连后端），读结果判 PASS/FAIL"
             task.dependsOn(prepare)
@@ -793,6 +793,10 @@ object McTestkitTasks {
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截）：上一步前置钩子已起外部依赖，
+                    // 若此刻因监管判失败而抛出，外层 finally 的场景后钩子仍能收尾那些依赖——
+                    // 不放进 try 就会变成「前置起了资源、启动检查拦截、收尾钩子被整任务跳过」的泄漏。
+                    ctx.checkRunHealthy()
                     runBackendForeground(
                         ctx,
                         backend,
@@ -941,7 +945,7 @@ object McTestkitTasks {
             }
         }
 
-        registerTask(project, McTestkitTaskNames.verifyVia(scenario.name, proxy.name)) { task ->
+        registerTask(project, McTestkitTaskNames.verifyVia(scenario.name, proxy.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description = "经代理 ${proxy.name} 运行场景 ${scenario.name}（bot 连代理 → 后端 → 判定）"
             task.dependsOn(prepareName)
@@ -967,6 +971,10 @@ object McTestkitTasks {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 var proxyProcess: Process? = null
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）：
+                    // 场景前钩子在本任务体内执行、若其起的进程让监管判失败，外层 finally 的
+                    // 场景后钩子仍能收尾——不在 try 内就会变成收尾被整任务跳过的泄漏。
+                    ctx.checkRunHealthy()
                     // 代理资源由本任务自足预检（与 prepare 不共享可变状态，兼容配置缓存）
                     val runtime = preflightRuntimeForTask(ctx, listOf(backend), listOf(proxy), mavenSources)
                     // ⓪ 端口预检：代理与后端端口被占即中文失败（见 requirePortsAvailable 的说明）
@@ -1082,7 +1090,7 @@ object McTestkitTasks {
             }
         }
 
-        registerTask(project, McTestkitTaskNames.cluster(scenario.name)) { task ->
+        registerTask(project, McTestkitTaskNames.cluster(scenario.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description =
                 "集群运行场景 ${scenario.name}：${clusterBackends.size} 后端 + 代理 ${proxy.name}（bot /server 切换）→ 判定"
@@ -1114,6 +1122,8 @@ object McTestkitTasks {
                 var proxyProcess: Process? = null
                 val botProcesses = mutableListOf<BotProcessHandle>()
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）
+                    ctx.checkRunHealthy()
                     val runtime = preflightRuntimeForTask(ctx, clusterBackends, listOf(proxy), mavenSources)
                     layout.resultsDir.mkdirs()
                     val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
@@ -1532,7 +1542,7 @@ object McTestkitTasks {
             }
         }
 
-        registerTask(project, McTestkitTaskNames.stress(scenario.name)) { task ->
+        registerTask(project, McTestkitTaskNames.stress(scenario.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description =
                 "压测场景 ${scenario.name}：${stressBackends.size} 服 × ${stress.botsPerServer} bot 钉服持续 ${stress.durationSeconds}s" +
@@ -1564,6 +1574,8 @@ object McTestkitTasks {
                 val botProcesses = mutableListOf<BotProcessHandle>()
                 var proxyProcess: Process? = null
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）
+                    ctx.checkRunHealthy()
                     val runtime = preflightRuntimeForTask(
                         ctx,
                         stressBackends,
@@ -3262,6 +3274,7 @@ object McTestkitTasks {
         project: Project,
         name: String,
         ownsRunOutput: Boolean = true,
+        preflightInBody: Boolean = false,
         configure: (Task) -> Unit,
     ): TaskProvider<DefaultTask> {
         val provider = project.tasks.register(name, DefaultTask::class.java)
@@ -3270,7 +3283,10 @@ object McTestkitTasks {
                 outputsUpToDateWhenNever(task)
                 val service = runOutputService(project)
                 task.usesService(service)
-                if (ownsRunOutput) {
+                // preflightInBody 为 true 时不在 doFirst 做开跑前健康检查——那是 try/finally 之外的拦截点，
+                // 一旦抛错整个 doLast（含收尾外部依赖的 finally 钩子）都不会执行。改由任务体 try 块开头
+                // 显式 checkRunHealthy（见各场景路径），把拦截转化为体内异常，收尾钩子的 finally 仍能执行。
+                if (ownsRunOutput && !preflightInBody) {
                     val results = layoutOf(project).resultsDir
                     task.doFirst {
                         service.get().attach(results)

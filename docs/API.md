@@ -549,10 +549,22 @@ bot 先起、后端后起，不存在「全部节点已就绪」的时刻。在�
 | `SleepHook` | 沉降等待（等异步模块就绪等） |
 | `HookChain` | 按序串联多个钩子，任一步失败即中断 |
 
-**自动任务**：`before<Key>Scenario` / `after<Key>Scenario` **仅在声明了对应钩子时注册**。两任务自身不承载场景接线时序——
-钩子的实际执行点按形态分两种（任务注册保留供输出监管与手动诊断）：
+**自动任务**：`before<Key>Scenario` / `after<Key>Scenario` **仅在声明了对应钩子时注册**。两任务的入图方式不对称，须区分：
 （早期版本让钩子任务自己 `dependsOn(prepareE2e<Key>)` 是错的：集群场景不生成该任务，声明 `beforeScenario` 会报 `Task with path 'prepareE2e…' not found`）。
 `readyScenario` **不生成任务**——它需要「节点已就绪」这一时刻，由集群任务在端口就绪门之后、bot 启动之前直接调用。
+
+**哪些钩子任务会自动入图**：
+
+- `before<Key>Scenario`：**仅直连形态**会被场景接线自动拉入执行图（`launch<Key>Bot` / `launch<Key>Driver` / `e2e<Key>` 依赖它）。
+  经代理 / 压测 / 集群形态的 `beforeScenario` **在体内执行**、不经过该任务——此时 `before<Key>Scenario` 虽注册但不自动入图，
+  仅当你手动 `./gradlew before<Key>Scenario` 时执行（用于输出监管与单独诊断）。
+- `after<Key>Scenario`：**任何形态都不会**被场景接线自动拉入执行图。`afterScenario` 全形态在场景任务体内 `finally` 段执行，
+  `after<Key>Scenario` 任务注册仅保留供手动 `./gradlew after<Key>Scenario` 单独触发与诊断。
+
+**自定义收尾接线迁移**：若你此前依赖「`afterScenario` 经 `finalizedBy` 挂到场景任务」的行为（例如在 `after<Key>Scenario` 上 `dependsOn` 自定义收尾任务、
+或反过来让自定义任务 `finalizedBy(after<Key>Scenario)`），请注意该任务**不再随场景自动执行**。
+迁移方式：把自定义收尾逻辑搬进 `afterScenario { }` 钩子（在体内 `finally` 与 `before` 配对执行，三路径都覆盖）；
+若必须保留独立任务，请显式 `./gradlew ... after<Key>Scenario` 触发，或改用 `StopPidHook` 按 pid 收尾外部进程。
 
 **钩子执行点按形态分两种**：
 

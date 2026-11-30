@@ -217,6 +217,64 @@ class TaskOrchestrationFunctionalTest {
     }
 
     @Test
+    @DisplayName("选择性运行两个压测（反向请求 B 在 A 前）时仍按串行约束 A 先运行")
+    fun selectiveStressRunReverseRequestKeepsConstraintOrder() {
+        write("settings.gradle.kts", """rootProject.name = "consumer"""")
+        write(
+            "build.gradle.kts",
+            """
+            plugins {
+                id("top.wcpe.mc-testkit")
+            }
+
+            mcTestkit {
+                backend("s1") { port = 25571 }
+                backend("s2") { port = 25572 }
+                backend("s3") { port = 25573 }
+                scenario("stressA") {
+                    backends("s1", "s2")
+                    stress {
+                        botsPerServer = 1
+                        durationSeconds = 10
+                    }
+                }
+                scenario("directX") { backend = "s2" }
+                scenario("stressB") {
+                    backends("s2", "s3")
+                    stress {
+                        botsPerServer = 1
+                        durationSeconds = 10
+                    }
+                }
+                dependencies {
+                    pluginUnderTest = "MC_TESTKIT_E2E_PLUGIN_UNDER_TEST_JAR"
+                }
+            }
+            """.trimIndent(),
+        )
+
+        // 与 selectiveStressRunKeepsSerialOrder 同一工程，但**反向**按 B、A 顺序请求。
+        // dry-run 按真实执行拓扑序列出任务（已实证：对 mustRunAfter("b") 的 a，反向请求 b a 仍列 b 先于 a），
+        // 故若输出仍是 A 在 B 前，证明排序来自 mustRunAfter 约束而非命令行请求顺序——排除了
+        // 「正向用例 A 在 B 前只是因为请求序」的混淆。
+        val output = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("e2eStressBStress", "e2eStressAStress", "--dry-run", "--stacktrace")
+            .build()
+            .output
+
+        val aIdx = output.indexOf(":e2eStressAStress ")
+        val bIdx = output.indexOf(":e2eStressBStress ")
+        assertTrue(aIdx >= 0, "dry-run 应列出 :e2eStressAStress\n$output")
+        assertTrue(bIdx >= 0, "dry-run 应列出 :e2eStressBStress\n$output")
+        assertTrue(
+            aIdx < bIdx,
+            "反向按 B、A 请求时仍应 A 先运行（排序来自 mustRunAfter 约束而非请求顺序）（a=$aIdx b=$bIdx）\n$output",
+        )
+    }
+
+    @Test
     @DisplayName("withBot 任务应依赖 launch 与 verify 任务")
     fun wireWithBotTaskToLaunchAndVerifyTasks() {
         writeFullConsumer()

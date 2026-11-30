@@ -207,7 +207,7 @@ class SharedBackendOrderTest {
     }
 
     @Test
-    @DisplayName("运行期任务名应覆盖 prepare、机器人、直连、带机器人、集群与压测")
+    @DisplayName("运行期任务名应覆盖 prepare、机器人、进程驱动、直连、一键入口、集群与压测")
     fun coverAllRuntimeTaskKinds() {
         val ext = extension()
         ext.backend("s1") { version = "1.20.1" }
@@ -219,8 +219,10 @@ class SharedBackendOrderTest {
             listOf(
                 McTestkitTaskNames.prepare("demo"),
                 McTestkitTaskNames.launchBot("demo"),
+                McTestkitTaskNames.launchDriver("demo"),
                 McTestkitTaskNames.verify("demo"),
                 McTestkitTaskNames.withBot("demo"),
+                McTestkitTaskNames.withDriver("demo"),
                 McTestkitTaskNames.cluster("demo"),
                 McTestkitTaskNames.stress("demo"),
             ),
@@ -252,6 +254,117 @@ class SharedBackendOrderTest {
         assertTrue(
             scenarioRuntimeTaskNames(extDirect.declaredScenarios[0]).none { "Via" in it },
             "未声明 via 时不应出现经代理入口任务",
+        )
+    }
+
+    @Test
+    @DisplayName("同一场景的经代理入口应排在直连入口之后（两者写同一运行目录、争同一端口）")
+    fun serializeViaEntryAfterDirectEntryOfSameScenario() {
+        val ext = extension()
+        ext.backend("s1") { version = "1.20.1" }
+        ext.proxy("wf") { routesTo("s1") }
+        ext.scenario("proxied") {
+            backend = "s1"
+            via = "wf"
+        }
+
+        val edges = sharedBackendOrderEdges(TopologyResolver.resolve(ext), ext.declaredScenarios)
+
+        // 单场景不存在跨场景边，但同场景双入口必须串行：
+        // `./gradlew e2eProxied e2eProxiedViaWf` 时两个入口写同一运行目录、同一结果文件、争同一后端端口，
+        // 并行即互清目录、互争端口。方向取「经代理排在直连之后」——直连更轻，先跑完先释放。
+        assertTrue(
+            edges["e2eProxiedViaWf"].orEmpty().contains("e2eProxied"),
+            "经代理入口应排在同场景直连入口之后，实际：${edges["e2eProxiedViaWf"]}",
+        )
+    }
+
+    @Test
+    @DisplayName("共享非首后端的两个压测场景必须串行（不能只按首后端归组）")
+    fun serializeStressScenariosSharingNonFirstBackend() {
+        // 反例（未修前并行）：stressA backends(s1,s2) 归 s1 组，stressB backends(s2,s3) 归 s2 组——
+        // 两组无交集、无边，于是并行。两者在共享后端 s2 上互清运行目录（FileAlreadyExistsException）、
+        // 互争端口。集群/压测的全部 backendRefs 都是真实踩踏点，归组一个都不能漏。
+        // 用**不经代理**的压测场景隔离验证后端归组（若同经一个代理，代理串行组会把它俩串起来、
+        // 掩盖后端归组的缺口）。
+        val ext = extension()
+        ext.backend("s1") {
+            version = "1.20.1"
+            port = 25571
+        }
+        ext.backend("s2") {
+            version = "1.20.1"
+            port = 25572
+        }
+        ext.backend("s3") {
+            version = "1.20.1"
+            port = 25573
+        }
+        ext.scenario("stressA") {
+            backends("s1", "s2")
+            stress {
+                botsPerServer = 1
+                durationSeconds = 10
+            }
+        }
+        ext.scenario("stressB") {
+            backends("s2", "s3")
+            stress {
+                botsPerServer = 1
+                durationSeconds = 10
+            }
+        }
+
+        val edges = sharedBackendOrderEdges(TopologyResolver.resolve(ext), ext.declaredScenarios)
+
+        assertTrue(
+            edges["e2eStressBStress"].orEmpty().contains("e2eStressAStress"),
+            "共享 s2 的两个压测场景必须串行，实际：${edges["e2eStressBStress"]}",
+        )
+    }
+
+    @Test
+    @DisplayName("后端集合无交集的压测场景之间不应产生后端串行边")
+    fun keepDisjointStressScenariosUnconstrainedOnBackend() {
+        val ext = extension()
+        ext.backend("s1") {
+            version = "1.20.1"
+            port = 25571
+        }
+        ext.backend("s2") {
+            version = "1.20.1"
+            port = 25572
+        }
+        ext.backend("s3") {
+            version = "1.20.1"
+            port = 25573
+        }
+        ext.backend("s4") {
+            version = "1.20.1"
+            port = 25574
+        }
+        ext.scenario("stressA") {
+            backends("s1", "s2")
+            stress {
+                botsPerServer = 1
+                durationSeconds = 10
+            }
+        }
+        ext.scenario("stressB") {
+            backends("s3", "s4")
+            stress {
+                botsPerServer = 1
+                durationSeconds = 10
+            }
+        }
+
+        val edges = sharedBackendOrderEdges(TopologyResolver.resolve(ext), ext.declaredScenarios)
+
+        // 后端集合无交集且两场景都不经代理（压测 via 可选，本例不声明，绕开代理串行组）：后端边应为空。
+        // 注意：两者若都经代理仍会经 run-proxy 串行组串起来——那是代理目录的约束，不是后端的。
+        assertTrue(
+            edges["e2eStressBStress"].orEmpty().isEmpty(),
+            "后端集合无交集的压测不该因后端被串行，实际：${edges["e2eStressBStress"]}",
         )
     }
 }

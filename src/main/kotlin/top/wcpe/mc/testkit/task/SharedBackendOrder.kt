@@ -37,6 +37,12 @@ fun sharedBackendOrderEdges(
 ): Map<String, List<String>> {
     val edges = LinkedHashMap<String, MutableList<String>>()
 
+    fun addEdge(nextTask: String, previousTasks: List<String>) {
+        if (previousTasks.isEmpty()) return
+        val bucket = edges.getOrPut(nextTask) { mutableListOf() }
+        previousTasks.forEach { predecessor -> if (predecessor !in bucket) bucket += predecessor }
+    }
+
     fun addChain(groups: Collection<List<ScenarioSpec>>) {
         groups.forEach { group ->
             if (group.size < 2) return@forEach
@@ -44,7 +50,9 @@ fun sharedBackendOrderEdges(
                 val previousTasks = scenarioRuntimeTaskNames(previous)
                 if (previousTasks.isEmpty()) return@zipWithNext
                 scenarioRuntimeTaskNames(next).forEach { nextTask ->
-                    edges.getOrPut(nextTask) { mutableListOf() } += previousTasks
+                    // 同一场景被多组归组时会多次成为 next：边取并集即可（mustRunAfter 只保证顺序，
+                    // 多一条约束只会更慢，不会改变执行内容），但同一条边不重复登记。
+                    addEdge(nextTask, previousTasks.filter { it != nextTask })
                 }
             }
         }
@@ -53,6 +61,18 @@ fun sharedBackendOrderEdges(
     addChain(scenariosByBackend(topology, scenarios).values)
     // 代理运行目录全局唯一：任意两个经代理的场景同样不能并发（见上方反例）
     addChain(listOf(scenariosViaProxy(scenarios)))
+
+    // 同一场景的直连入口与经代理入口写同一运行目录、同一结果文件、争同一后端端口：
+    // 两个入口同被请求时（`./gradlew e2e<Key> e2e<Key>Via<Proxy>`）必须串行，否则双方并发起服、
+    // 互删运行目录并争端口。方向取「经代理排在直连之后」——直连更轻，先跑完先释放。
+    scenarios.forEach { scenario ->
+        scenario.via?.let { proxy ->
+            addEdge(
+                McTestkitTaskNames.verifyVia(scenario.name, proxy),
+                listOf(McTestkitTaskNames.verify(scenario.name)),
+            )
+        }
+    }
 
     return edges
 }
@@ -71,15 +91,22 @@ fun sharedBackendOrderEdges(
 private fun scenariosViaProxy(scenarios: List<ScenarioSpec>): List<ScenarioSpec> =
     scenarios.filter { it.via != null }
 
-/** 后端名 → 该后端上的场景（保持声明顺序）。 */
+/**
+ * 后端名 → 涉及该后端的场景（保持声明顺序）。
+ *
+ * 集群 / 压测场景（声明 `backends(...)`）会出现在**每一个**涉及后端的组里，而不是只归首后端：
+ * 两个集群场景 `backends("s1","s2")` 与 `backends("s2","s3")` 共享 s2 的运行目录与端口——
+ * 若只按首后端归组，两者落进 s1 组与 s2 组、毫无交集、并行，然后在 s2 上互清目录、互争端口。
+ * 同一场景进多组后，任一共享后端的组内链都会把两者串起来（边取并集，多串只会慢，漏串才会踩踏）。
+ */
 private fun scenariosByBackend(
     topology: Topology,
     scenarios: List<ScenarioSpec>,
 ): Map<String, List<ScenarioSpec>> = scenarios
-    .mapNotNull { scenario ->
-        val backendName = backendNameOfScenario(topology, scenario) ?: return@mapNotNull null
-        backendName to scenario
+    .flatMap { scenario ->
+        backendNamesOfScenario(topology, scenario).map { backendName -> backendName to scenario }
     }
+    .distinct()
     .groupBy({ it.first }, { it.second })
 
 /**
@@ -87,8 +114,9 @@ private fun scenariosByBackend(
  * 按固定顺序返回。未注册的名字由调用侧按 `project.tasks.names` 过滤（各场景形态注册的任务不同）。
  *
  * - `prepare`：清理并重建运行目录（`cleanRunDirPreservingRuntimeCaches`）、注入插件；
- * - `launch<Key>Bot`：机器人进程，须与后端进程的时间窗对齐；
- * - 各终态入口：直连判定、一键带机器人、集群、压测，以及声明 `via` 时的经代理判定。
+ * - `launch<Key>Bot` / `launch<Key>Driver`：机器人 / 进程驱动，须与后端进程的时间窗对齐
+ *   （跨场景并行时 driver 会连上另一个场景的服务端，bot 会在对方时间窗里超时退出）；
+ * - 各终态入口：直连判定、一键带机器人 / 进程驱动、集群、压测，以及声明 `via` 时的经代理判定。
  *
  * 场景前 / 后钩子不列入：它们由上述任务 `dependsOn` / `finalizedBy` 带出，且可能刻意要「跨场景共存」
  * （例如共用同一个控制面进程），框架不替消费方决定它们的串行关系。
@@ -96,8 +124,10 @@ private fun scenariosByBackend(
 fun scenarioRuntimeTaskNames(scenario: ScenarioSpec): List<String> = buildList {
     add(McTestkitTaskNames.prepare(scenario.name))
     add(McTestkitTaskNames.launchBot(scenario.name))
+    add(McTestkitTaskNames.launchDriver(scenario.name))
     add(McTestkitTaskNames.verify(scenario.name))
     add(McTestkitTaskNames.withBot(scenario.name))
+    add(McTestkitTaskNames.withDriver(scenario.name))
     add(McTestkitTaskNames.cluster(scenario.name))
     add(McTestkitTaskNames.stress(scenario.name))
     // 经代理场景除 e2e<Key>Via<Proxy> 外仍会注册并跑直连的 e2e<Key>，两者写同一运行目录，都要在链上
@@ -105,20 +135,26 @@ fun scenarioRuntimeTaskNames(scenario: ScenarioSpec): List<String> = buildList {
 }
 
 /**
- * 场景所属后端名：显式 `backend` > 经代理路由的第一个后端 > 首个声明的后端。
+ * 场景涉及的全部后端名（保持声明顺序）：集群 / 压测取**全部** `backendRefs`，其余场景取单一后端
+ * （显式 `backend` > 经代理路由的第一个后端 > 首个声明的后端）。
  *
- * 取不到任何后端时返回 null（拓扑无后端的错误由拓扑解析报出，这里不重复报）。
+ * 取不到任何后端时返回空列表（拓扑无后端的错误由拓扑解析报出，这里不重复报）。
  *
  * **经代理的路由分支只是保守归组**：单场景经代理时框架实际起的是
  * [McTestkitTasks.resolveScenarioBackend] 选出的「显式 backend 或首个后端」，并不按代理路由挑。
  * 归组取路由的第一个后端，是为了代理路由与首个后端不一致时也能把它们串起来——把一个不会并发的
- * 组合多串一次只会慢，漏串才会踩踏。集群 / 压测场景会用到全部 `backendRefs`，同理取首个已足够保守
- * （`mustRunAfter` 只保证顺序，不改变执行内容）。
+ * 组合多串一次只会慢，漏串才会踩踏。
  */
-fun backendNameOfScenario(topology: Topology, scenario: ScenarioSpec): String? {
+fun backendNamesOfScenario(topology: Topology, scenario: ScenarioSpec): List<String> {
+    if (scenario.backendRefs.isNotEmpty()) {
+        // 集群 / 压测场景：全部声明后端都是真实踩踏点（运行目录 + 端口一一对应），一个都不能漏
+        return scenario.backendRefs
+    }
     val viaProxy = scenario.via
         ?.let { proxyName -> topology.proxies.firstOrNull { it.name == proxyName } }
-    return scenario.backend
-        ?: viaProxy?.routes?.firstOrNull()
-        ?: topology.backends.firstOrNull()?.name
+    return listOfNotNull(
+        scenario.backend
+            ?: viaProxy?.routes?.firstOrNull()
+            ?: topology.backends.firstOrNull()?.name,
+    )
 }

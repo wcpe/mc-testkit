@@ -530,7 +530,10 @@ scenario("full") {
 初始化没成功时后续跑下去只会得到误导性结果；收尾钩子（`afterScenario`）失败**只记 warn 并继续**，
 不阻断其余清理、不掩盖场景本身的判定失败。
 
-**收尾保障**：`afterScenario` 挂 `finalizedBy` 并与框架既有 `stop*` 同层，正常 / 失败 / 中断三路径都执行。
+**收尾保障**：`afterScenario` 在各场景任务体内的 `finally` 段执行（进程收尾之后），正常 / 失败 / 中断三路径都执行——
+且与 `beforeScenario` **按入口配对**：一次入口执行起几次外部依赖，收尾就执行几次。
+（早期形态挂 `finalizedBy`：Gradle 任务一次构建只执行一次，同一场景直连 + 经代理双入口同跑时
+前置钩子按入口各起一份外部进程、收尾任务却被去重成一次——先起进程的 pid 被后起者覆盖后漏收。）
 
 **`readyScenario` 仅集群场景**：直连场景与经代理场景的后端是**前台自停**进程（ADR-0004），
 bot 先起、后端后起，不存在「全部节点已就绪」的时刻。在这些形态声明会在**配置期**抛中文异常——
@@ -546,10 +549,34 @@ bot 先起、后端后起，不存在「全部节点已就绪」的时刻。在�
 | `SleepHook` | 沉降等待（等异步模块就绪等） |
 | `HookChain` | 按序串联多个钩子，任一步失败即中断 |
 
-**自动任务**：`before<Key>Scenario` / `after<Key>Scenario` **仅在声明了对应钩子时注册**，且自身不接线——由各场景形态的任务接：`e2e<Key>` / `launch<Key>Bot` / `e2e<Key>Via<Proxy>` / `e2e<Key>Stress` 上 `dependsOn(before<Key>Scenario)`、`finalizedBy(after<Key>Scenario)`
+**自动任务**：`before<Key>Scenario` / `after<Key>Scenario` **仅在声明了对应钩子时注册**。两任务的入图方式不对称，须区分：
 （早期版本让钩子任务自己 `dependsOn(prepareE2e<Key>)` 是错的：集群场景不生成该任务，声明 `beforeScenario` 会报 `Task with path 'prepareE2e…' not found`）。
 `readyScenario` **不生成任务**——它需要「节点已就绪」这一时刻，由集群任务在端口就绪门之后、bot 启动之前直接调用。
-**集群形态下 `beforeScenario` 由集群任务体内承载**（不是 `dependsOn`）：集群没有独立 prepare 任务——每后端 `prepareRunDirectory` 与代理 `stageProxyRuntime` 都在 `e2e<Key>Cluster` 体内做、且都会重建运行目录。若钩子仍挂前置任务，其向 `plugins/` 等目录的写入（接入配置、外部插件 jar）会被随后的目录重建抹掉。因此集群任务的时序固定为：全部后端 prepare + 代理 stage → `beforeScenario` → 逐后端起动 → 起代理（目录不再重建）→ 就绪门 → `readyScenario` → bot。直连 / 经代理形态语义不变（`before<Key>Scenario` 依赖独立 prepare 任务，同样在「目录就绪后、起服前」执行）。
+
+**哪些钩子任务会自动入图**：
+
+- `before<Key>Scenario`：**仅直连形态**会被场景接线自动拉入执行图（`launch<Key>Bot` / `launch<Key>Driver` / `e2e<Key>` 依赖它）。
+  经代理 / 压测 / 集群形态的 `beforeScenario` **在体内执行**、不经过该任务——此时 `before<Key>Scenario` 虽注册但不自动入图，
+  仅当你手动 `./gradlew before<Key>Scenario` 时执行（用于输出监管与单独诊断）。
+- `after<Key>Scenario`：**任何形态都不会**被场景接线自动拉入执行图。`afterScenario` 全形态在场景任务体内 `finally` 段执行，
+  `after<Key>Scenario` 任务注册仅保留供手动 `./gradlew after<Key>Scenario` 单独触发与诊断。
+
+**自定义收尾接线迁移**：若你此前依赖「`afterScenario` 经 `finalizedBy` 挂到场景任务」的行为（例如在 `after<Key>Scenario` 上 `dependsOn` 自定义收尾任务、
+或反过来让自定义任务 `finalizedBy(after<Key>Scenario)`），请注意该任务**不再随场景自动执行**。
+迁移方式：把自定义收尾逻辑搬进 `afterScenario { }` 钩子（在体内 `finally` 与 `before` 配对执行，三路径都覆盖）；
+若必须保留独立任务，请显式 `./gradlew ... after<Key>Scenario` 触发，或改用 `StopPidHook` 按 pid 收尾外部进程。
+
+**钩子执行点按形态分两种**：
+
+- **直连形态**：`beforeScenario` 保持任务层接线——`before<Key>Scenario` `dependsOn(prepareE2e<Key>)`、
+  再由 `launch<Key>Bot` / `launch<Key>Driver` / `e2e<Key>` 依赖它，保证「运行目录就绪后、服务端启动前」。
+  （此前钩子与 prepare 之间没有序约束，并行或顺序颠倒时钩子写入会被 prepare 的目录重建抹掉。）
+- **经代理 / 压测 / 集群形态**：`beforeScenario` 由场景任务**体内承载**（不接任务层 `dependsOn`）。
+  这三条路径的 prepare / 代理 stage 都在场景任务体内做、且都会重建运行目录——钩子若跑在任务层，
+  其向 `plugins/` 等目录的写入（接入配置、外部插件 jar）会被随后的目录重建**必然抹掉**（非竞态）。
+  因此时序固定为：全部 prepare + 代理 stage → `beforeScenario` → 起服 / 起代理（目录不再重建）→ 就绪门 →（集群再有 `readyScenario`）→ bot。
+- **`afterScenario` 全形态体内配对**：在各场景任务体内 `finally` 段（进程收尾之后）执行，
+  与 `beforeScenario` 按入口一一配对（见上方「收尾保障」）。
 
 #### `beaconBroker { }` — Beacon broker 测试环境一键供给
 

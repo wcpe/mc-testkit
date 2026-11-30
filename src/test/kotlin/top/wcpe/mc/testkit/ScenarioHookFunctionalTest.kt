@@ -96,6 +96,102 @@ class ScenarioHookFunctionalTest {
     }
 
     @Test
+    @DisplayName("直连场景的场景前钩子在任务图中排在 prepare 之后（钩子写入不被 prepare 抹掉）")
+    fun directBeforeHookRunsAfterPrepare() {
+        writeConsumer(
+            """
+                scenario("direct") {
+                    backend = "s1"
+                    beforeScenario { }
+                }
+            """.trimIndent(),
+        )
+        // dry-run 按依赖拓扑顺序列出将执行的任务：before 钩子必须排在 prepare 之后。
+        // 钩子的契约语义是「运行目录准备完成之后」执行（ScenarioSpec.beforeScenario 文档）——
+        // prepare 的目录清理会抹掉钩子写入的接入配置 / 外部插件 jar，两者无序即 beaconBroker 类 hook 失效。
+        val output = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("e2eDirect", "--dry-run", "--stacktrace")
+            .build()
+            .output
+
+        val prepareIdx = output.indexOf(":prepareE2eDirect ")
+        val hookIdx = output.indexOf(":beforeDirectScenario ")
+        assertTrue(prepareIdx >= 0, "dry-run 应列出 :prepareE2eDirect\n$output")
+        assertTrue(hookIdx >= 0, "dry-run 应列出 :beforeDirectScenario\n$output")
+        assertTrue(
+            prepareIdx < hookIdx,
+            "beforeDirectScenario 应排在 prepareE2eDirect 之后（prepare=$prepareIdx hook=$hookIdx）\n$output",
+        )
+    }
+
+    @Test
+    @DisplayName("压测场景的场景前钩子不再挂任务层依赖（改在体内 prepare 后执行，否则写入必被抹掉）")
+    fun stressBeforeHookNotWiredAtTaskLevel() {
+        writeConsumer(
+            """
+                scenario("load") {
+                    backends("s1", "s2")
+                    stress {
+                        botsPerServer = 1
+                        durationSeconds = 10
+                    }
+                    beforeScenario { }
+                }
+            """.trimIndent(),
+        )
+        // 压测的 prepare 在 stress 任务体内：before 钩子若挂任务层（stress 的前置），必然在
+        // 体内 prepare 之前跑完，写入被 prepare 的目录清理 100% 抹掉（非竞态）。故压测路径把钩子
+        // 移到体内「全部 prepare / stage 完成后、起服前」调用，任务层不再 dependsOn。
+        // dry-run 中 before 钩子任务不应出现在 stress 的执行计划里（它不再被依赖）。
+        val output = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("e2eLoadStress", "--dry-run", "--stacktrace")
+            .build()
+            .output
+
+        assertTrue(output.contains(":e2eLoadStress "), "dry-run 应列出 :e2eLoadStress\n$output")
+        assertTrue(
+            !output.contains(":beforeLoadScenario "),
+            "压测的场景前钩子不应作为 stress 的任务层前置出现（已改体内调用）\n$output",
+        )
+    }
+
+    @Test
+    @DisplayName("经代理场景的场景前钩子不再挂 verifyVia 任务层依赖（改在体内代理 stage 后执行）")
+    fun viaProxyBeforeHookNotWiredAtTaskLevel() {
+        writeConsumer(
+            """
+                scenario("proxied") {
+                    backend = "s1"
+                    via = "wf"
+                    bot {
+                        username = "PBot"
+                        action = "act"
+                    }
+                    beforeScenario { }
+                }
+            """.trimIndent(),
+        )
+        // 经代理任务体内 stageProxyRuntime 会整删代理运行目录：before 钩子若跑在任务层，
+        // 写入代理 plugins/ 的配置必被抹掉。改在体内「代理目录 stage 完成后、起代理前」调用。
+        val output = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withPluginClasspath()
+            .withArguments("e2eProxiedViaWf", "--dry-run", "--stacktrace")
+            .build()
+            .output
+
+        assertTrue(output.contains(":e2eProxiedViaWf "), "dry-run 应列出 :e2eProxiedViaWf\n$output")
+        assertTrue(
+            !output.contains(":beforeProxiedScenario "),
+            "经代理的场景前钩子不应作为 verifyVia 的任务层前置出现（已改体内调用）\n$output",
+        )
+    }
+
+    @Test
     @DisplayName("直连场景声明 readyScenario 时配置期报中文错误（该形态无「节点就绪」时刻）")
     fun directScenarioRejectsReadyHook() {
         writeConsumer(

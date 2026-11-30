@@ -703,7 +703,14 @@ object McTestkitTasks {
         val hasBots = scenario.botSpecs.isNotEmpty()
         // 钩子任务已在场景分发处统一注册（registerScenarioHookTasks），此处只接线
         val beforeHooks = hookTasks.before
-        val afterHooks = hookTasks.after
+
+        // 场景前钩子必须排在 prepare **之后**：钩子的契约语义是「运行目录准备完成之后、服务端启动之前」
+        // （见 ScenarioSpec.beforeScenario 文档），而 prepare 的 cleanRunDirPreservingRuntimeCaches 会清掉
+        // 运行目录里除运行库缓存外的全部内容——此前 before 钩子与 prepare 同为 launch/verify 的前置、
+        // 两者之间没有任何序约束，并行执行或顺序颠倒都会让钩子写入的接入配置 / 外部插件 jar 被 prepare 抹掉
+        // （beaconBroker 场景的 BeaconAgent 配置丢失即此病灶）。集群 / 压测没有独立 prepare 任务，
+        // 它们的 before 钩子改在体内 prepare / stage 完成后调用（见 registerClusterTask / registerStressTask）。
+        beforeHooks?.configure { dependsOn(prepare) }
 
         val hasDrivers = scenario.driverSpecs.isNotEmpty()
         // 分阶段：launchAfterReady=false 的随 launchDriver 在就绪前拉起；=true 的由 verify
@@ -756,7 +763,7 @@ object McTestkitTasks {
             null
         }
 
-        val verify = registerTask(project, McTestkitTaskNames.verify(scenario.name)) { task ->
+        val verify = registerTask(project, McTestkitTaskNames.verify(scenario.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description = "运行场景 ${scenario.name}（直连后端），读结果判 PASS/FAIL"
             task.dependsOn(prepare)
@@ -769,13 +776,27 @@ object McTestkitTasks {
             }
             // 无 launch 任务承载「场景前」时序时，钩子改挂到 verify 之前
             if (launch == null && launchDriver == null) beforeHooks?.let { task.dependsOn(it) }
-            // 收尾：场景后钩子在判定结束后执行（含失败路径）
-            afterHooks?.let { task.finalizedBy(it) }
+            // 场景后钩子**不挂 finalizedBy、改在体内 finally 配对执行**：同场景直连 + 经代理双入口同跑时，
+            // 任务去重会让 finalizer 触发的 after 只跑一次，而 before 钩子在双入口各跑一次（本路径任务层 +
+            // 经代理体内）——先起的外部依赖进程 pid 被后起者覆盖后漏收。体内按入口配对后起几次收几次
+            // （详见集群路径同注）。收尾时机与原 finalizedBy 一致（判定结束、进程收尾之后）。
             // 收尾：回写持久运行库缓存（下次冷启动恢复用；失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
+            // 钩子上下文：场景后钩子在体内调用时需要与任务层同一份上下文快照
+            val directHookCtx = hookContext(
+                ctx,
+                scenario.name,
+                listOf(backend.name),
+                viaProxy?.name,
+                scenarioProcessLifetimeMs(scenario),
+            )
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截）：上一步前置钩子已起外部依赖，
+                    // 若此刻因监管判失败而抛出，外层 finally 的场景后钩子仍能收尾那些依赖——
+                    // 不放进 try 就会变成「前置起了资源、启动检查拦截、收尾钩子被整任务跳过」的泄漏。
+                    ctx.checkRunHealthy()
                     runBackendForeground(
                         ctx,
                         backend,
@@ -811,9 +832,14 @@ object McTestkitTasks {
                     )
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
-                    if (hasBots) stopScenarioBots(ctx, scenario)
-                    if (hasDrivers) stopScenarioDrivers(ctx, scenario)
+                    try {
+                        // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
+                        if (hasBots) stopScenarioBots(ctx, scenario)
+                        if (hasDrivers) stopScenarioDrivers(ctx, scenario)
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行）
+                        runAfterHooks(ctx, scenario.afterHooks, directHookCtx)
+                    }
                 }
             }
         }
@@ -919,21 +945,36 @@ object McTestkitTasks {
             }
         }
 
-        registerTask(project, McTestkitTaskNames.verifyVia(scenario.name, proxy.name)) { task ->
+        registerTask(project, McTestkitTaskNames.verifyVia(scenario.name, proxy.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description = "经代理 ${proxy.name} 运行场景 ${scenario.name}（bot 连代理 → 后端 → 判定）"
             task.dependsOn(prepareName)
             // 正常 / 失败 / 中断三路径都收尾停代理（finalizedBy）；任务体内再加 try/finally 双保险
             task.finalizedBy(stopProxyName)
-            // 钩子接线：场景前须先于起代理，场景后与停代理同层收尾
-            hookTasks.before?.let { task.dependsOn(it) }
-            hookTasks.after?.let { task.finalizedBy(it) }
+            // 场景前钩子**不接任务层 dependsOn**——它若跑在任务层，其时代理运行目录尚未 stage，
+            // 钩子写入代理 plugins/ 的接入配置 / 外部插件 jar 会被随后体内 stageProxyRuntime 的整目录重建抹掉
+            // （beaconBroker 经代理形态 hook 必失效的病灶）。改在体内「代理目录 stage 完成后、起代理前」调用，
+            // 与集群路径同一形态（见 ②'）。场景后钩子同样不挂 finalizedBy、改在体内 finally 配对执行：
+            // 同场景直连 + 经代理双入口同跑时任务去重会让 finalizer 触发的 after 只跑一次，
+            // 先起的外部依赖进程 pid 被后起者覆盖后漏收（起几次收几次的配对见集群路径同注）。
             // 收尾：回写持久运行库缓存（与场景后钩子同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
+            // 钩子上下文：场景前钩子在体内调用时需要与任务层同一份上下文快照
+            val viaHookCtx = hookContext(
+                ctx,
+                scenario.name,
+                listOf(backend.name),
+                proxy.name,
+                scenarioProcessLifetimeMs(scenario),
+            )
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 var proxyProcess: Process? = null
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）：
+                    // 场景前钩子在本任务体内执行、若其起的进程让监管判失败，外层 finally 的
+                    // 场景后钩子仍能收尾——不在 try 内就会变成收尾被整任务跳过的泄漏。
+                    ctx.checkRunHealthy()
                     // 代理资源由本任务自足预检（与 prepare 不共享可变状态，兼容配置缓存）
                     val runtime = preflightRuntimeForTask(ctx, listOf(backend), listOf(proxy), mavenSources)
                     // ⓪ 端口预检：代理与后端端口被占即中文失败（见 requirePortsAvailable 的说明）
@@ -951,7 +992,19 @@ object McTestkitTasks {
                     } else {
                         BackendVelocityConfig.apply(backendRunDir, backend.version)
                     }
-                    // ② 后台起代理（写 pid 供收尾）
+                    // ② 先只 stage 代理运行目录（清旧目录、铺框架配置、备平台模块），不起进程
+                    val preStagedProxyVersion = stageSingleProxyRuntime(
+                        ctx,
+                        proxy,
+                        backend,
+                        runtime.proxies.getValue(proxy.name),
+                        layout.proxyRunDir,
+                    )
+                    // ②' 场景前钩子：后端运行目录已由 prepare 备好、代理目录已 stage、全部进程未起——
+                    //     钩子可安全向两端 plugins/ 写入（接入配置、外部插件 jar），不会被任何后续 stage 抹掉。
+                    //     钩子失败即抛出：finalizedBy 的场景后钩子与停代理照常触发，收尾不被跳过。
+                    runBeforeHooks(ctx, scenario.beforeHooks, viaHookCtx)
+                    // ③ 后台起代理（写 pid 供收尾；目录已 stage，不再重建）
                     proxyProcess = startProxyBackground(
                         ctx,
                         proxy,
@@ -959,8 +1012,9 @@ object McTestkitTasks {
                         runtime.proxies.getValue(proxy.name),
                         scenario.name,
                         mavenSources,
+                        preStagedVersion = preStagedProxyVersion,
                     )
-                    // ③ 起全部 bot：经代理端口进服，协议版本固定为后端版本（环境契约；多 bot 各唯一名）
+                    // ④ 起全部 bot：经代理端口进服，协议版本固定为后端版本（环境契约；多 bot 各唯一名）
                     launchScenarioBots(
                         ctx,
                         scenario,
@@ -968,7 +1022,7 @@ object McTestkitTasks {
                         backendPort = proxy.port,
                         protocolVersion = ProxyProtocolVersion.forBackend(backend.version),
                     )
-                    // ④ 前台起后端（自停 waitFor）
+                    // ⑤ 前台起后端（自停 waitFor）
                     runBackendForeground(
                         ctx,
                         backend,
@@ -977,12 +1031,18 @@ object McTestkitTasks {
                         mavenSources,
                         commandSenders = BotProcessPlanner.commandSenders(scenario.name, scenario.botSpecs),
                     )
-                    // ⑤ 只认结果文件判定
+                    // ⑥ 只认结果文件判定
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 双保险：先停掉本次构建起的全部 bot（多 bot 防残留），再收尾代理（即便 finalizedBy 未触发）
-                    if (scenario.botSpecs.isNotEmpty()) stopScenarioBots(ctx, scenario)
-                    proxyProcess?.let { stopProcessQuietly(ctx, it, proxyPidFile) }
+                    try {
+                        // 双保险：先停掉本次构建起的全部 bot（多 bot 防残留），再收尾代理（即便 finalizedBy 未触发）
+                        if (scenario.botSpecs.isNotEmpty()) stopScenarioBots(ctx, scenario)
+                        proxyProcess?.let { stopProcessQuietly(ctx, it, proxyPidFile) }
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾抛异常
+                        // 也不跳过外部依赖收尾）
+                        runAfterHooks(ctx, scenario.afterHooks, viaHookCtx)
+                    }
                 }
             }
         }
@@ -1030,7 +1090,7 @@ object McTestkitTasks {
             }
         }
 
-        registerTask(project, McTestkitTaskNames.cluster(scenario.name)) { task ->
+        registerTask(project, McTestkitTaskNames.cluster(scenario.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description =
                 "集群运行场景 ${scenario.name}：${clusterBackends.size} 后端 + 代理 ${proxy.name}（bot /server 切换）→ 判定"
@@ -1039,8 +1099,10 @@ object McTestkitTasks {
             }
             // 正常 / 失败 / 中断三路径都收尾（finalizedBy）；任务体内再 try/finally 双保险
             task.finalizedBy(stopName)
-            // 场景后钩子（统一注册）同样挂 finalizedBy：与集群收尾同层，三路径都执行
-            hookTasks.after?.let { task.finalizedBy(it) }
+            // 场景后钩子**不挂 finalizedBy、改在体内 finally 配对执行**：Gradle 任务一次构建只执行一次，
+            // 若同场景多入口（直连 + 经代理）都靠 finalizer 触发同一个 after 任务，任务去重会使收尾只跑
+            // 一次——而场景前钩子已改体内按入口各跑一次（起外部依赖进程），前后失配导致先起的那份进程
+            // 的 pid 被后起者覆盖、永远漏收。体内按入口配对后，起几次就收几次，pid 覆盖前已被收尾。
             // 收尾：回写持久运行库缓存（与集群收尾同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
             // 就绪后钩子由体内调用承载；场景前钩子在集群体内执行（见 ① 与 ①'）：
@@ -1060,6 +1122,8 @@ object McTestkitTasks {
                 var proxyProcess: Process? = null
                 val botProcesses = mutableListOf<BotProcessHandle>()
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）
+                    ctx.checkRunHealthy()
                     val runtime = preflightRuntimeForTask(ctx, clusterBackends, listOf(proxy), mavenSources)
                     layout.resultsDir.mkdirs()
                     val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
@@ -1161,14 +1225,21 @@ object McTestkitTasks {
                     // ⑤ 只认结果文件判定
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
-                    // 双保险收尾：全部 bot（自停兜底）+ 后端 + 代理（即便 finalizedBy 未触发）
-                    botProcesses.forEach { destroyBotQuietly(ctx, it) }
-                    backendProcesses.forEach { (name, proc) ->
-                        stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name))
+                    try {
+                        // 双保险收尾：全部 bot（自停兜底）+ 后端 + 代理（即便 finalizedBy 未触发）
+                        botProcesses.forEach { destroyBotQuietly(ctx, it) }
+                        backendProcesses.forEach { (name, proc) ->
+                            stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name))
+                        }
+                        proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(proxy.name)) }
+                        // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
+                        ctx.checkRunHealthy()
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾 / 健康判定
+                        // 抛异常也不跳过外部依赖收尾；after 语义本就是服务端进程死后再收外部依赖，
+                        // 与此前 finalizedBy 的时机一致）
+                        runAfterHooks(ctx, scenario.afterHooks, clusterHookCtx)
                     }
-                    proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(proxy.name)) }
-                    // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
-                    ctx.checkRunHealthy()
                 }
             }
         }
@@ -1471,7 +1542,7 @@ object McTestkitTasks {
             }
         }
 
-        registerTask(project, McTestkitTaskNames.stress(scenario.name)) { task ->
+        registerTask(project, McTestkitTaskNames.stress(scenario.name), preflightInBody = true) { task ->
             task.group = TASK_GROUP
             task.description =
                 "压测场景 ${scenario.name}：${stressBackends.size} 服 × ${stress.botsPerServer} bot 钉服持续 ${stress.durationSeconds}s" +
@@ -1481,17 +1552,30 @@ object McTestkitTasks {
             }
             // 正常 / 失败 / 中断三路径都收尾（finalizedBy）；任务体内再 try/finally 双保险
             task.finalizedBy(stopName)
-            // 钩子接线：场景前须先于起服，场景后与压测收尾同层
-            hookTasks.before?.let { task.dependsOn(it) }
-            hookTasks.after?.let { task.finalizedBy(it) }
+            // 场景前钩子**不接任务层 dependsOn**：压测的 prepare 与代理 stage 都在本任务体内进行，
+            // 钩子若跑在任务层（stress 任务开始之前），其写入的接入配置 / 外部插件 jar 会被随后体内
+            // prepareRunDirectory 的目录清理与 stageProxyRuntime 的整目录重建**必然抹掉**（非竞态，100% 复现）。
+            // 改在体内「全部后端 prepare + 代理 stage 完成后、全部进程未起」调用，与集群路径同一形态（见 ①'）。
+            // 场景后钩子同样不挂 finalizedBy、改在体内 finally 配对执行（起几次外部依赖就收几次，
+            // 任务去重导致的 pid 覆盖漏收问题见集群路径同注）。
             // 收尾：回写持久运行库缓存（与压测后钩子同层，失败路径同样执行）
             finalizeWithRuntimeCacheSync(task)
+            // 钩子上下文：场景前钩子在体内调用时需要与任务层同一份上下文快照
+            val stressHookCtx = hookContext(
+                ctx,
+                scenario.name,
+                stressBackends.map { it.name },
+                proxy?.name,
+                scenarioProcessLifetimeMs(scenario),
+            )
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 val backendProcesses = LinkedHashMap<String, Process>()
                 val botProcesses = mutableListOf<BotProcessHandle>()
                 var proxyProcess: Process? = null
                 try {
+                    // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）
+                    ctx.checkRunHealthy()
                     val runtime = preflightRuntimeForTask(
                         ctx,
                         stressBackends,
@@ -1520,7 +1604,9 @@ object McTestkitTasks {
                         stopTaskName = stopName,
                     )
 
-                    // ① 每后端独立运行目录 prepare（+ BungeeCord 模式 if via）+ 后台起（同 SCENARIO、各自 per-server RESULT_FILE）
+                    // ① 每后端独立运行目录 prepare（+ BungeeCord 模式 if via）——先全部备好，不起服：
+                    //    场景前钩子须在「全部目录备好、全部进程未起」的窗口执行（见 ①'），
+                    //    prepare 与起服连体会把钩子写入关在窗外。
                     // 压测 bot 用户名基名 = 显式 username > action，派生规则与 BotProcessPlanner 同源（OP 提权须与真人同名）
                     val stressOpNames = scenario.botSpec?.let { bot ->
                         BotProcessPlanner.stressOpUsernames(action, bot, stressBackends.size, stress.botsPerServer)
@@ -1540,6 +1626,33 @@ object McTestkitTasks {
                             opNames = stressOpNames,
                         )
                         if (proxy != null) BackendBungeeCordConfig.apply(runDir, backend.version)
+                    }
+
+                    // ①'' 计算钉服绑定（listener 端口 = 代理端口基数 + 序号）；若经代理则先只 stage 代理目录
+                    //     （stageProxyRuntime 会整目录重建，钩子的代理写入必须在 stage 之后）
+                    val bindings = stressBackends.mapIndexed { index, backend ->
+                        StressProxyBinding(backend.name, "127.0.0.1:${backend.port}", (proxy?.port ?: 0) + index)
+                    }
+                    val stressProxyVersion = proxy?.let { proxyDownloadVersion(it, stressBackends.first().version) }
+                    if (proxy != null) {
+                        stageStressProxyRuntime(
+                            ctx,
+                            proxy,
+                            stressProxyVersion!!,
+                            bindings,
+                            runtime.proxies.getValue(proxy.name),
+                            layout.proxyRunDir,
+                        )
+                    }
+
+                    // ①' 场景前钩子：全部后端运行目录已备、代理目录已 stage、全部进程未起——钩子可安全向
+                    //     plugins/ 等目录写入（外部依赖进程、接入配置、外部插件 jar），不会被任何后续 stage 抹掉。
+                    //     钩子失败即抛出：finalizedBy 的场景后钩子与压测收尾照常触发，收尾不被跳过。
+                    runBeforeHooks(ctx, scenario.beforeHooks, stressHookCtx)
+
+                    // ② 全部后端后台起（同 SCENARIO、各自 per-server RESULT_FILE）
+                    stressBackends.forEach { backend ->
+                        val runDir = layout.clusterBackendRunDir(backend.name)
                         backendProcesses[backend.name] =
                             startBackendBackground(
                                 ctx,
@@ -1552,22 +1665,20 @@ object McTestkitTasks {
                             )
                     }
 
-                    // ② 计算钉服绑定（listener 端口 = 代理端口基数 + 序号）；若经代理则后台起 N-listener 钉服代理
-                    val bindings = stressBackends.mapIndexed { index, backend ->
-                        StressProxyBinding(backend.name, "127.0.0.1:${backend.port}", (proxy?.port ?: 0) + index)
-                    }
+                    // ②' 若经代理则后台起 N-listener 钉服代理（目录已 stage，不再重建）
                     if (proxy != null) {
                         proxyProcess = startStressProxyBackground(
                             ctx,
                             proxy,
-                            proxyDownloadVersion(proxy, stressBackends.first().version),
+                            stressProxyVersion!!,
                             bindings,
                             runtime.proxies.getValue(proxy.name),
                             mavenSources,
+                            preStaged = true,
                         )
                     }
 
-                    // ②' 确定性就绪门：等后端（+ 代理各 listener）端口可连再起 bot（不靠盲重试赛慢启动，慢 CI 上稳）
+                    // ②'' 确定性就绪门：等后端（+ 代理各 listener）端口可连再起 bot（不靠盲重试赛慢启动，慢 CI 上稳）
                     stressBackends.forEach { awaitPortOpen(ctx, it.port, "压测后端 ${it.name}") }
                     if (proxy != null) {
                         bindings.forEach { awaitPortOpen(ctx, it.listenPort, "压测代理 listener->${it.backendName}") }
@@ -1605,28 +1716,32 @@ object McTestkitTasks {
                     // ⑤ 聚合判定：每服结果文件都须 PASS（只认结果文件，业务不变量由消费方桩在其中体现）
                     verifyStressResults(ctx, layout, scenario.name, stressBackends)
                 } finally {
-                    // 双保险收尾：全部 bot（自停兜底）+ 全部后端 + 代理
-                    botProcesses.forEach { destroyBotQuietly(ctx, it) }
-                    backendProcesses.forEach { (name, proc) -> stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name)) }
-                    proxy?.let { p -> proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(p.name)) } }
-                    // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
-                    ctx.checkRunHealthy()
+                    try {
+                        // 双保险收尾：全部 bot（自停兜底）+ 全部后端 + 代理
+                        botProcesses.forEach { destroyBotQuietly(ctx, it) }
+                        backendProcesses.forEach { (name, proc) -> stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name)) }
+                        proxy?.let { p -> proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(p.name)) } }
+                        // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
+                        ctx.checkRunHealthy()
+                    } finally {
+                        // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾 / 健康判定
+                        // 抛异常也不跳过外部依赖收尾）
+                        runAfterHooks(ctx, scenario.afterHooks, stressHookCtx)
+                    }
                 }
             }
         }
     }
 
-    /** 后台起压测 N-listener 钉服代理（一端口对一后端，bot 连某端口钉死在对应后端）。 */
-    private fun startStressProxyBackground(
+    /** 只做压测代理运行目录的 stage（与集群 / 单代理同构），不起进程——供钩子在「目录已铺好、进程未起」窗口写入。 */
+    private fun stageStressProxyRuntime(
         ctx: TaskExecutionContext,
         proxy: ResolvedProxy,
         proxyVersion: String,
         bindings: List<StressProxyBinding>,
         resources: ProxyRuntimeResources,
-        sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
-    ): Process {
-        val layout = ctx.layout
-        val proxyRunDir = layout.proxyRunDir
+        proxyRunDir: File,
+    ) {
         stageProxyRuntime(
             proxyRunDir,
             resources,
@@ -1638,6 +1753,28 @@ object McTestkitTasks {
             },
             logger = { ctx.info(it) },
         )
+    }
+
+    /**
+     * 后台起压测 N-listener 钉服代理（一端口对一后端，bot 连某端口钉死在对应后端）。
+     *
+     * [preStaged] 为 true 时跳过 stage（调用方已用 [stageStressProxyRuntime] 铺好目录，
+     * 通常为了在 stage 与起动之间插入场景前钩子）；为 false 时本函数自行 stage。
+     */
+    private fun startStressProxyBackground(
+        ctx: TaskExecutionContext,
+        proxy: ResolvedProxy,
+        proxyVersion: String,
+        bindings: List<StressProxyBinding>,
+        resources: ProxyRuntimeResources,
+        sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
+        preStaged: Boolean = false,
+    ): Process {
+        val layout = ctx.layout
+        val proxyRunDir = layout.proxyRunDir
+        if (!preStaged) {
+            stageStressProxyRuntime(ctx, proxy, proxyVersion, bindings, resources, proxyRunDir)
+        }
         val jar = resolveNodeJar(ctx, proxy.platform.name.lowercase(), proxyVersion, proxy.mavenServer, sources)
         val process = ServerLauncher.launch(
             jar = jar,
@@ -2746,17 +2883,19 @@ object McTestkitTasks {
         }
     }
 
-    /** 后台起代理：统一 staging → provision 解析代理 jar → ServerLauncher 起子进程。 */
-    private fun startProxyBackground(
+    /**
+     * 只做单代理运行目录的 stage（清旧目录、铺框架配置、备平台模块），不起进程——
+     * 返回代理实际使用版本。与集群 [stageClusterProxyRuntime] 同构：经代理任务把它与进程起动拆开，
+     * 以便在「目录已铺好、进程未起」的窗口跑场景前钩子（钩子写入的接入配置 / 外部插件 jar
+     * 不会被 stageProxyRuntime 的目录重建抹掉）。
+     */
+    private fun stageSingleProxyRuntime(
         ctx: TaskExecutionContext,
         proxy: ResolvedProxy,
         backend: ResolvedBackend,
         resources: ProxyRuntimeResources,
-        scenario: String? = null,
-        sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
-    ): Process {
-        val layout = ctx.layout
-        val proxyRunDir = layout.proxyRunDir
+        proxyRunDir: File,
+    ): String {
         val requestedVersion = proxyDownloadVersion(proxy, backend.version)
         stageProxyRuntime(
             proxyRunDir,
@@ -2769,6 +2908,28 @@ object McTestkitTasks {
             },
             logger = { ctx.info(it) },
         )
+        return requestedVersion
+    }
+
+    /**
+     * 后台起代理：provision 解析代理 jar → ServerLauncher 起子进程。
+     *
+     * [preStagedVersion] 非空时跳过 stage（调用方已用 [stageSingleProxyRuntime] 铺好目录，
+     * 通常为了在 stage 与起动之间插入场景前钩子）；为空时本函数自行 stage（serve 等无钩子的路径）。
+     */
+    private fun startProxyBackground(
+        ctx: TaskExecutionContext,
+        proxy: ResolvedProxy,
+        backend: ResolvedBackend,
+        resources: ProxyRuntimeResources,
+        scenario: String? = null,
+        sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
+        preStagedVersion: String? = null,
+    ): Process {
+        val layout = ctx.layout
+        val proxyRunDir = layout.proxyRunDir
+        val requestedVersion = preStagedVersion
+            ?: stageSingleProxyRuntime(ctx, proxy, backend, resources, proxyRunDir)
         val jar = resolveNodeJar(ctx, proxy.platform.name.lowercase(), requestedVersion, proxy.mavenServer, sources)
         val process = ServerLauncher.launch(
             jar = jar,
@@ -3113,6 +3274,7 @@ object McTestkitTasks {
         project: Project,
         name: String,
         ownsRunOutput: Boolean = true,
+        preflightInBody: Boolean = false,
         configure: (Task) -> Unit,
     ): TaskProvider<DefaultTask> {
         val provider = project.tasks.register(name, DefaultTask::class.java)
@@ -3121,7 +3283,10 @@ object McTestkitTasks {
                 outputsUpToDateWhenNever(task)
                 val service = runOutputService(project)
                 task.usesService(service)
-                if (ownsRunOutput) {
+                // preflightInBody 为 true 时不在 doFirst 做开跑前健康检查——那是 try/finally 之外的拦截点，
+                // 一旦抛错整个 doLast（含收尾外部依赖的 finally 钩子）都不会执行。改由任务体 try 块开头
+                // 显式 checkRunHealthy（见各场景路径），把拦截转化为体内异常，收尾钩子的 finally 仍能执行。
+                if (ownsRunOutput && !preflightInBody) {
                     val results = layoutOf(project).resultsDir
                     task.doFirst {
                         service.get().attach(results)

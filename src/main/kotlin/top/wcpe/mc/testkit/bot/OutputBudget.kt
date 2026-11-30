@@ -23,6 +23,15 @@ class OutputBudget(
     val perSinkLimit: Long = DEFAULT_PER_SINK_LIMIT,
     val runLimit: Long = DEFAULT_RUN_LIMIT,
 ) {
+    /**
+     * 单个登记进程可观察的存活子孙数上限，默认 [RunOutputSupervisor.MAX_DESCENDANTS]。
+     *
+     * 公开构造刻意不收这个参数（保持消费方依赖的两参数签名不变，模块外无法经公开构造覆盖上限）；
+     * 它是 internal 可变属性，仅测试在首次触碰 [supervisor]（惰性）之前注入小型顶桩低成本触发溢出语义，
+     * 生产路径一律用默认值、从不改写。
+     */
+    internal var maxDescendants: Int = RunOutputSupervisor.MAX_DESCENDANTS
+
     init {
         require(perSinkLimit in 1..MAX_LIMIT && runLimit in 1..MAX_LIMIT) { "输出上限须在 1 到 $MAX_LIMIT 字节之间" }
         require(perSinkLimit <= runLimit) { "单个日志文件上限（$perSinkLimit）不得大于整个构建上限（$runLimit）" }
@@ -34,7 +43,7 @@ class OutputBudget(
 
     /** 正文写不进这部分额度，它留给各日志的 `[OUTPUT_LIMIT]` 标记行。 */
     private val markerPool = minOf(MARKER_POOL_BYTES, runLimit / 4)
-    internal val supervisor by lazy { RunOutputSupervisor(this) }
+    internal val supervisor by lazy { RunOutputSupervisor(this, maxDescendants) }
 
     fun usedBytes(): Long = used.get()
 

@@ -12,11 +12,26 @@ import java.util.concurrent.TimeUnit
  *
  * 进程身份交给 [ProcessHandle]：它记着启动时刻，isAlive 与 destroy 都先核对，pid 被复用时不会误判、误杀。
  */
-internal class RunOutputSupervisor(private val budget: OutputBudget) : AutoCloseable {
+internal class RunOutputSupervisor(
+    private val budget: OutputBudget,
+    private val maxDescendants: Int = MAX_DESCENDANTS,
+) : AutoCloseable {
     private class Child(val handle: BotProcessHandle, val deadline: Long?) {
         val process: Process = handle.process
         val log: File = handle.logFile.canonicalFile
+
+        /**
+         * 观察到的子孙进程句柄（收尾时按它连子孙一起收）。**只增不删会把死进程也算进溢出口径**：
+         * fork 密集型但良性的长寿命子孙（守护看守件反复 fork 短命子进程）即便同一时刻只存活几个，
+         * 累计见过的不同 pid 也会越过 [MAX_DESCENDANTS] 被误判溢出。故每次 [refresh] 会把**确认已死**的条目
+         * 剔除（见 [RunOutputSupervisor.pruneTree]），使溢出口径落到「当前存活多少」而非「累计过多少」。
+         * pid 复用防护由句柄自身保证：`ProcessHandle` 实例内部绑着启动时刻，`isAlive` / `destroy` 都先核对，
+         * 复用了同一 pid 的新进程由快照以新句柄重新登记、不会被这条已剔除的旧句柄误代表。
+         */
         val tree = LinkedHashSet<ProcessHandle>()
+
+        /** 累计准入过观察树的不同子孙数（不随剔除减少）：仅供测试确认「回归条件确曾触发」，生产逻辑不读。 */
+        var admittedTotal = 0
         var stopping = false
         var stoppedAt = 0L
         var escalated = false
@@ -160,6 +175,14 @@ internal class RunOutputSupervisor(private val budget: OutputBudget) : AutoClose
     @Synchronized
     fun owns(pid: Long): Boolean = children.any { !it.retired && it.process.pid() == pid && it.process.isAlive }
 
+    /**
+     * [process] 这棵登记进程累计准入过观察树的不同子孙数（不随剔除减少）。仅测试用以确认
+     * 「回归条件（累计观察越旧上限）确曾触发」——否则负向用例可能因观察不足而空转通过。未登记返回 0。
+     */
+    @Synchronized
+    fun admittedTotalOf(process: Process): Int =
+        children.firstOrNull { it.process === process }?.admittedTotal ?: 0
+
     /** 本 JVM 当前全部子孙进程；一次调用只扫一遍进程表。 */
     private fun scan(): List<ProcessHandle> = ProcessHandle.current().descendants().use { it.toList() }
 
@@ -167,19 +190,63 @@ internal class RunOutputSupervisor(private val budget: OutputBudget) : AutoClose
     private fun refresh(snapshot: List<ProcessHandle>) {
         val roots = HashMap<Long, Child>()
         children.forEach { if (!it.retired && it.process.isAlive) roots[it.process.pid()] = it }
-        if (roots.isEmpty() || snapshot.isEmpty()) return
+        if (roots.isEmpty()) return
         val byPid = HashMap<Long, ProcessHandle>(snapshot.size * 2)
         snapshot.forEach { byPid[it.pid()] = it }
+        // 先剔除观察树里确认已死的子孙，使 [MAX_DESCENDANTS] 溢出口径反映「当前存活多少」而非「累计过多少」
+        // （见 Child.tree 注解）。即便本次 snapshot 为空也要剔——那恰恰说明此刻没有存活子孙、死条目该清掉。
+        children.forEach { if (!it.retired) pruneTree(it) }
+        if (snapshot.isEmpty()) return
         parents.keys.retainAll(snapshot.toHashSet())
         val owners = HashMap<Long, Child?>()
         var overflow = false
         snapshot.forEach { ph ->
             if (ph.pid() in roots) return@forEach
             val c = ownerOf(ph, roots, byPid, owners) ?: return@forEach
+            // 去重按完整 ProcessHandle 身份（pid 相等）而非「此刻是否存活」：快照在遍历前抓取，
+            // 候选进程可能在剔除之后、遍历到它之前退出——若把存活当去重条件，已退出的旧条目仍占名额、
+            // 同一进程又被当新候选，恰好顶到上限时即便没有第 max+1 个也会误报超限。
             if (ph in c.tree) return@forEach
-            if (c.tree.size < MAX_DESCENDANTS) c.tree += ph else overflow = true
+            // 已退出的候选不计：它只是快照抓过之后正常退出的进程，不该占名额也不该触发超限。
+            if (!ph.isAlive) return@forEach
+            if (c.tree.size < maxDescendants) {
+                if (c.tree.add(ph)) c.admittedTotal++
+            } else if (!tryAdmitOrOverflow(c, ph)) {
+                overflow = true
+            }
         }
         if (overflow) budget.fail("RUN_FAIL descendant-count")
+    }
+
+    /**
+     * 候选 [ph] 在表尺寸达上限时的准入裁决，返回 true 表示已妥善处置（准入或本就不该算溢出），false 表示真溢出。
+     *
+     * 快照是过去式，遍历期间表内条目可能已退出，「尺寸达上限」可能是死条目占位造成的假象。故先把 [c] 的树
+     * 再剔一遍死条目：剔除后腾出名额则准入 [ph]（不是溢出）；仍满员才数**仍存活**的条目——只有存活数仍达上限、
+     * 且 [ph] 此刻仍是与之不同的**新**存活进程，才是真的第 max+1 个并发存活子孙（返回 false）。恰好顶在上限、
+     * 有进程在剔除后正常退出的情形，复核后腾出名额被准入，不误报。
+     */
+    private fun tryAdmitOrOverflow(c: Child, ph: ProcessHandle): Boolean {
+        pruneTree(c)
+        if (!ph.isAlive) return true
+        if (c.tree.size < maxDescendants) {
+            if (c.tree.add(ph)) c.admittedTotal++
+            return true
+        }
+        return false
+    }
+
+    /**
+     * 把 [c] 观察树里**确认已死**的子孙条目剔除，使 [MAX_DESCENDANTS] 溢出口径反映当前存活数而非累计值。
+     *
+     * 判死的句柄对收尾与计数都毫无价值——进程已退出，`destroy` 是无操作，留存只会把口径拖回累计制。
+     * 即便 pid 随后被系统复用也不必靠它兜底：[refresh] 每轮都用全机快照重新观察，复用了该 pid 的**新**存活子孙
+     * 会以绑着新启动时刻的句柄重新登记进来（`isAlive` / `destroy` 核对的是新进程本身，pid 复用防护不被破坏），
+     * 而判死的旧句柄杀不到新占用者、留着只会占名额并漏算真实存活数，故一律剔除。
+     */
+    private fun pruneTree(c: Child) {
+        if (c.tree.isEmpty()) return
+        c.tree.removeIf { handle -> !handle.isAlive }
     }
 
     private fun ownerOf(
@@ -309,8 +376,8 @@ internal class RunOutputSupervisor(private val budget: OutputBudget) : AutoClose
         private const val INHERITED_GRACE_MS = 300L
         private const val CLOSE_DEADLINE_MS = 2000L
 
-        /** 单个登记进程可观察的子孙进程数上限，超过判失败：防止 fork 风暴把监控表撑爆。 */
-        private const val MAX_DESCENDANTS = 1024
+        /** 单个登记进程可观察的**存活**子孙进程数上限，超过判失败：防止 fork 风暴把监控表撑爆。 */
+        internal const val MAX_DESCENDANTS = 1024
         private const val MAX_DEPTH = 64
     }
 }

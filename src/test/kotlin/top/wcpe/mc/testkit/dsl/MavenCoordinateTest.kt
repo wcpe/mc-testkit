@@ -24,9 +24,12 @@ class MavenCoordinateTest {
             "com.example:foo:1.2.0-SNAPSHOT",
             "a:b:1",
             "com.example:foo_bar-baz:26.2.0",
+            "com.example:foo:1.0.0:extra",
+            "cn.allinmc:folia-paperclip:1.20.1-0.0.1:reobf",
+            "cn.allinmc:folia-paperclip:1.20.1-0.0.1-SNAPSHOT:mojmap",
         ],
     )
-    @DisplayName("合法三段式坐标（含 -SNAPSHOT）应通过校验并原样返回")
+    @DisplayName("合法坐标（三段 / 带 classifier 四段，含 -SNAPSHOT）应通过校验并原样返回")
     fun acceptValidCoordinates(coordinate: String) {
         assertEquals(coordinate, MavenCoordinate.requireValid(coordinate))
         assertEquals(null, MavenCoordinate.invalidReason(coordinate))
@@ -41,15 +44,16 @@ class MavenCoordinateTest {
             "com.example:foo:1.0.0 ",
             "com.example:foo",
             "com.example",
-            "com.example:foo:1.0.0:extra",
             "com.example::1.0.0",
             "com.example:foo:",
             ":foo:1.0.0",
             "com.example:foo:1.0.0 beta",
             "com example:foo:1.0.0",
+            "com.example:foo:1.0.0:extra:more",
+            "com.example:foo:1.0.0:",
         ],
     )
-    @DisplayName("非三段式 / 空段 / 含空白的坐标应被拒")
+    @DisplayName("段数越界 / 空段 / 含空白的坐标应被拒")
     fun rejectMalformedCoordinates(coordinate: String) {
         val ex = assertFailsWith<GradleException> { MavenCoordinate.requireValid(coordinate) }
         assertTrue("Maven 坐标" in ex.message!!, ex.message)

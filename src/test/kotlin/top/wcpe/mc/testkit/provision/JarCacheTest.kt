@@ -103,6 +103,27 @@ class JarCacheTest {
     }
 
     @Test
+    @DisplayName("带 classifier 的四段式坐标应把 classifier 拼进制品文件名")
+    fun appendClassifierToMavenMirrorFileName() {
+        val jar = cache.mavenJarFile("cn.allinmc:folia-paperclip:1.20.1-0.0.1:reobf")
+        assertEquals(
+            cacheRoot.resolve("maven")
+                .resolve("cn").resolve("allinmc")
+                .resolve("folia-paperclip").resolve("1.20.1-0.0.1")
+                .resolve("folia-paperclip-1.20.1-0.0.1-reobf.jar"),
+            jar,
+        )
+    }
+
+    @Test
+    @DisplayName("同 artifact 的不同 classifier 应落到不同镜像文件")
+    fun separateMirrorFilesByClassifier() {
+        val reobf = cache.mavenJarFile("cn.allinmc:folia-paperclip:1.20.1-0.0.1:reobf")
+        val mojmap = cache.mavenJarFile("cn.allinmc:folia-paperclip:1.20.1-0.0.1:mojmap")
+        assertTrue(reobf != mojmap, "不同 classifier 不应共用镜像文件：$reobf / $mojmap")
+    }
+
+    @Test
     @DisplayName("Maven 镜像应与内置下载分层隔离，且不进入平台版本目录")
     fun keepMavenMirrorSeparateFromBuiltInDownloadLayers() {
         val mirror = cache.mavenJarFile("io.papermc.paper:paper:1.12.2")

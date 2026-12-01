@@ -73,6 +73,39 @@ class RunOutputGuardTest {
     private fun budgetWithDescendantCap(cap: Int): OutputBudget =
         OutputBudget(64 * 1024, 1024 * 1024).apply { maxDescendants = cap }
 
+    /**
+     * 等待「累计观察到超过 [cap] 个不同子孙」的时间窗口。
+     *
+     * 回归条件必须先真正触发（累计数越顶），负向用例才检验得到「累计口径 vs 并发口径」的差异；
+     * 否则断言空转通过。窗口本身取决于**平台 fork 成本**：fixture 每 fork 一个孙进程都要起一个
+     * JVM，而 Windows 的 JVM 启动显著慢于 Linux（实测同一 fixture 在 Windows 上 6 秒窗口内
+     * 累计不到 5 个，导致三个 fork 类用例连环失败）。
+     *
+     * 故按平台给余量：Windows 取 Linux 的 4 倍。窗口只影响「等多久」，不改变断言语义——
+     * 条件满足即提前返回，跑得快的平台不会因此变慢。
+     */
+    private fun descendantObservationWindowMs(): Long =
+        if (runningOnWindowsPlatform()) 24000 else 6000
+
+    /** 当前是否运行在 Windows 上（fixture 的 fork 成本按平台差异显著）。 */
+    private fun runningOnWindowsPlatform(): Boolean =
+        System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+
+    /**
+     * 尽力强杀 [root] 的整棵子孙树，吞掉遍历期的 [java.io.IOException]。
+     *
+     * 进程正在退出时 [ProcessHandle.descendants] 的流式遍历可能抛 IO 异常（Windows 上尤其明显，
+     * 表现为 `ForEachOps` 里的 IOException）。这里的目标只是**尽力不留孤儿**，不承担判定职责，
+     * 故收尾语句不因遍历失败而把用例判红——真正的判定由断言完成。
+     */
+    private fun destroyDescendantsQuietly(root: Process) {
+        try {
+            root.toHandle().descendants().forEach { it.destroyForcibly() }
+        } catch (ignored: java.io.IOException) {
+            // 收尾尽力而为：遍历失败不影响判定结论
+        }
+    }
+
     private fun waitDone(h: BotProcessHandle) {
         assertTrue(h.process.waitFor(6, TimeUnit.SECONDS), "子进程必须在外部期限内退出")
         assertTrue(h.awaitPump(4), "泵必须在外部期限内结束")
@@ -341,6 +374,7 @@ class RunOutputGuardTest {
     }
 
     @Test
+    @Timeout(60) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口本身就要数十秒
     @DisplayName("fork 密集型长寿命守护件不误判溢出：累计 fork 超上限但并发存活极低")
     fun forkIntensiveBenignDaemonIsNotFalsePositiveOverflow() {
         // 小型顶桩 maxDescendants=4：churn 守护件按小批量（每批并发 2 < 4）循环 fork 累计 10 个短命孙进程，
@@ -351,7 +385,7 @@ class RunOutputGuardTest {
         try {
             // 先确认回归条件确曾触发：监管累计准入观察树的不同子孙数越过旧上限（> 4）。若观察不足，
             // 负向用例就空转通过、检验不到累计/并发口径差异——故轮询等累计数越顶，而非固定睡一段时间。
-            val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6000)
+            val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(descendantObservationWindowMs())
             while (b.supervisor.admittedTotalOf(root) <= 4 && System.nanoTime() < observed) {
                 Thread.sleep(50)
             }
@@ -371,12 +405,13 @@ class RunOutputGuardTest {
         } finally {
             b.supervisor.close()
             // churn 孙进程虽短命自行退出，收尾仍按根进程整棵子孙树兜底强杀，不把在飞孙进程漏成孤儿。
-            root.toHandle().descendants().forEach { it.destroyForcibly() }
+            destroyDescendantsQuietly(root)
             if (root.isAlive) root.destroyForcibly()
         }
     }
 
     @Test
+    @Timeout(60) // 覆盖类级 10s：Windows 上同时拉起多个 JVM 显著更慢
     @DisplayName("真溢出仍被抓：同时 fork 超出上限的并发存活子孙")
     fun genuineConcurrentOverflowIsStillCaught() {
         // 小型顶桩 maxDescendants=4：fanout 一次性同时 fork 6 个长寿命孙进程，并发存活数确实越上限。
@@ -384,8 +419,11 @@ class RunOutputGuardTest {
         val root = child("fanout-descendant", 6)
         start(root, File(dir, "fanout.log"), b, 8000)
         try {
-            // 扫描间隔 100ms，等够 2.5 秒让监管线程观察并判定。
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2500)
+            // 扫描间隔 100ms。等监管线程观察并判定：Windows 上同时拉起 6 个 JVM 可能耗时数秒，
+            // 固定 2.5 秒窗口会在子孙尚未全部存活时就用尽，故按平台放宽（条件满足即提前返回）。
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
+                if (runningOnWindowsPlatform()) 15000 else 2500,
+            )
             while (b.failureReason()?.contains("descendant-count") != true && System.nanoTime() < deadline) {
                 Thread.sleep(50)
             }
@@ -396,12 +434,15 @@ class RunOutputGuardTest {
             b.supervisor.close()
             // 溢出时顶桩只收进前 4 个孙进程进观察树，越顶的第 5/6 个不在树里、监管器不会替我们收——
             // 测试自己按根进程的整棵子孙树兜底强杀，不把可存活 60 秒的孙进程漏成孤儿（`owned` 只跟踪根进程）。
-            root.toHandle().descendants().forEach { it.destroyForcibly() }
+            // descendants() 在进程正退出时遍历可能抛 IOException（Windows 上尤其明显），
+            // 收尾阶段吞掉它是安全的：目标只是尽力不留孤儿，不是判定条件。
+            destroyDescendantsQuietly(root)
             if (root.isAlive) root.destroyForcibly()
         }
     }
 
     @Test
+    @Timeout(60) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口本身就要数十秒
     @DisplayName("恰好顶在上限且高周转的守护件不误报溢出：进程在剔除后退出腾出名额")
     fun boundaryChurnAtExactCapIsNotFalsePositiveOverflow() {
         // 边界回归（快照遍历期间进程退出致误超限那处 BUG 的现实形态）：boundary 守护件始终保持并发存活数
@@ -413,7 +454,7 @@ class RunOutputGuardTest {
         start(root, File(dir, "boundary-churn.log"), b, 8000)
         try {
             // 先确认回归条件确曾触发：累计准入观察树的不同子孙数越上限（> 4，高周转必然达到）。
-            val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(6000)
+            val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(descendantObservationWindowMs())
             while (b.supervisor.admittedTotalOf(root) <= 4 && System.nanoTime() < observed) {
                 Thread.sleep(50)
             }
@@ -432,7 +473,7 @@ class RunOutputGuardTest {
             )
         } finally {
             b.supervisor.close()
-            root.toHandle().descendants().forEach { it.destroyForcibly() }
+            destroyDescendantsQuietly(root)
             if (root.isAlive) root.destroyForcibly()
         }
     }

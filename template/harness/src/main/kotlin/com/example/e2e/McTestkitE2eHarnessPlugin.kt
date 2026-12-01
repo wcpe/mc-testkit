@@ -324,8 +324,10 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
      *
      * 1. **首进采样**：记录身份样本（用户名 / UUID / 入服时刻），装备 + 发 READY，bot 据此 quit；
      * 2. **quit 瞬间采样**：[onPlayerQuit] 记 quit 时刻，并按场景约定的离场窗口挂**中段采样**；
-     * 3. **离场期中段采样**：窗口过半时该身份必须**仍离线**（`Bukkit.getPlayer(uuid) == null`）——
-     *    这是「离场窗口真的撑出来了」的服务端正证据（只观测写进明细，判定在第 4 步用精确计时做）；
+     * 3. **离场期中段采样**：窗口过半时看该身份是否**仍离线**（`Bukkit.getPlayer(uuid) == null`）——
+     *    这是「离场窗口真的撑出来了」的服务端正证据（只观测写进明细，判定在第 4 步用精确计时做）。
+     *    **注意采样点由服务端 tick 排程（`runLater`），低 TPS / 卡顿时可能晚于重进**：
+     *    此时明细里记的是「online」且判定已由第 4 步落定，本样本**不能**当作离场期证据；
      * 4. **重进终采**：第二次 join 时比对 UUID（同身份）并算实际离场窗口 = 重进时刻 − quit 时刻，
      *    必须 ≥ 场景约定下界 [QUIT_RECONNECT_ABSENCE_MS]——提前重连（如内核延迟没生效，3s 缺省
      *    撑不出 30s 窗口）在此精确判负；通过后发第二个 READY，bot 据此回重进确认标记；
@@ -333,6 +335,9 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
      *
      * 薄示例只验**框架层**「离场窗口可撑出 + 同身份重进」；真实业务语义——离场期间会话租约
      * TTL 过期清场、重进后会话恢复还是重建——由消费方在三态采样点替换为对业务插件内部状态的断言。
+     * **复制范式时注意**：中段样本目前只写明细、不进判定（模板刻意不押业务语义）；一旦把它换成
+     * 业务读取（「离场期租约是否已清」这类），就必须把该样本**纳入判定**并处理「采样点晚于重进」
+     * 的退化情形（如记 `sampledLate` 标记后重采样 / 直接判失败），否则样例通过≠离场期状态被验证过。
      */
     private fun handleQuitReconnectJoin(player: Player) {
         val firstJoin = quitReconnectFirstJoin
@@ -412,7 +417,8 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
                 }
                 val onlineNow = Bukkit.getPlayer(firstJoin.uuid) != null
                 quitReconnectMidSample = if (onlineNow) {
-                    "online（离场窗口过半时该身份已在线——提前重连，重进终采的窗口判负会先落定）"
+                    "online（离场窗口过半时该身份已在线——或提前重连、或采样点因低 TPS 晚于重进，" +
+                        "判负与否以重进终采的精确计时为准）"
                 } else {
                     "offline（离场窗口过半时该身份仍离线，离场成立）"
                 }

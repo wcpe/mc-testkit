@@ -35,6 +35,17 @@ test('受控重连驱动：登记 delayMs=30000 → quit → 重进后在同身�
   const firstBot = makeBot({ history: ['E2E_READY:quit-reconnect'] })
   const rejoinedBot = makeBot()
   const registrations = []
+  // 顺序钉（Devin Review #52 ANALYSIS3）：分别在 quit 替身里断言「登记已发生」——
+  // 驱动若把两个调用调换成先 quit 后登记，quit 替身会看到 registrations 为空而失败。
+  // 只比较调用次数锁不住顺序（两者各一次照样通过），必须在后者发生时检查前者已完成。
+  const quitOrderEvidence = []
+  firstBot.quit = (reason) => {
+    quitOrderEvidence.push({
+      registrationsAtQuit: registrations.length,
+      reason
+    })
+    firstBot.quitCalls.push(reason)
+  }
   // 场景登记的 reconnectOnDisconnect：记录参数并返回一个可控 promise
   let resolveReconnect
   const reconnectOnDisconnect = (options) => {
@@ -59,9 +70,14 @@ test('受控重连驱动：登记 delayMs=30000 → quit → 重进后在同身�
   assert.equal(registrations.length, 1, '应恰好登记一次重连期望')
   assert.equal(registrations[0]?.delayMs, 30_000, '离场窗口下界必须是 30000ms（对齐验收口径）')
 
-  // ② 先登记后 quit（quit 在登记之后调用）
-  assert.deepEqual(firstBot.quitCalls.length, 1, 'quit 应已调用')
-  assert.ok(firstBot.quitCalls[0].includes('离场'), 'quit 原因应说明是场景化离场')
+  // ② 先登记后 quit：quit 发生的当下重连期望必须已登记（顺序钉，次数比较锁不住）
+  assert.equal(quitOrderEvidence.length, 1, 'quit 应已调用一次')
+  assert.equal(
+    quitOrderEvidence[0].registrationsAtQuit,
+    1,
+    'quit 发生时必须已登记重连期望（先登记后 quit，反序会错过 end 事件）'
+  )
+  assert.ok(quitOrderEvidence[0].reason.includes('离场'), 'quit 原因应说明是场景化离场')
 
   // ③ 重连落地：内核以新 bot resolve；场景等第二个 READY——经事件注入（模拟桩在重进后再发）
   resolveReconnect(rejoinedBot)

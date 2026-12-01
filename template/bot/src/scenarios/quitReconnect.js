@@ -5,8 +5,12 @@ const { waitForMessage } = require('@wcpe/mc-testkit-bot/lib/messages')
 // 受控重连（quit → 离场 ≥N 秒 → 同身份重进）示例驱动（照抄物，刻意最薄）。
 //
 // 验**框架层**的受控重连原语：bot 主动 quit 后，内核按 reconnectOnDisconnect({ delayMs })
-// 逐次指定的延迟撑出服务端可见的离场窗口（自 end 事件起计，必然 ≥ delayMs），再以同一用户名重进——
-// 离线模式 UUID 按 MD5("OfflinePlayer:<name>") 派生，同用户名即同身份。
+// 逐次指定的延迟等待后再重连，再以同一用户名重进——离线模式 UUID 按
+// MD5("OfflinePlayer:<name>") 派生，同用户名即同身份。
+//
+// **语义边界**：delayMs 保证的是内核侧「客户端重连等待」（自客户端 end 事件起计）；
+// 经代理时后端判该玩家离线可能晚于客户端 end，故「服务端实际离场时长」不由它保证——
+// 判定真源在桩侧按 PlayerQuitEvent → 重进的精确计时（本样例即此口径，见桩的 QUIT_RECONNECT 分支）。
 //
 //   ① 等桩就绪 E2E_READY → 登记重连期望（delayMs = 本场景的离场窗口下界）
 //   ② bot.quit 主动离场 → 内核在 end 事件后等满 delayMs 才发起重连

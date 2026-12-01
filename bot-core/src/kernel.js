@@ -29,6 +29,20 @@ const STRESS_BOT_MIN_DURATION_SECONDS = 5
 //（如「玩家 quit → 离场 ≥30s → 同身份重进」的会话状态机验收）。
 const RECONNECT_DELAY_FALLBACK_MS = 3000
 
+// Node 单个定时器的延迟上限（2^31 - 1 毫秒）：超出会被 Node 静默改按 1ms 排程，
+// 负值同理——重连会提前发生，离场窗口下界就此失效。重连延迟的合法区间是 [0, 本值]，
+// 两路配置入口（env / 逐次 delayMs）统一按它校验。
+const NODE_TIMER_MAX_DELAY_MS = 2147483647
+
+// 校验重连延迟取值：有限数且在 [0, NODE_TIMER_MAX_DELAY_MS] 内才合法，否则返回 null 由调用方回落。
+// 纯函数，可单测。
+function sanitizeReconnectDelayMs(value) {
+  if (!Number.isFinite(value) || value < 0 || value > NODE_TIMER_MAX_DELAY_MS) {
+    return null
+  }
+  return Math.round(value)
+}
+
 /**
  * 启动一个 mc-testkit E2E 机器人。
  *
@@ -55,8 +69,13 @@ function runBot({ scenarios, deps = {} }) {
     readyTimeoutMs: envInt('MC_TESTKIT_E2E_BOT_READY_TIMEOUT_MS', 60000),
     // 断线重连延迟（毫秒）：「end 事件 → 发起重连」的间隔。崩溃接管只需几秒（给端口关闭留时间），
     // 而「玩家离场 N 秒再同身份重进」类会话状态机验收需要几十秒——故开成契约 env，
-    // 场景还可在 reconnectOnDisconnect({ delayMs }) 逐次覆盖本值
-    reconnectDelayMs: envInt('MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS', RECONNECT_DELAY_FALLBACK_MS),
+    // 场景还可在 reconnectOnDisconnect({ delayMs }) 逐次覆盖本值。
+    // envInt 只挡非数值，负数 / 超 Node 定时器上限的值会被 Node 改按 1ms 排程（重连提前），
+    // 故再经 sanitizeReconnectDelayMs 范围校验，越界一律回落缺省——「按 3000ms 慢重连」
+    // 远比「按 1ms 抢重连」接近配置者的意图
+    reconnectDelayMs:
+      sanitizeReconnectDelayMs(envInt('MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS', RECONNECT_DELAY_FALLBACK_MS)) ??
+      RECONNECT_DELAY_FALLBACK_MS,
     // ── 压测维度（压测编排；仅 continuous-stress 场景用）──
     // 每 bot 序号 + 共享种子：seed ^ botIndex 播种确定性 RNG，使各 bot 可复现且互异
     botIndex: envInt('MC_TESTKIT_E2E_BOT_INDEX', 0),
@@ -70,14 +89,15 @@ function runBot({ scenarios, deps = {} }) {
   }
 
   // 测试注入接缝（deps，非契约）：默认取真实实现；单测注入假件钉「断线 → 延迟 → 重连」的时序，
-  // 不起真服。connectMineflayer / 端口探测 / 定时器三处副作用都可替换。
+  // 不起真服。connectMineflayer / 端口探测 / 定时器 / 时钟四处的副作用都可替换。
   const createConnection = deps.createConnection || net.createConnection
   const createBot = deps.createBot || mineflayer.createBot
   const setTimeoutImpl = deps.setTimeout || setTimeout
   const clearTimeoutImpl = deps.clearTimeout || clearTimeout
   const exitProcess = deps.exitProcess || ((code) => process.exit(code))
+  const now = deps.now || Date.now
 
-  let startedAt = Date.now()
+  let startedAt = now()
   let currentBot = null
   let spawned = false
   let exiting = false
@@ -108,7 +128,7 @@ function runBot({ scenarios, deps = {} }) {
       return
     }
     clearRetryTimer()
-    const elapsed = Date.now() - startedAt
+    const elapsed = now() - startedAt
     if (elapsed >= config.connectTimeoutMs) {
       log(`连接超时，停止重试。最后原因: ${reason}`)
       exitProcess(1)
@@ -152,16 +172,16 @@ function runBot({ scenarios, deps = {} }) {
   // 新 bot 经此 Promise 交回场景。
   //
   // options.delayMs（可选）：本次重连的「断线 → 发起重连」延迟覆盖（毫秒），自 end 事件起计——
-  // 服务端可见的离场窗口必然 ≥ 该值（重连登录还要再花一点时间）。缺省用
-  // MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS（再缺省 3000ms）。崩溃接管只需几秒（给宕机后端端口关闭
-  // 留时间）；「玩家 quit → 离场 ≥30s → 同身份重进」类会话状态机验收在此传 30000。
+  // 内核侧的客户端重连等待下界；服务端实际离场时长以桩侧观测为准（经代理时后端判离线
+  // 可能晚于客户端断开，桩的重进 − quit 精确计时才是判定真源）。合法区间 [0, 2147483647]
+  // （Node 定时器上限），越界 / 非数值视为未指定，回落 env / 缺省——超上限若不拦，
+  // Node 会把定时器改按 1ms 排程，重连提前而场景对此一无所知。
+  // 缺省用 MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS（再缺省 3000ms）。崩溃接管只需几秒（给宕机
+  // 后端端口关闭留时间）；「玩家 quit → 离场 ≥30s → 同身份重进」类会话状态机验收在此传 30000。
   // 覆盖只生效一次：本次重连落地后复位，下一次登记不带参数即回到 env / 缺省。
   function reconnectOnDisconnect(options = {}) {
     reconnectExpected = true
-    const override = options && Number.isFinite(options.delayMs) && options.delayMs >= 0
-      ? Math.round(options.delayMs)
-      : null
-    reconnectDelayOverrideMs = override
+    reconnectDelayOverrideMs = options ? sanitizeReconnectDelayMs(options.delayMs) : null
     return new Promise((resolve) => {
       reconnectPending = resolve
     })
@@ -293,16 +313,19 @@ function runBot({ scenarios, deps = {} }) {
       }
       log(`连接结束: ${formatted}`)
       if (reconnectExpected && !exiting) {
-        // 场景期望重连（崩溃接管 / 受控重连）：刷新重试预算后按解析出的延迟重连。
-        // 延迟自本 end 事件起计——服务端在断开即刻已把玩家判离线，故服务端可见的离场窗口
-        // 必然 ≥ 该值（端口探测 + 登录握手只会让它更长），场景可据此钉「离场 ≥N 秒」的下界。
+        // 场景期望重连（崩溃接管 / 受控重连）：按解析出的延迟等待后再重连。
+        // 延迟自本 end 事件起计——内核侧的客户端重连等待下界（服务端实际离场时长以桩侧
+        // 观测为准，见 reconnectOnDisconnect 注释）。
         spawned = false
-        startedAt = Date.now()
         const delayMs = reconnectDelayOverrideMs !== null ? reconnectDelayOverrideMs : config.reconnectDelayMs
         reconnectDelayOverrideMs = null
         log(`连接结束，${delayMs}ms 后重连（离场窗口下界，可经 env 或 reconnectOnDisconnect({ delayMs }) 调整）…`)
         setTimeoutImpl(() => {
           if (!exiting) {
+            // 重试预算从「真正发起重连」起算，而非从 end 事件起算——离场等待期没有任何
+            // 连接尝试，把等待计入预算会让「离场 30s + 连接超时 10s」的配置在第一次探测
+            // 失败时直接放弃（elapsed 已含 30s 等待、远超 10s 预算），重试一次都不发生
+            startedAt = now()
             waitForServerPort()
           }
         }, delayMs)

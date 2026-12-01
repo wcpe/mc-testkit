@@ -81,11 +81,14 @@ class RunOutputGuardTest {
      * JVM，而 Windows 的 JVM 启动显著慢于 Linux（实测同一 fixture 在 Windows 上 6 秒窗口内
      * 累计不到 5 个，导致三个 fork 类用例连环失败）。
      *
-     * 故按平台给余量：Windows 取 Linux 的 4 倍。窗口只影响「等多久」，不改变断言语义——
+     * 故按平台给余量：Windows 取 Linux 的约 7 倍。窗口只影响「等多久」，不改变断言语义——
      * 条件满足即提前返回，跑得快的平台不会因此变慢。
+     *
+     * 实测数据（run 46729392218）：24 秒窗口在 Windows 上仅够跑完 2 批 fork（累计 4，卡在上限），
+     * 而越顶需要 3 批；该批耗时里 JVM 启动与进程回收占大头，故余量按批次数而非固定倍数估算。
      */
     private fun descendantObservationWindowMs(): Long =
-        if (runningOnWindowsPlatform()) 24000 else 6000
+        if (runningOnWindowsPlatform()) 45000 else 6000
 
     /** 当前是否运行在 Windows 上（fixture 的 fork 成本按平台差异显著）。 */
     private fun runningOnWindowsPlatform(): Boolean =
@@ -374,7 +377,7 @@ class RunOutputGuardTest {
     }
 
     @Test
-    @Timeout(60) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口本身就要数十秒
+    @Timeout(90) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口 45s + 收尾
     @DisplayName("fork 密集型长寿命守护件不误判溢出：累计 fork 超上限但并发存活极低")
     fun forkIntensiveBenignDaemonIsNotFalsePositiveOverflow() {
         // 小型顶桩 maxDescendants=4：churn 守护件按小批量（每批并发 2 < 4）循环 fork 累计 10 个短命孙进程，
@@ -442,7 +445,7 @@ class RunOutputGuardTest {
     }
 
     @Test
-    @Timeout(60) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口本身就要数十秒
+    @Timeout(90) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口 45s + 收尾
     @DisplayName("恰好顶在上限且高周转的守护件不误报溢出：进程在剔除后退出腾出名额")
     fun boundaryChurnAtExactCapIsNotFalsePositiveOverflow() {
         // 边界回归（快照遍历期间进程退出致误超限那处 BUG 的现实形态）：boundary 守护件始终保持并发存活数
@@ -623,9 +626,21 @@ object GuardChild {
                 kotlin.system.exitProcess(0)
             }
             "sleep" -> Thread.sleep(5000)
-            // 短促但可被扫描可靠观察的小睡：约 400ms 远大于 100ms 扫描间隔，保证监管线程一定看得到，
+            // 短促但可被扫描可靠观察的小睡：远大于 100ms 扫描间隔，保证监管线程一定看得到，
             // 又会自行退出——churn 守护件的孙进程用它，避免「太短命扫描漏看、负向用例变空转」。
+            //
+            // 平台差异（run 46729392218 实证）：Windows 上 JVM 启动与进程回收显著更慢，400ms 存活窗
+            // 常落在两次扫描之间，孙进程「生卒无踪」、admittedTotal 只停在批内并发数。故 churn 分支
+            // 在 Windows 上放宽到 1500ms。boundary 分支**不延**：它靠高周转挣「剔除后腾出名额」，
+            // 拉长存活反而拖慢周转、让累计更难越顶。
             "mini-nap" -> Thread.sleep(400)
+            // churn 专用小睡：Windows 上 JVM 启动与进程回收慢，400ms 存活窗常落在两次扫描之间，
+            // 孙进程生卒无踪、累计数只停在批内并发数（实测 24s 窗口仅够 2 批、累计=4 卡在上限）。
+            // 拉长存活让监管可靠观察；Linux 保持原值以免拖慢本已足够的周转。
+            // 注意：本 object 独立于测试类，不能复用其私有方法，故就地判断平台。
+            "churn-nap" -> Thread.sleep(
+                if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) 1500 else 400,
+            )
             "long-sleep" -> Thread.sleep(60000)
             "tree" -> {
                 ProcessBuilder(javaCommand(), "-cp", fixtureClasspath(), GuardChild::class.java.name, "long-sleep")
@@ -663,7 +678,7 @@ object GuardChild {
                             "-cp",
                             fixtureClasspath(),
                             GuardChild::class.java.name,
-                            "mini-nap",
+                            "churn-nap",
                             "0",
                         ).inheritIO().start()
                     }

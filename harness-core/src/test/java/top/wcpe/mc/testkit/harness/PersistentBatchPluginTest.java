@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>这组测试钉住 go/no-go 判据里<b>不依赖服务端调度</b>的那部分核心命题：
  * 桩判定后 {@link McTestkitHarnessPlugin#resetForNextScenario()} 能真正复位幂等门、
- * {@link McTestkitHarnessPlugin#rearmScenario(String, String)} 能真正切换场景与结果文件。
+ * {@link McTestkitHarnessPlugin#rearmScenario(Player, String, String)} 能真正切换场景与结果文件。
  * 它验证的是真代码而不是复制品——实例是真正的 {@link McTestkitHarnessPlugin} 子类，
  * 直接调这两个真实方法。
  *
@@ -195,7 +195,7 @@ class PersistentBatchPluginTest {
         TestPlugin plugin = newPlugin(true);
         File newTarget = new File(tempDir, "nested/next.properties");
 
-        plugin.rearmScenario("scenario-z", newTarget.getAbsolutePath());
+        plugin.rearmScenario(null, "scenario-z", newTarget.getAbsolutePath());
 
         assertEquals("scenario-z", plugin.scenarioId, "rearm 必须把场景 id 切到新场景");
         assertEquals(newTarget.getAbsolutePath(), plugin.resultFile.getAbsolutePath(),
@@ -209,12 +209,11 @@ class PersistentBatchPluginTest {
 
         for (String scenario : new String[]{"s1", "s2", "s3"}) {
             File target = new File(tempDir, scenario + ".properties");
-            plugin.rearmScenario(scenario, target.getAbsolutePath());
+            plugin.rearmScenario(null, scenario, target.getAbsolutePath());
             assertEquals(scenario, plugin.scenarioId);
             assertEquals(target.getAbsolutePath(), plugin.resultFile.getAbsolutePath());
-            // 每重指一次，复位一次门——验证「复位+重指」可无限交替，正是一次起停跑多场景的地基
-            plugin.resetForNextScenario();
-            assertFalse(finishedGate(plugin));
+            // rearm 已内联复位：每重指一次门就被松开一次，验证「复位+重指」可无限交替
+            assertFalse(finishedGate(plugin), "rearm 内联复位后门必须处于打开态");
         }
     }
 
@@ -230,7 +229,7 @@ class PersistentBatchPluginTest {
         assertFalse(finishedGate(plugin));
 
         File target = new File(tempDir, "x.properties");
-        plugin.rearmScenario("x", target.getAbsolutePath());
+        plugin.rearmScenario(null, "x", target.getAbsolutePath());
         assertEquals("x", plugin.scenarioId);
     }
 }

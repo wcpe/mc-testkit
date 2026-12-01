@@ -57,7 +57,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     /**
      * 编排下发的场景 id（未下发为 null；serve 空闲时为空闲保留 id）。
      *
-     * <p>去 final 化（volatile）：常驻批量模式下 {@link #rearmScenario(String, String)}
+     * <p>去 final 化（volatile）：常驻批量模式下 {@link #rearmScenario(Player, String, String)}
      * 会在运行期把它重指到下一个场景；普通「每场景起停」车道下启动期赋值后不再变。
      */
     protected volatile String scenarioId = McTestkitEnv.scenarioIdOrNull();
@@ -567,7 +567,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
                 output = "重指命令格式应为：mc-testkit-rearm <newScenarioId> <resultFilePath>";
                 getLogger().warning("[E2E] 重指请求参数不完整 id=" + id + " 命令=/" + command);
             } else {
-                rearmScenario(target.scenarioId, target.resultFilePath);
+                rearmScenario(requester, target.scenarioId, target.resultFilePath);
                 passed = true;
                 output = "已重指场景 -> " + target.scenarioId + "，结果文件 -> " + target.resultFilePath;
                 getLogger().info("[E2E] console 命令完成 -> " + requester.getName() + " id=" + id
@@ -910,15 +910,50 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      * <p>把 {@link #scenarioId} 切到新场景、{@link #resultFile} 切到新路径，
      * 让下一次判定的结论写到<b>新场景自己的</b>结果文件，而不会串到上一场景的文件里。
      *
+     * <h2>复位与重指绑定</h2>
+     *
+     * rearm 的语义就是「上一场景已终结，准备下一场景」——因此方法开头就内联
+     * {@link #resetForNextScenario()} 复位幂等门，而不是等消费方自己记得调。
+     * 编排不变量保证了安全性：rearm 到达时上一场景 {@code finish()} 已完成
+     * （结果文件已写出），编排只认文件出现才推进循环，故此处复位不会抹掉在途判定。
+     *
+     * <p>与 {@code finish()} 里延迟调度的 {@code resetForNextScenario} 是幂等重叠：
+     * {@code finished.set(false)} 重复执行无害。但内联复位<b>结构性消除了一个竞态</b>：
+     * 否则 bot N+1 的断言可能抢在 {@code finish()} 延迟调度的复位之前到达，
+     * 被仍是 true 的 finished 门挡死、静默忽略——表象是「断言永远超时」，
+     * 而真实原因（竞态）被埋得干干净净。
+     *
+     * @param requester         触发 rearm 的 bot 玩家（{@code null} 表示无触发者，如测试直调）
      * @param newScenarioId     新场景 id
      * @param newResultFilePath 新结果文件绝对路径
      */
-    protected void rearmScenario(String newScenarioId, String newResultFilePath) {
+    protected void rearmScenario(Player requester, String newScenarioId, String newResultFilePath) {
+        // 复位与重指绑定：rearm 即「上一场景终结」，幂等门必须在切字段之前松开，
+        // 否则切完字段后新场景的第一条断言就会被旧门挡住。
+        resetForNextScenario();
         String old = this.scenarioId;
         this.scenarioId = newScenarioId;
         this.resultFile = new File(newResultFilePath);
         getLogger().info("[E2E] 常驻批量：重指场景 " + old + " -> " + newScenarioId
             + "，结果文件 -> " + newResultFilePath);
+        onScenarioRearmed(requester, newScenarioId);
+    }
+
+    /**
+     * 场景重指完成后的每场景引导钩子（常驻批量模式）。
+     *
+     * <p>默认空实现。消费方覆盖它做 per-scenario bootstrap：装备发放、READY 重发、
+     * 超时 arm 等每场景初始化。携带 {@code requester} 是因为 READY 可直接发给它——
+     * 它是触发本次 rearm 的 bot 玩家，正是需要知道「桩已备好」的那一方。
+     *
+     * <p>调用时机：{@link #rearmScenario(Player, String, String)} 成功执行后、回执发送前。
+     * 此刻场景 id 与结果文件已切换、幂等门已复位，桩处于「待命下一场景」的干净状态。
+     *
+     * @param requester     触发 rearm 的 bot 玩家（可能为 {@code null}）
+     * @param newScenarioId 重指到的新场景 id
+     */
+    protected void onScenarioRearmed(Player requester, String newScenarioId) {
+        // 默认空实现：消费方按需覆盖
     }
 
     /** 反射解析 Folia 全局区域调度器；非 Folia（Paper）返回 null。 */

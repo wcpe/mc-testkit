@@ -20,6 +20,7 @@ open class McTestkitExtension {
     private val mutableScenarios = mutableListOf<ScenarioSpec>()
     private val mutableServes = mutableListOf<ServeSpec>()
     private val mutableVersionMatrices = mutableListOf<VersionMatrixSpec>()
+    private val mutableBatches = mutableListOf<BatchSpec>()
     private val dependencies = DependenciesSpec()
 
     /**
@@ -46,6 +47,9 @@ open class McTestkitExtension {
 
     /** 已声明的版本矩阵（只读快照；插件 apply 期会展开为 backend + scenario）。 */
     val declaredVersionMatrices: List<VersionMatrixSpec> get() = mutableVersionMatrices.toList()
+
+    /** 已声明的常驻批量组（只读快照，常驻批量复用）。 */
+    val declaredBatches: List<BatchSpec> get() = mutableBatches.toList()
 
     /** 依赖注入声明。 */
     val declaredDependencies: DependenciesSpec get() = dependencies
@@ -77,6 +81,16 @@ open class McTestkitExtension {
     /** 声明一个多版本矩阵（展开为 backend + scenario + 串行聚合任务）。 */
     fun versionMatrix(name: String, configure: VersionMatrixSpec.() -> Unit = {}): VersionMatrixSpec =
         VersionMatrixSpec(name).apply(configure).also { mutableVersionMatrices += it }
+
+    /**
+     * 声明一个常驻批量组（常驻批量复用）：引用一组直连单后端场景，共享一次服务端起停、
+     * 桩常驻复位、逐场景连续判定。生成 `e2eBatch<Name>` / `stopBatch<Name>` 任务。
+     *
+     * 成员场景仍照常保留各自的 `e2e<Key>` 原车道任务——同一幕可两边都跑（加法非破坏）；
+     * 编排经串行边保证同一条命令里两者不互踩。
+     */
+    fun batch(name: String, configure: BatchSpec.() -> Unit = {}): BatchSpec =
+        BatchSpec(name).apply(configure).also { mutableBatches += it }
 
     /** 声明注入到运行目录的待测 / 依赖插件 jar。 */
     fun dependencies(configure: DependenciesSpec.() -> Unit): DependenciesSpec =

@@ -54,14 +54,47 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     /** 命令通道载荷的字符集（与机器人侧 {@code Buffer.from(text, 'utf8')} 对齐）。 */
     private static final Charset CHANNEL_CHARSET = Charset.forName("UTF-8");
 
-    /** 编排下发的场景 id（未下发为 null；serve 空闲时为空闲保留 id）。 */
-    protected final String scenarioId = McTestkitEnv.scenarioIdOrNull();
+    /**
+     * 编排下发的场景 id（未下发为 null；serve 空闲时为空闲保留 id）。
+     *
+     * <p>去 final 化（volatile）：常驻批量模式下 {@link #rearmScenario(String, String)}
+     * 会在运行期把它重指到下一个场景；普通「每场景起停」车道下启动期赋值后不再变。
+     */
+    protected volatile String scenarioId = McTestkitEnv.scenarioIdOrNull();
 
-    /** 结果文件：env 下发优先（写到 verify 读取处），未下发回退 config.yml 的 result-file。 */
-    protected File resultFile;
+    /**
+     * 结果文件：env 下发优先（写到 verify 读取处），未下发回退 config.yml 的 result-file。
+     *
+     * <p>volatile 理由同 {@link #scenarioId}：常驻批量模式运行期随场景一起重指。
+     */
+    protected volatile File resultFile;
 
     /** 判定是否已结束（幂等门：防重复写结果文件 / 重复关服）。 */
     private final AtomicBoolean finished = new AtomicBoolean(false);
+
+    /**
+     * 是否启用常驻批量复用模式。
+     *
+     * <p>由 env {@link McTestkitEnv#PERSISTENT_BATCH} 显式启用（加法非破坏）：
+     * 未启用时本插件的行为与既有「每场景起停」车道完全一致——判定写结果文件后照常关服。
+     * 启用后 {@link #finish} 在写结果文件后<b>不关服</b>，而是复位幂等门待命，
+     * 从而一个服务端进程一次起停能连续判定多个场景。
+     */
+    private final boolean persistentBatch = McTestkitEnv.isPersistentBatch();
+
+    /**
+     * 当前是否处于常驻批量复用模式。
+     *
+     * <p>收口成 protected 方法而不是让 {@link #finish} 直接读字段，理由与
+     * {@link #shutdownDelayTicks()} 相同：给消费方 / 测试一个受控的覆盖接缝。
+     * 默认实现只读构造期定格的 env 开关，运行期不变；测试桩可覆盖它以脱离进程级 env
+     * 真正驱动常驻批量路径（进程 env 无法在单测里逐用例改写）。
+     *
+     * @return 启用常驻批量返回 true
+     */
+    protected boolean isPersistentBatchEnabled() {
+        return persistentBatch;
+    }
 
     /**
      * 服务端断言登记表：让"只有服务端内部才看得见的事实"成为可判定的对象。
@@ -512,10 +545,45 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      * @param id        请求 id
      * @param raw       原始命令（可带前导 {@code /}）
      */
+    // 常驻批量重指命令前缀已挪到 PersistentBatchRearm.COMMAND_PREFIX（纯 JDK，可独立单测）。
+    // 该命令复用 E2E_CMD 通道（v2 鉴权双闸）而不新增 plugin message 通道——原型期足够；
+    // 它不会真正下发给服务端 console 执行，而是在 runConsoleCommand 里被短路识别。
+
     private void runConsoleCommand(Player requester, String id, String raw) {
         String command = raw.startsWith("/") ? raw.substring(1) : raw;
         boolean passed;
         String output;
+        // 常驻批量内部命令短路：识别「重指场景」请求，不真正 dispatch 给 console。
+        // 它在 dispatchCommand 之前被拦截，因此不会污染服务端的真实命令面。
+        // 解析逻辑抽在 PersistentBatchRearm（纯 JDK），以便在纯 JUnit 里钉死边界。
+        if (PersistentBatchRearm.isRearmCommand(command)) {
+            PersistentBatchRearm.Target target = PersistentBatchRearm.parse(command);
+            if (!isPersistentBatchEnabled()) {
+                passed = false;
+                output = "常驻批量模式未启用（MC_TESTKIT_E2E_PERSISTENT_BATCH），忽略重指请求";
+                getLogger().warning("[E2E] 收到重指请求但常驻批量未启用，已忽略 id=" + id);
+            } else if (target == null) {
+                passed = false;
+                output = "重指命令格式应为：mc-testkit-rearm <newScenarioId> <resultFilePath>";
+                getLogger().warning("[E2E] 重指请求参数不完整 id=" + id + " 命令=/" + command);
+            } else {
+                rearmScenario(target.scenarioId, target.resultFilePath);
+                passed = true;
+                output = "已重指场景 -> " + target.scenarioId + "，结果文件 -> " + target.resultFilePath;
+                getLogger().info("[E2E] console 命令完成 -> " + requester.getName() + " id=" + id
+                    + " 命令=/" + command + " 结果=" + output);
+                sendCommandDone(requester, McTestkitProtocol.commandDone(id, passed, output));
+                return;
+            }
+            // 格式错误 / 未启用两条失败路径汇到统一回执
+            if (output.length() > MAX_OUTPUT_CHARS) {
+                output = output.substring(0, MAX_OUTPUT_CHARS) + "…（回执超出插件消息上限，已截断）";
+            }
+            getLogger().warning("[E2E] console 命令失败 -> " + requester.getName() + " id=" + id
+                + " 命令=/" + command + " 结果=" + output);
+            sendCommandDone(requester, McTestkitProtocol.commandDone(id, passed, output));
+            return;
+        }
         if (command.trim().isEmpty()) {
             passed = false;
             output = "命令为空";
@@ -798,14 +866,59 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
             // 结果文件是测试结论唯一真源，写失败必须出声（但不再抛给 onEnable 链路，避免掩盖场景本身）
             getLogger().severe("写入 E2E 结果文件失败：" + e.getMessage());
         }
-        // 结论写入之后再留一段空隙才关服：立刻关会让末尾回执发不出去，对端只能等到超时。
-        // 延迟 <= 0 视为「不留空隙」，直接关服（由配置方显式选择）。
+        // 结论写入之后再留一段空隙：立刻收尾会让末尾回执发不出去，对端只能等到超时。
+        // 延迟 <= 0 视为「不留空隙」，直接收尾（由配置方显式选择）。
         long delay = shutdownDelayTicks();
+        if (isPersistentBatchEnabled()) {
+            // 常驻批量模式：结论已落盘，不关服——复位幂等门待命，让同一进程接着判定下一个场景。
+            // 同样留空隙再复位：回执（E2E_ASSERT_DONE）要先发出去，复位不能抢在它前面。
+            getLogger().info("[E2E] 常驻批量模式：结论已写，桩复位待命（不关服），场景=" + scenarioId);
+            if (delay <= 0) {
+                runOnMainThread(this::resetForNextScenario);
+            } else {
+                runLater(delay, this::resetForNextScenario);
+            }
+            return;
+        }
+        // 每场景起停车道（默认）：行为保持原样，判定后延迟关服。
         if (delay <= 0) {
             runOnMainThread(() -> getServer().shutdown());
         } else {
             runLater(delay, () -> getServer().shutdown());
         }
+    }
+
+    /**
+     * 判定落盘后复位桩，待命下一个场景（常驻批量模式的核心）。
+     *
+     * <p>这是「常驻批量复用」地基的关键动作：一次判定写完结果文件后，
+     * 把单次幂等门 {@link #finished} 复位为 false、清空触发者引用，
+     * 让同一个服务端进程能接着判定下一个场景——而不是像普通车道那样一判定就关服。
+     *
+     * <p>幂等门复位后，下一次 {@link #pass}/{@link #fail} 会重新经 CAS 进入判定收尾，
+     * 写出<b>新的</b>结果文件（此时 {@link #resultFile} 通常已被 {@link #rearmScenario} 重指）。
+     */
+    protected void resetForNextScenario() {
+        finished.set(false);
+        assertionCaller = null;
+        getLogger().info("[E2E] 常驻批量：桩已复位待命（幂等门已松开），场景=" + scenarioId);
+    }
+
+    /**
+     * 运行期重指场景与结果文件（常驻批量模式的运行期通道接缝）。
+     *
+     * <p>把 {@link #scenarioId} 切到新场景、{@link #resultFile} 切到新路径，
+     * 让下一次判定的结论写到<b>新场景自己的</b>结果文件，而不会串到上一场景的文件里。
+     *
+     * @param newScenarioId     新场景 id
+     * @param newResultFilePath 新结果文件绝对路径
+     */
+    protected void rearmScenario(String newScenarioId, String newResultFilePath) {
+        String old = this.scenarioId;
+        this.scenarioId = newScenarioId;
+        this.resultFile = new File(newResultFilePath);
+        getLogger().info("[E2E] 常驻批量：重指场景 " + old + " -> " + newScenarioId
+            + "，结果文件 -> " + newResultFilePath);
     }
 
     /** 反射解析 Folia 全局区域调度器；非 Folia（Paper）返回 null。 */

@@ -43,6 +43,15 @@ public final class McTestkitEnv {
     /** 视觉证据输出目录绝对路径（编排默认指向结果目录下 `recordings/`）。 */
     public static final String RECORD_DIR = PREFIX + "RECORD_DIR";
 
+    /**
+     * 常驻批量复用开关（原型地基）：`true`/`1`/`yes`（大小写不敏感）视为启用。
+     *
+     * <p>启用后桩在判定写结果文件后<b>不关服</b>，而是复位幂等门待命，
+     * 让同一个服务端进程一次起停能连续判定多个场景。属加法非破坏：
+     * 未启用时行为与「每场景起停」车道逐字节一致。
+     */
+    public static final String PERSISTENT_BATCH = PREFIX + "PERSISTENT_BATCH";
+
     /** 持久手测（serve）保留场景 id（对齐插件侧契约常量 McTestkitContract.SERVE_SCENARIO_ID，持久手测 serve）。 */
     public static final String SERVE_SCENARIO_ID = "__mc_testkit_serve__";
 
@@ -77,5 +86,34 @@ public final class McTestkitEnv {
     /** 视觉证据输出目录（未下发返回 null）。 */
     public static String recordDirOrNull() {
         return envOrNull(RECORD_DIR);
+    }
+
+    /**
+     * 常驻批量复用是否启用。
+     *
+     * <p>宽松解析 {@code true}/{@code 1}/{@code yes}（大小写不敏感、去空白），
+     * 未设置或任何其它值一律视为<b>不启用</b>——默认必须落在「每场景起停」车道，
+     * 不能因编排随手写了个非标值就悄悄切进常驻模式。
+     */
+    public static boolean isPersistentBatch() {
+        return parsePersistentBatchFlag(envOrNull(PERSISTENT_BATCH));
+    }
+
+    /**
+     * 把原始 env 值解析成「是否启用常驻批量」。
+     *
+     * <p>独立成接受参数的包私有静态方法，是为了在纯 JUnit 里覆盖全部取值分支
+     * （env 是进程级的，测试期无法逐用例改写）。解析规则集中在这里，
+     * {@link #isPersistentBatch()} 只是把进程 env 喂进来。
+     *
+     * @param raw 原始 env 值（可为 null）
+     * @return 启用返回 true；null / 空 / 任何非标值一律 false
+     */
+    static boolean parsePersistentBatchFlag(String raw) {
+        if (raw == null) {
+            return false;
+        }
+        String normalized = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        return "true".equals(normalized) || "1".equals(normalized) || "yes".equals(normalized);
     }
 }

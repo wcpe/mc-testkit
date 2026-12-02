@@ -90,6 +90,16 @@ class RunOutputGuardTest {
     private fun descendantObservationWindowMs(): Long =
         if (runningOnWindowsPlatform()) 45000 else 6000
 
+    /**
+     * fork 类用例给根进程的兜底期限。
+     *
+     * 必须长于 fixture 跑完所有批次的时间，否则 supervisor 会在累计数越顶之前判 TIMEOUT 把根进程杀掉
+     * （实测 Windows 上 8 秒期限只够跑 2 批、累计 4，随后根进程被杀、pump 结束，累计永久停在上限，
+     * 表现为负向用例的前置断言失败）。Windows 上每批 JVM 启动 + 存活窗约 4 秒，churn 的 5 批需 20 秒以上。
+     */
+    private fun forkFixtureTimeoutMs(): Long =
+        if (runningOnWindowsPlatform()) 60000 else 8000
+
     /** 当前是否运行在 Windows 上（fixture 的 fork 成本按平台差异显著）。 */
     private fun runningOnWindowsPlatform(): Boolean =
         System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
@@ -384,7 +394,7 @@ class RunOutputGuardTest {
         // 累计见过的不同 pid 远超 4，但同一时刻并发存活恒为 2。累计口径必误判溢出，并发口径（本修复）不会。
         val b = budgetWithDescendantCap(4)
         val root = child("churn-descendant", 10)
-        start(root, File(dir, "churn.log"), b, 8000)
+        start(root, File(dir, "churn.log"), b, forkFixtureTimeoutMs())
         try {
             // 先确认回归条件确曾触发：监管累计准入观察树的不同子孙数越过旧上限（> 4）。若观察不足，
             // 负向用例就空转通过、检验不到累计/并发口径差异——故轮询等累计数越顶，而非固定睡一段时间。
@@ -454,7 +464,7 @@ class RunOutputGuardTest {
         // 腾出名额即准入，不误报。总 fork 16 个（并发 4 的 4 倍）保证高周转覆盖多个扫描周期。
         val b = budgetWithDescendantCap(4)
         val root = child("boundary-churn-descendant", 4)
-        start(root, File(dir, "boundary-churn.log"), b, 8000)
+        start(root, File(dir, "boundary-churn.log"), b, forkFixtureTimeoutMs())
         try {
             // 先确认回归条件确曾触发：累计准入观察树的不同子孙数越上限（> 4，高周转必然达到）。
             val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(descendantObservationWindowMs())

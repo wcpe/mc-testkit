@@ -253,16 +253,23 @@ internal class RunOutputSupervisor(
     /**
      * 把 [c] 观察树里**确认已死**的子孙条目剔除，使 [MAX_DESCENDANTS] 溢出口径反映当前存活数而非累计值。
      *
-     * 判死标准是**快照比对**而非 `ProcessHandle.isAlive`：快照（`current().descendants()`）就是
-     * 「此刻哪些子孙活着」的权威名单，句柄不在其中即已退出。这避开了一个平台缺陷——Windows 的进程对象
-     * 按引用计数存活，进程退出后只要还有打开句柄，对象就不销毁，`isAlive` 对已退出进程可能仍返回 true，
-     * 死条目因此永远占着名额（实测 Windows 上 fork 密集用例的累计观察数恒等于上限，正是死条目占满的表现）。
-     * `ProcessHandle.equals` 同时核对 pid 与启动时刻，故 pid 被复用的旧句柄不会与快照里的新进程混淆：
-     * 旧句柄不在快照中即被剔除，复用 pid 的新进程以新句柄正常登记。
+     * 判死同时看两个来源，任一判死即剔除：
+     * 1. **快照比对**——`current().descendants()` 是「此刻哪些子孙活着」的名单，句柄不在其中即已退出；
+     * 2. **`ProcessHandle.isAlive`**——直接问句柄本身。
+     *
+     * 之所以要**两者取交集**而不是任一单独用：实测 Windows 上二者各有失效场景。
+     * - 只用 isAlive：Windows 进程对象按引用计数存活，进程退出后只要还有打开句柄对象就不销毁，
+     *   isAlive 对已退出进程可能仍返回 true，死条目永远占着名额；
+     * - 只用快照：Windows 枚举进程表时，已退出但尚未从系统列表移除的进程会出现在 descendants() 里，
+     *   死条目同样剔不掉（实测诊断输出 `tree=4 aliveInTree=0` —— 树满 4 个、按 isAlive 全是死的，
+     *   却因仍在快照中而逃过剔除）。
+     *
+     * 两者取并（任一判死）即可覆盖这两种失效：活进程必然同时在快照中且 isAlive 为 true，
+     * 不会被误剔。`ProcessHandle.equals` 核对 pid 与启动时刻，pid 复用的旧句柄不会与快照里的新进程混淆。
      */
     private fun pruneTree(c: Child, aliveSet: Set<ProcessHandle>) {
         if (c.tree.isEmpty()) return
-        c.tree.removeIf { handle -> handle !in aliveSet }
+        c.tree.removeIf { handle -> handle !in aliveSet || !handle.isAlive }
     }
 
     private fun ownerOf(

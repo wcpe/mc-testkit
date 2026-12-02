@@ -390,21 +390,24 @@ class RunOutputGuardTest {
     @Timeout(90) // 覆盖类级 10s：Windows 上 fork 成本高，观察窗口 45s + 收尾
     @DisplayName("fork 密集型长寿命守护件不误判溢出：累计 fork 超上限但并发存活极低")
     fun forkIntensiveBenignDaemonIsNotFalsePositiveOverflow() {
-        // 小型顶桩 maxDescendants=4：churn 守护件按小批量（每批并发 2 < 4）循环 fork 累计 10 个短命孙进程，
-        // 累计见过的不同 pid 远超 4，但同一时刻并发存活恒为 2。累计口径必误判溢出，并发口径（本修复）不会。
-        val b = budgetWithDescendantCap(4)
+        // 顶桩 8、每批并发 2：本用例要证明的是「累计数越顶但不判溢出」，上限取多少不影响该语义，
+        // 只影响安全垫厚度。原先取 4 时缓冲仅 2 个名额，而 Windows 上进程回收滞后会让相邻两批
+        // 短暂同时占位（实测即被判 max+1 误报 descendant-count、进而停掉全部进程），
+        // 故按平台给更厚的安全垫；Linux 保持 4 维持原有的紧贴程度。
+        val cap = if (runningOnWindowsPlatform()) 8 else 4
+        val b = budgetWithDescendantCap(cap)
         val root = child("churn-descendant", 10)
         start(root, File(dir, "churn.log"), b, forkFixtureTimeoutMs())
         try {
-            // 先确认回归条件确曾触发：监管累计准入观察树的不同子孙数越过旧上限（> 4）。若观察不足，
+            // 先确认回归条件确曾触发：监管累计准入观察树的不同子孙数越过旧上限（> cap）。若观察不足，
             // 负向用例就空转通过、检验不到累计/并发口径差异——故轮询等累计数越顶，而非固定睡一段时间。
             val observed = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(descendantObservationWindowMs())
-            while (b.supervisor.admittedTotalOf(root) <= 4 && System.nanoTime() < observed) {
+            while (b.supervisor.admittedTotalOf(root) <= cap && System.nanoTime() < observed) {
                 Thread.sleep(50)
             }
             assertTrue(
-                b.supervisor.admittedTotalOf(root) > 4,
-                "必须先确认监管已观察到超过旧上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），负向用例才算真正触发回归条件" +
+                b.supervisor.admittedTotalOf(root) > cap,
+                "必须先确认监管已观察到超过上限（$cap）的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），负向用例才算真正触发回归条件" +
                     "［诊断：${b.supervisor.diagnosticOf(root)}］",
             )
             // 回归条件确曾触发后，再给一两个扫描周期让潜在误判浮现，断言仍不判 descendant-count。

@@ -212,7 +212,7 @@ scenario("batch-admin") {
 - **解析交给 Gradle 原生依赖解析**（见 ADR-0015）：框架不自己解析 POM、不做传递依赖、不管仓库与鉴权，用消费方**当前生效**的仓库即可。
 - **只拉声明的那个制品**（`isTransitive = false`）：插件运行期依赖该进**服务端的库目录**而非 `plugins/`，自动投放会放错位置；消费方如需运行库仍自行管理。
 - **注入位置与命名**：落后端运行目录的 `plugins/<制品名>.jar`（如 `foo-plugin-1.2.0.jar`），与 `plugin(...)` 的路径 / 环境变量来源自然共存；顺序为「被测插件 → `plugin(...)` 声明 → `mavenPlugin(…)` 坐标」，按各自声明顺序。
-- **配置期校验**：必须恰为 `group:artifact:version` 三段非空；拒绝动态版本与版本区间（`+` / `latest.*` / `[1.0,2.0)`），因为它们会让同一份声明在不同时刻拉到不同制品。`-SNAPSHOT` 后缀**允许**（测试框架有正当用途），但快照制品不可复现，不适用需要严格重现的回归。
+- **配置期校验**：必须为 `group:artifact:version` 三段，或带 classifier 的 `group:artifact:version:classifier` 四段，各段非空；拒绝动态版本与版本区间（`+` / `latest.*` / `[1.0,2.0)`），因为它们会让同一份声明在不同时刻拉到不同制品。`-SNAPSHOT` 后缀**允许**（测试框架有正当用途），但快照制品不可复现，不适用需要严格重现的回归。
 - **缺失报错**：坐标在仓库里找不到时，`prepareE2e*` 抛中文错误并归因（坐标拼写 / 该坐标的仓库未在本构建声明 / 拉取凭据缺失），不会留下半铺的运行目录。
 - **目标文件名冲突**：多份声明（含坐标与路径 / 环境变量混用）落到同一 `plugins/<文件名>` 时，在铺运行目录前中文报错并列出冲突声明，不再静默覆盖（§1 的启动前资源预检契约；被测插件的目标名固定为 `plugin-under-test.jar`，故依赖插件不得与它同名）。
 - **消费方若用 `RepositoriesMode.PREFER_SETTINGS`**（某些消费方即是）：**项目级** repositories 会被忽略、只有 **settings 级**生效，请把仓库写在 `settings.gradle.kts` 里；框架不会替你在项目级补仓库。
@@ -265,7 +265,7 @@ dependencies {
 - **顺序粒度**：整段串行——后声明场景的**全部运行期任务**（`prepareE2e<Key>` / `launch<Key>Bot` / `e2e<Key>` / `e2e<Key>WithBot` / `e2e<Key>Cluster` / `e2e<Key>Stress`，声明 `via` 时还有 `e2e<Key>Via<Proxy>`）排在前一个场景的**全部运行期任务**之后。取全组合而非只牵 `prepare`：否则 `./gradlew e2eA prepareE2eB` 里 B 的 prepare 仍会在 A 的服务端运行期间清空同一运行目录。各场景形态注册的任务不同，未注册的名字自动跳过。
 - **场景钩子不在串行集内**：`before<Key>Scenario` / `after<Key>Scenario` 由上述任务带出，框架不替消费方决定它们跨场景的顺序（例如共用同一个控制面进程时，串行反而是错的）。
 
-**服务端 / 代理 jar 按 Maven 坐标解析（`backend/proxy { mavenServer(…) }`，加法扩展）**：`BackendSpec` 与 `ProxySpec` 各新增 `mavenServer(coordinate)`，声明该节点的服务端 / 代理软件 jar 来自 Maven 坐标 `group:artifact:version`。用于制品不随公开仓库分发、或需要固定 / 自建构建的场景（ADR-0016）。
+**服务端 / 代理 jar 按 Maven 坐标解析（`backend/proxy { mavenServer(…) }`，加法扩展）**：`BackendSpec` 与 `ProxySpec` 各新增 `mavenServer(coordinate)`，声明该节点的服务端 / 代理软件 jar 来自 Maven 坐标 `group:artifact:version`（或带 classifier 的 `group:artifact:version:classifier` 四段）。用于制品不随公开仓库分发、或需要固定 / 自建构建的场景（ADR-0016）。
 
 - **解析优先级**：`①` env `*_JAR` 覆盖（最高，且**不会求值坐标**）→ `②` `mavenServer(坐标)` → `③` 内置下载。镜像命中不改变该顺序：同时设了 `*_JAR` 仍走覆盖。
 - **解析交给 Gradle 原生依赖解析**（`isTransitive = false`，只取声明的那个制品）；仓库用你**当前生效**的仓库，凭据由你自己的 Gradle 配置提供。

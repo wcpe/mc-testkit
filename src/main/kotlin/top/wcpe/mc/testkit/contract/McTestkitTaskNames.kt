@@ -73,6 +73,12 @@ object McTestkitTaskNames {
     /** 压测收尾任务（停全部压测后端、代理与 bot，收尾方式同 `stop<Key>Cluster`）：`stop<Key>Stress`。 */
     fun stopStress(scenario: String): String = "stop" + scenario.toTaskKey() + "Stress"
 
+    /** 常驻批量验证任务（一次起停连续判定一组场景，常驻批量复用）：`e2eBatch<Name>`。 */
+    fun batch(batchName: String): String = "e2eBatch" + batchName.toTaskKey()
+
+    /** 常驻批量收尾任务（停该批后端与 bot，收尾方式同 `stop<Key>Cluster`）：`stopBatch<Name>`。 */
+    fun stopBatch(batchName: String): String = "stopBatch" + batchName.toTaskKey()
+
     /** 持久手测起服任务（前台起后端 + 可选代理并挂住，持久手测 serve，ADR-0011）：`serve<Key>`。 */
     fun serve(serveName: String): String = "serve" + serveName.toTaskKey()
 

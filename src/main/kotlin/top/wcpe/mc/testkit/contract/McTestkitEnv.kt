@@ -50,6 +50,15 @@ object McTestkitEnv {
     const val CMD_SENDERS = PREFIX + "CMD_SENDERS"
 
     /**
+     * 常驻批量复用开关（常驻批量复用）：编排起常驻批量车道后端时下发 `true`。
+     *
+     * 桩判定写结果文件后**不关服**，复位幂等门待命，让同一进程接着判定下一个场景；
+     * 与 harness-core 侧 `McTestkitEnv.PERSISTENT_BATCH` 同名字符串（`MC_TESTKIT_E2E_PERSISTENT_BATCH`）。
+     * 两侧无代码依赖关系（harness-core 是纯 JDK 独立构件），逐字对齐即可。
+     */
+    const val PERSISTENT_BATCH = PREFIX + "PERSISTENT_BATCH"
+
+    /**
      * 本后端的声明名（编排起每个后端时下发，与下发给 bot 的 [CLUSTER_BACKENDS] 同源、有序对应）。
      * 集群/压测下各后端各不相同（如 `s1` / `s2`）；消费方（被测插件或桩）据此 per-backend 派生身份——
      * 典型用法是做 `server-id` 后缀，使同组各服 server-id 不同（跨服归属/转服交接所需）。
@@ -87,6 +96,21 @@ object McTestkitEnv {
 
     /** 机器人生命周期回执文件；只用于 E2E 排障，不包含玩家、IP 或协议载荷。 */
     const val BOT_RECEIPT_FILE = PREFIX + "BOT_RECEIPT_FILE"
+
+    // ── 常驻批量（编排→bot，批量专用；消费方场景驱动函数据此先发 rearm 再驱动）──
+    /**
+     * 常驻批量：本 bot 应 rearm 到的场景 id（= 场景 DSL 名）。
+     *
+     * 消费方批量场景驱动函数据此拼 `mc-testkit-rearm` 命令。不复用 [BOT_ACTION]：rearm 的两个参数
+     * （桩侧场景 id + 结果文件路径）语义独立于 action——action 与 DSL 场景名在法律上可以不同。
+     */
+    const val BATCH_SCENARIO = PREFIX + "BATCH_SCENARIO"
+
+    /** 常驻批量：本 bot 应 rearm 到的结果文件绝对路径（与 [BATCH_SCENARIO] 配对；bot 原本完全不知道这个信息）。 */
+    const val BATCH_RESULT_FILE = PREFIX + "BATCH_RESULT_FILE"
+
+    /** 常驻批量：`true` 表示本 bot 跑在批量车道里，驱动函数应先发 rearm 再驱动。 */
+    const val BATCH_MODE = PREFIX + "BATCH_MODE"
 
     // ── driver 车道（通用进程驱动；编排→driver 下发，消费方自带的真客户端 / 外部进程进程读取）──
     /** driver 应连接的服务地址（经代理时为代理地址）。 */

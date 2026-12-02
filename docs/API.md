@@ -699,14 +699,127 @@ live=<pid>@<启动毫秒>,…    收尾期限到时仍存活的受监管进程�
 
 stop 任务不受这道检查拦截：它们按进程台账收掉之前的构建留下的服务端、代理、bot 与钩子进程（台账记着命令与启动时刻，对不上的不杀；对得上的连同子孙进程一起收），也收掉 `RUN_FAIL` 记录里 `live=` 列出、pid 与启动时刻都对得上的进程。记录本身不用动，下一次构建按上表重新判定后自己接手。被拒的构建不改写记录，所以隐患未消除前会一直拒绝。
 
+### 3.8 常驻批量车道（常驻批量复用，加法扩展）
+
+常驻批量解决的是「一组同后端场景逐一起停太贵」的问题：逐场景 `e2e<Key>` 串行时，每个场景都要付出一次完整的「起服 + 关服」（数十秒）。批量让一组场景**共享一次服务端起停**——桩判定写结果文件后不关服、复位幂等门待命，编排逐场景重起 bot、把桩重指（rearm）到下一幕，连续判定整组成员。相比逐场景串行，省掉的是 (N-1) 次服务端起停。
+
+> 这是 DSL 由「六块」演进为「七块」的**加法、非破坏**变更：新增第 7 个顶层块 `batch("组名") { }`，既有六块语义不变。成员场景仍照常保留各自的 `e2e<Key>` 原车道任务——同一幕既能被单独跑（原车道），也能被 `batch` 引用（新车道），两条车道并存。
+
+#### 声明形态
+
+```kotlin
+mcTestkit {
+    backend("paper") { version = "1.20.1" }
+    scenario("chest-open") { backend = "paper"; bot { } }
+    scenario("chest-take") { backend = "paper"; bot { } }
+    scenario("chest-put")  { backend = "paper"; bot { } }
+
+    batch("chest-suite") {
+        scenarios("chest-open", "chest-take", "chest-put")  // 成员引用（按名，执行顺序即声明顺序）
+        rearmSettleSeconds = 5                              // rearm 沉降窗口（秒），默认 5；可配 0
+        continueOnFail = true                               // 单成员 FAIL 后是否继续跑剩余成员，默认 true
+        betweenScenarios(CleanupChestHook())                // 场间清场钩子（消费方具名类，可多个）
+    }
+}
+```
+
+- **`scenarios(vararg names)`**：按名引用已声明的场景，可多次调用累加；执行顺序 = 声明顺序。
+- **`rearmSettleSeconds`**（默认 5）：rearm 与桩复位之间的安全沉降窗口。桩判定后按 `shutdownDelayTicks`（默认 20tick ≈ 1s）延迟复位，本窗口把「重起 bot」推到复位落定之后，防止下一幕的断言抢在复位前到达被旧门挡死。桩侧加固（rearm 内联复位）落地后该竞态结构性消除，窗口退化为纯保险丝——保留默认无害，可配 0。
+- **`continueOnFail`**（默认 true）：单成员场景结果文件写 FAIL 后是否继续跑剩余成员。默认 true（聚合跑完）——批量的价值恰在多场景一览，首个 FAIL 就中止会把批量退化成串行单场景。注意「结果文件**超时缺席**」**永远中止整批**（与本开关无关）：迟到的判定写可能落在已被 rearm 的新结果文件上污染后续场景，继续跑得到的是不可信结论。
+- **`betweenScenarios(hook)`**：声明「场间清场」钩子（隔离接缝），每个成员判定结束、bot 收净之后执行，再进下一场景。**框架只定义这个接缝——清什么（数据库重置、世界状态还原、插件数据清理）由消费方决定**。典型动作：经 console 命令通道或直接连数据库清表、删插件数据文件、重置世界区域。钩子抛异常即**中止整批**（在脏状态上继续跑后续场景只会得到误导性结果）。每迭代末尾都执行一次（含最后一迭代后；统一执行更简单，消费方清场通常幂等）。
+
+#### 生成的任务
+
+| 任务名 | 用途 |
+|---|---|
+| `e2eBatch<Name>` | 常驻批量运行：后端一次起停 + 桩常驻复位，逐成员连续判定；任一成员失败 / 缺席即任务失败，报错列全部明细 |
+| `stopBatch<Name>` | 停止该批的后端与机器人（收尾方式同 `stop<Key>Cluster`）；由 `e2eBatch<Name>` 经 `finalizedBy` 触发，亦可单独调用 |
+
+成员场景的原车道任务（`e2e<Key>` 等）照常注册。同一条命令里同后端的批量与场景经 `mustRunAfter` 串行边保证不互踩（批量排在同后端全部场景之后）；批与批之间共享后端的也按声明顺序串行。
+
+#### 批量专用 env（编排→bot）
+
+编排在起每个 bot 时额外注入批量三件套（见 §3.3 通用 env 之外的批量专用项）：
+
+| env | 含义 |
+|---|---|
+| `MC_TESTKIT_E2E_BATCH_MODE` | `true` 表示本 bot 跑在批量车道里，驱动函数应先发 rearm 再驱动 |
+| `MC_TESTKIT_E2E_BATCH_SCENARIO` | 本 bot 应 rearm 到的场景 id（= 场景 DSL 名） |
+| `MC_TESTKIT_E2E_BATCH_RESULT_FILE` | 本 bot 应 rearm 到的结果文件绝对路径（与上一项配对） |
+
+服务端侧另有 `MC_TESTKIT_E2E_PERSISTENT_BATCH=true`（编排→桩，桩据此判定后不关服；harness-core 已支持）。
+
+#### 消费方驱动模板（bot 侧）
+
+批量模式下 bot 的驱动函数**必须先 rearm 再驱动**。rearm 走现成的 `execCommand`（console 命令通道，令牌自动注入，消费方无需管）：
+
+```js
+module.exports = async function runBatchScenario(context) {
+  const { bot, log } = context
+  if (process.env.MC_TESTKIT_E2E_BATCH_MODE === 'true') {
+    const sc = process.env.MC_TESTKIT_E2E_BATCH_SCENARIO
+    const rf = process.env.MC_TESTKIT_E2E_BATCH_RESULT_FILE
+    const res = await execCommand(bot, `mc-testkit-rearm ${sc} ${rf}`)
+    if (!res.ok) throw new Error(`rearm 失败：${res.output}`)
+    log(`rearm 已确认：${sc}`)
+  }
+  // …等 E2E_READY / 驱动 / 触发断言（与原车道一致）
+}
+```
+
+**「await rearm 回执后再驱动」是硬要求**：`execCommand` await 的是 `E2E_CMD_DONE` 回执，而桩侧 rearm 在主线程执行后才发回执——回执到达即 rearm 已生效，不存在「rearm 还在途」的不确定性。统一模板（首场景也走 rearm，重指到相同值是幂等 no-op）让消费方写一个驱动函数就能组任意顺序的批量，没有「首场景一种写法、后续场景另一种写法」的分叉。
+
+#### 消费方桩的批量适配义务（harness 侧）
+
+框架无法代办消费方桩的批量适配——这是真实工作量。消费方桩须自行保证「跨场景状态可复位」：
+
+1. **幂等门复位**：基类 `resetForNextScenario()` 只复位 `finished` + `assertionCaller`。消费方自己的单次门（模板例：`started`、`readySignalSent`、per-scenario 时钟 / 集合）**必须自行复位**——覆盖 `resetForNextScenario()`（protected 非 final，可覆盖）：
+   ```kotlin
+   override fun resetForNextScenario() {
+       super.resetForNextScenario()
+       started.set(false)
+       readySignalSent.set(false)
+       // …其余 per-scenario 状态复位
+   }
+   ```
+   漏一个就会出现「场景 N+1 的驱动被场景 N 的门挡住」的静默卡死，表象是批量超时。
+2. **per-scenario bootstrap 接缝**：基类新增 `protected open fun onScenarioRearmed(requester: Player?, newScenarioId: String)`，rearm 成功后回调（`requester` = 触发 rearm 的 bot 玩家，READY 可直接发给它）。消费方覆盖它做装备发放 / READY 重发 / 超时 arm 等每场景初始化——比挂在 join 时刻干净（后续场景 bot join 时桩尚未 rearm）。
+3. **场景驱动的启动以 rearm 后为准**：join 处理器只做装备（inventory / 权限），**场景驱动的启动挂在业务动作 / 断言触发路径上而不是 join 时刻**。bot 侧的驱动顺序是「先 rearm 再驱动」，桩侧收到的第一个业务动作必然在 rearm 之后——只要消费方桩把「武装玩家」与「开始判定」都挂在业务动作上，就没有错位。**join 即时型（现状模板形态）不适用批量后续场景**——批量场景的桩逻辑要按 rearm 驱动型重排。
+4. **动态读当前场景**：`onHarnessEnabled` 只跑一次，其内解析的场景只是首场景。批量下不得把 `scenario` 缓存为单一值驱动所有逻辑，而要在触发点动态读当前 `scenarioId`（基类的 `scenarioId` 字段是 volatile 可见的 protected）。
+
+落地建议：先做 2 场景 pilot 验证消费方桩改造模式，再铺开几十格。
+
+#### 配置期校验（V1-V10，失败中文报错）
+
+批量在配置期拦下不支持的形态，不静默放到执行期：
+
+- **V1** 成员名必须存在于已声明场景（引用悬空否则到执行期才炸）。
+- **V2** 成员必须是**直连单后端**形态（`via`/`backends`/`stress` 全空）——最小链路只做单后端直连；经代理 / 集群 / 压测场景的批量语义未定义。
+- **V3** 全部成员解析到**同一个后端**——「共享一次起停」的前提是同一个服务端进程。
+- **V4** 每个成员至少声明一个 bot——rearm 只能由 bot 发；无 bot 场景在批量里无法推进。
+- **V5** 成员场景名不得含空白字符——rearm 命令在首个空白处切分，含空格会切错。
+- **V6** 成员间不得重复引用同一场景——同一场景的结果文件名相同，组内重复会互相覆盖判定。
+- **V7** 成员含 `driver` 拒绝——driver 逐场景生命周期接入批量未设计（后续项）。
+- **V8** 成员声明 `readyScenario` 钩子拒绝——批量没有「全部节点就绪」的每场景时刻（before/after 照常用，批量级）。
+- **V9** 成员 bot 的显式 `action` 须等于场景名——批量模式下 READY handshake 用的是场景名，action 错位会让 bot 等不到就绪信号。
+- **V10** 后端版本须支持 bot（≥1.8）——批量必有 bot，版本过低会让全部场景超时。
+
+#### 边界与后续
+
+- v1 只支持**直连单后端 + 有 bot** 的场景。经代理 / 集群批量、矩阵 × 批量组合、无 bot 场景批量（合成 rearm bot）、driver 批量接入都是后续项。
+- 矩阵展开出的场景各自在不同后端，不满足 V3——批量引用矩阵场景会在配置期被拒（矩阵与批量是两种正交的提速维度）。
+- smoke（无 bot）场景进不了批量（V4）。
+- 钩子的配对语义：成员 `beforeScenario`/`afterScenario` 在批量里是**批量级**（一次，before 配对 after），不是逐场景级（N 次）——批量里「服务端启动 / 停止」只发生一次。逐场景的隔离清场由 `betweenScenarios` 承接。
+- `ops.json` 与 `CMD_SENDERS` 在起服期一次性注入，覆盖全组成员 bot 的并集（逐场景轮换的全部 bot 身份都要有合法命令通道身份）。
+
 ## 4. 共享构件（FR-09，ADR-0014）
 
 桩与机器人的协议胶水以可发布构件提供，消费方依赖构件而非照抄 / 手写（见 docs/specs/fr-09-shared-harness-bot.md）：
 
-- **`harness-core`**：`top.wcpe.mc:harness-core:0.4.0`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
+- **`harness-core`**：`top.wcpe.mc:harness-core:0.5.0`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`、常驻批量复位与 rearm）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
 - **`@wcpe/mc-testkit-bot`**：`@wcpe/mc-testkit-bot@0.3.0`（npm）。mineflayer 公共内核 `runBot({ scenarios })`（端口探测 / 重试 / action 分发 / 断线重连 / 优雅收尾），子路径 `@wcpe/mc-testkit-bot/lib/{messages,random,normalize,env,commands,exec}`（`commands` 为命令通道通信原语、`exec` 为命令执行 API，见 §3.4.1 / §3.4.2；`exec` 的两个函数在 `commands` 上也有惰性别名）。
 
-**消费方接线**：桩插件 `implementation("top.wcpe.mc:harness-core:0.4.0")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
+**消费方接线**：桩插件 `implementation("top.wcpe.mc:harness-core:0.5.0")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
 
 ## 5. 编程 API：复用下载/运行基建（FR-23，ADR-0017）
 

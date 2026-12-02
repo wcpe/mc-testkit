@@ -132,4 +132,57 @@ class ResultReaderTest {
 
         assertTrue("gbkfail" in exception.message!!, "报错应指出场景名：${exception.message}")
     }
+
+    // ── readLenient（常驻批量聚合判定用，读而不抛）──
+
+    @Test
+    @DisplayName("readLenient：PASS 原样返回且不抛")
+    fun readLenientReturnsPassWithoutThrowing() {
+        val dir = tempResultsDir()
+        writeResult(dir, "smoke", "status=PASS\nmessage=一切正常\n")
+
+        val result = ResultReader.readLenient(dir, "smoke")
+
+        assertEquals(McTestkitResultFile.PASS, result.status)
+        assertEquals("一切正常", result.message)
+        assertTrue(result.isPass)
+    }
+
+    @Test
+    @DisplayName("readLenient：FAIL 原样返回 status/message 而不抛（聚合语义，与 read 的抛出相反）")
+    fun readLenientReturnsFailWithoutThrowing() {
+        val dir = tempResultsDir()
+        writeResult(dir, "buySuccess", "status=FAIL\nmessage=余额不足\n")
+
+        // 与 read 的根本区别：FAIL 不抛——批量要逐成员收集、末尾聚合报错，而不是首个 FAIL 就中止
+        val result = ResultReader.readLenient(dir, "buySuccess")
+
+        assertEquals(McTestkitResultFile.FAIL, result.status)
+        assertEquals("余额不足", result.message)
+        assertTrue(!result.isPass)
+    }
+
+    @Test
+    @DisplayName("readLenient：文件缺失返回 status 空串的缺席结论而不抛")
+    fun readLenientReturnsAbsentForMissingFile() {
+        val dir = tempResultsDir()
+
+        val result = ResultReader.readLenient(dir, "missing")
+
+        assertEquals("", result.status, "文件缺席时 status 应为空串（调用方按缺席处理）")
+        assertTrue(!result.isPass)
+    }
+
+    @Test
+    @DisplayName("readLenient：非 UTF-8 文件按宽容解码，status 仍可靠判定")
+    fun readLenientLenientlyDecodesNonUtf8() {
+        val dir = tempResultsDir()
+        val content = "status=PASS\nmessage=".toByteArray(Charsets.US_ASCII) +
+            "世界未加载".toByteArray(charset("GBK"))
+        File(dir, McTestkitResultFile.fileName("gbk")).writeBytes(content)
+
+        val result = ResultReader.readLenient(dir, "gbk")
+
+        assertEquals(McTestkitResultFile.PASS, result.status, "status 是 ASCII，宽容解码后仍应判定为 PASS")
+    }
 }

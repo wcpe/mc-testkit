@@ -296,6 +296,12 @@ object McTestkitTasks {
             )
         }
 
+        // ④' 常驻批量车道：每个 batch 注册 e2eBatch<Name> + stopBatch<Name>（常驻批量复用，加法非破坏）。
+        //     成员场景的原车道任务（e2e<Key> 等）已在 ④ 照常注册——同一幕两边都能跑，串行边见 ⑦'。
+        extension.declaredBatches.forEach { batch ->
+            registerBatchTask(project, ctx, topology, batch, extension, mavenSources, pluginUnderTestSource, pluginSourceFiles)
+        }
+
         // ⑤ 持久手测：每个 serve 注册 serve<Key> + stop<Key>Serve（持久手测 serve，ADR-0011）
         extension.declaredServes.forEach { serve ->
             registerServeTasks(project, ctx, topology, serve, mavenSources, pluginUnderTestSource)
@@ -308,6 +314,10 @@ object McTestkitTasks {
 
         // ⑦ 共享同一后端的场景自动串行（ADR-0026）
         chainScenariosSharingBackend(project, topology, extension)
+
+        // ⑦' 常驻批量与「共用同一后端的全部场景运行期任务」串行（同一运行目录 / 端口，互踩风险同型）。
+        //     单向边就够：批量排在同后端全部场景之后，无论同命令行里的请求顺序如何两者相对顺序已定。
+        chainBatchSharingBackend(project, topology, extension)
 
         // ⑧ 场景与 serve 任务排在 stopE2eProcesses 之后
         orderRuntimeTasksAfterStopProcesses(project, extension)
@@ -344,6 +354,55 @@ object McTestkitTasks {
     }
 
     /**
+     * 让常驻批量任务与「共用同一后端的全部场景运行期任务」互相串行（常驻批量复用）。
+     *
+     * 批量与「同后端的场景任务」互踩的风险与场景↔场景完全同型（同一运行目录、同一端口）：
+     * 批量起服会清空 / 占用该后端的运行目录与端口，与同后端场景并行就会互删目录、互争端口。
+     * [chainScenariosSharingBackend] 只编场景↔场景的边、**不知道批量的存在**，故此处单独补。
+     *
+     * 方向取「批量排在同后端全部场景之后」（声明上批量是聚合入口，后跑更直观）：
+     * `mustRunAfter` 是无依赖关系时的排序约束，批量「排在场景之后」这一条边已确定两者的相对顺序
+     * （场景先、批量后），无论同命令行里的请求顺序如何——方向唯一即足够，**不动场景侧**（加法非破坏）。
+     *
+     * 批与批之间：共享后端的批按声明顺序串行（同一运行目录 / 端口同样是踩踏点）。
+     */
+    private fun chainBatchSharingBackend(
+        project: Project,
+        topology: Topology,
+        extension: McTestkitExtension,
+    ) {
+        val registered = project.tasks.names
+        extension.declaredBatches.forEach { batch ->
+            val batchTask = McTestkitTaskNames.batch(batch.name)
+            if (batchTask !in registered) return@forEach
+            // 该批成员涉及的后端集合（v1 校验 V3 已保证单后端，但按集合算不假设，便于将来放宽）
+            val members = batch.scenarioRefs.mapNotNull { ref ->
+                extension.declaredScenarios.firstOrNull { it.name == ref }
+            }
+            val batchBackends = members.flatMap { backendNamesOfScenario(topology, it) }.toSet()
+            // 同后端的全部场景运行期任务都排前
+            val predecessors = extension.declaredScenarios
+                .filter { s -> backendNamesOfScenario(topology, s).any { it in batchBackends } }
+                .flatMap { scenarioRuntimeTaskNames(it) }
+                .filter { it in registered }
+            // 批与批之间：共享后端的批按声明顺序串行
+            val batchPredecessors = extension.declaredBatches
+                .takeWhile { it !== batch }
+                .filter { other ->
+                    other !== batch && other.scenarioRefs.mapNotNull { ref ->
+                        extension.declaredScenarios.firstOrNull { it.name == ref }
+                    }.flatMap { backendNamesOfScenario(topology, it) }.any { it in batchBackends }
+                }
+                .map { McTestkitTaskNames.batch(it.name) }
+                .filter { it in registered }
+            val all = (predecessors + batchPredecessors).distinct()
+            if (all.isNotEmpty()) {
+                project.tasks.named(batchTask).configure { mustRunAfter(all) }
+            }
+        }
+    }
+
+    /**
      * 同一条命令里先收掉之前的构建留下的进程，再跑本次的场景与 serve：`./gradlew stopE2eProcesses e2e<Key>`
      * 一步恢复；[McTestkitTaskNames.STOP_PROCESSES] 也就碰不到本次构建起的服务端与代理（它们不归进程监管，
      * 台账核对身份又对得上，并发跑就会被当成残留停掉）。
@@ -353,7 +412,10 @@ object McTestkitTasks {
             scenarioRuntimeTaskNames(scenario) +
                 McTestkitTaskNames.beforeScenario(scenario.name) +
                 McTestkitTaskNames.afterScenario(scenario.name)
-        } + extension.declaredServes.map { McTestkitTaskNames.serve(it.name) }
+        } + extension.declaredServes.map { McTestkitTaskNames.serve(it.name) } +
+            // 常驻批量同样是运行期任务：同一条命令里先收掉之前的构建留下的进程再跑批量，
+            // 否则批量起服会被当成残留停掉（与场景 / serve 同理由）。
+            extension.declaredBatches.map { McTestkitTaskNames.batch(it.name) }
         val registered = project.tasks.names
         runtimeTasks.filter { it in registered }.forEach { taskName ->
             project.tasks.named(taskName).configure { mustRunAfter(McTestkitTaskNames.STOP_PROCESSES) }
@@ -1243,6 +1305,195 @@ object McTestkitTasks {
                 }
             }
         }
+    }
+
+    /**
+     * 注册常驻批量任务（常驻批量复用）：后端一次起停 + 桩常驻复位，逐成员场景连续判定。
+     *
+     * 形态与集群任务同构（集群编排，ADR-0008）：单任务体内全编排 + `finalizedBy` 停任务 +
+     * try/finally 双保险收尾。为什么不能拆成 prepare/launch/verify 串联任务——常驻服务端是
+     * **跨场景的连续状态**：进程句柄、ProcessTracker、逐场景的 bot 进程都是执行期对象，无法跨
+     * Gradle 任务传递（任务间只经文件系统交换，而进程不是文件）。拆任务等于强迫「起服任务」与
+     * 「验证任务」之间用 pid 文件重建追踪——正是 ADR-0004 已在集群 / 压测上放弃的形态。
+     *
+     * 配置期校验 V1-V10（失败抛中文 [GradleException]，与 [validateScenarioHooks] 同层同风格）：
+     * 把批量不支持的形态在配置期拦下，不静默放到执行期才炸。
+     */
+    private fun registerBatchTask(
+        project: Project,
+        ctx: TaskExecutionContext,
+        topology: Topology,
+        batch: top.wcpe.mc.testkit.dsl.BatchSpec,
+        extension: McTestkitExtension,
+        mavenSources: MavenCoordinateSources,
+        pluginUnderTestSource: FileCollection?,
+        pluginSourceFiles: List<FileCollection>,
+    ) {
+        // ── B0 配置期校验（V1-V10）+ 成员解析 ──
+        val members = resolveBatchMembers(batch, extension, topology)
+        val backend = members.map { resolveScenarioBackend(topology, it) }.distinct().singleOrNull()
+            ?: throw GradleException(
+                "mcTestkit 常驻批量「${batch.name}」的成员必须解析到同一个后端（常驻批量共享一次起停）；实际解析到：" +
+                    members.joinToString(", ") { "${it.name}→${resolveScenarioBackend(topology, it).name}" } +
+                    "。跨后端批量语义未定义——每个后端有独立的运行目录与端口，「共享一次起停」的前提是同一个服务端进程。",
+            )
+
+        // ── B1 停任务（照抄集群停任务的形状；pid 文件按后端命名复用 clusterBackendPidFile，无需新增 RunLayout 方法）──
+        val stopName = McTestkitTaskNames.stopBatch(batch.name)
+        // 全部成员场景的全部 bot key：停任务据此停掉本次构建起的 bot，之前的构建留下的按进程台账收尾
+        val botKeysByMember = members.associate {
+            it.name to BotProcessPlanner.expand(it.name, it.botSpecs).map { p -> p.key }
+        }
+        registerTask(project, stopName, ownsRunOutput = false) { task ->
+            task.group = TASK_GROUP
+            task.description = "停止常驻批量「${batch.name}」的后端与机器人（按进程监管、pid 文件与进程台账收尾）"
+            task.doLast {
+                // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容配置缓存
+                botKeysByMember.values.flatten().let { stopOwnedBots(ctx, it) }
+                val summary = stopTrackedProcesses(
+                    ctx.layout.resultsDir,
+                    listOf(ctx.layout.clusterBackendPidFile(backend.name)),
+                    ctx::info,
+                    owned = ctx::ownsProcess,
+                )
+                reportStopOutcome(
+                    ctx,
+                    summary,
+                    listOf(backend.port),
+                    "上一轮常驻批量残留进程仍占端口" +
+                        "（多为前一次构建被强杀、pid 记录已随运行目录清理丢失）",
+                )
+            }
+        }
+
+        // ── B2 主任务 ──
+        registerTask(project, McTestkitTaskNames.batch(batch.name), preflightInBody = true) { task ->
+            task.group = TASK_GROUP
+            task.description = "常驻批量运行「${batch.name}」：后端 ${backend.name} 一次起停连续判定 ${members.size} 个场景"
+            task.dependsOn(McTestkitTaskNames.NPM_INSTALL_BOT)
+            // 正常 / 失败 / 中断三路径都收尾（finalizedBy）；任务体内再 try/finally 双保险
+            task.finalizedBy(stopName)
+            // 收尾：回写持久运行库缓存（与集群收尾同层，失败路径同样执行）
+            finalizeWithRuntimeCacheSync(task)
+            // selfJar / 显式产物来源自动接线（与直连场景同款）：消费方只写配置，不写 dependsOn
+            if (ctx.dependencies.pluginUnderTestSelfJar) task.dependsOn(project.tasks.named("jar"))
+            pluginUnderTestSource?.let { task.dependsOn(it) }
+            pluginSourceFiles.forEach { task.dependsOn(it) }
+
+            // 批量级钩子并集（去重保持声明序）：before 配对 after，生命周期随「一次起停」而非逐场景。
+            // 关键决策——before/after 是**批量级（一次）而非逐场景级（N 次）**：
+            // beforeScenario/afterScenario 的语义是「服务端启动前起外部依赖 / 场景后收尾外部依赖」，
+            // 批量里「服务端启动 / 停止」只发生一次，时序天然映射为批量级；起几次收几次的配对红线
+            // （ADR-0031）因此成立。逐场景的隔离清场是**另一种东西**（不碰外部进程生命周期，清的是
+            // 服务端内状态），由 betweenScenarios 承接——绝不能让成员各带的 afterScenario 在循环里
+            // 跑 N 次，那会把第一批场景后就收掉后面场景还要用的外部依赖。
+            val beforeHooksUnion = members.flatMap { it.beforeHooks }.distinct()
+            val afterHooksUnion = members.flatMap { it.afterHooks }.distinct()
+            // 批量监管寿命：Σ每成员 resultTimeout + 每成员 rearmSettle + 宽限，封顶 MAX_LIFETIME_MS。
+            // 批量比单场景活得久，直接复用单场景 lifetime 会被监管误判 TIMEOUT。
+            val batchLifetimeMs = batchLifetimeMs(batch, members)
+            val batchHookCtx = hookContext(ctx, batch.name, listOf(backend.name), null, batchLifetimeMs)
+
+            task.doLast {
+                // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容配置缓存
+                runBatchForever(ctx, batch, members, backend, mavenSources, beforeHooksUnion, afterHooksUnion, batchHookCtx)
+            }
+        }
+    }
+
+    /**
+     * 解析常驻批量的成员场景并做配置期校验 V1-V10（失败抛中文 [GradleException]）。
+     *
+     * 抽出独立方法只为让 [registerBatchTask] 的骨架可读；校验规则逐条注释（见下），
+     * 与直连场景的「拓扑 + 钩子校验」同层——配置期拦下不支持的形态，不静默放到执行期。
+     *
+     * @return 按声明顺序解析出的成员场景（保证全部存在、直连单后端、同后端、各有 bot）。
+     */
+    private fun resolveBatchMembers(
+        batch: top.wcpe.mc.testkit.dsl.BatchSpec,
+        extension: McTestkitExtension,
+        topology: Topology,
+    ): List<ScenarioSpec> {
+        val members = batch.scenarioRefs.map { ref ->
+            // V1：成员名必须存在于 declaredScenarios——引用悬空否则到执行期才炸
+            extension.declaredScenarios.firstOrNull { it.name == ref }
+                ?: throw GradleException(
+                    "mcTestkit 常驻批量「${batch.name}」引用的场景「$ref」不存在。已声明：" +
+                        extension.declaredScenarios.joinToString(", ").ifEmpty { "(无)" },
+                )
+        }
+        // V6：成员间不得重复引用同一场景——重复跑同一场景会复用同一结果文件名，组内自撞
+        val duplicate = members.groupingBy { it.name }.eachCount().entries.firstOrNull { it.value > 1 }
+        if (duplicate != null) {
+            throw GradleException(
+                "mcTestkit 常驻批量「${batch.name}」重复引用了场景「${duplicate.key}」；" +
+                    "同一场景的结果文件名相同，组内重复会互相覆盖判定。请去掉重复引用。",
+            )
+        }
+        members.forEach { scenario ->
+            // V5：成员场景名不得含空白字符——rearm 命令在首个空白处切分（PersistentBatchRearm.parse），
+            //     含空格的场景名会切错（场景 id 与结果文件路径错位）
+            if (scenario.name.any { it.isWhitespace() }) {
+                throw GradleException(
+                    "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」名字含空白字符；" +
+                        "rearm 命令在首个空白处切分参数，含空格的场景名会把场景 id 与结果文件路径切错。请改用无空白的场景名。",
+                )
+            }
+            // V2：成员必须是直连单后端形态（via == null、backendRefs 为空、stressSpec == null）——
+            //     最小链路只做单后端直连；经代理 / 集群 / 压测各有独立编排，混入批量语义未定义
+            if (scenario.via != null || scenario.backendRefs.isNotEmpty() || scenario.stressSpec != null) {
+                throw GradleException(
+                    "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」不是直连单后端形态" +
+                        "（via=${scenario.via}、backends=${scenario.backendRefs}、stress=${scenario.stressSpec != null}）；" +
+                        "常驻批量 v1 只支持直连单后端场景，经代理 / 集群 / 压测场景的批量语义未定义。",
+                )
+            }
+            // V4：每个成员至少声明一个 bot——rearm 只能由 bot 发；无 bot 场景在批量里无法推进
+            //     （驱动 / 触发都依赖 bot）。无 bot 批量支持是后续项
+            if (scenario.botSpecs.isEmpty()) {
+                throw GradleException(
+                    "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」没有声明任何 bot；" +
+                        "rearm 只能由 bot 发出，无 bot 场景在批量里无法推进。请为该场景声明至少一个 bot。",
+                )
+            }
+            // V7：v1 拒绝成员含 driverSpecs——driver 逐场景生命周期接入批量未设计，先配置期拦下不静默
+            if (scenario.driverSpecs.isNotEmpty()) {
+                throw GradleException(
+                    "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」声明了 driver；" +
+                        "driver 逐场景生命周期接入批量未设计（后续项），v1 不支持。请去掉该场景的 driver 声明或移出批量。",
+                )
+            }
+            // V8：成员的 readyScenario 钩子声明拒绝——批量没有「全部节点就绪」时刻的每场景版本；
+            //     before/after 照常用（批量级）
+            if (scenario.readyHooks.isNotEmpty()) {
+                throw GradleException(
+                    "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」声明了 readyScenario 钩子；" +
+                        "常驻批量没有「全部节点就绪」这一每场景时刻（批量级就绪可后续加）。请改用 beforeScenario / afterScenario。",
+                )
+            }
+            // V9：成员场景的 bot.action（若显式声明）必须等于场景名——批量模式下消费方驱动里等 READY
+            //     用的是 rearm 后的 scenarioId（= 场景名），若 action 与场景名不同，READY 匹配会错位
+            scenario.botSpecs.forEach { bot ->
+                val action = bot.action
+                if (action != null && action != scenario.name) {
+                    throw GradleException(
+                        "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」的 bot 显式声明了" +
+                            "action「$action」（≠ 场景名）；批量模式下 READY  handshake 用的是场景名，action 错位会让 bot 等不到就绪信号。" +
+                            "v1 硬约束 action 须等于场景名（后续可放宽为显式映射）。",
+                    )
+                }
+            }
+        }
+        // V10：后端版本须支持 bot（批量必有 bot，无 bot 的批量没有意义）——
+        //      launchBots 在版本过低时只告警跳过，批量则会全部超时；配置期直接报错不放到执行期
+        val backend = members.map { resolveScenarioBackend(topology, it) }.distinct().singleOrNull()
+        if (backend != null && !MinecraftVersionGroup.isBotSupported(backend.version)) {
+            throw GradleException(
+                "mcTestkit 常驻批量「${batch.name}」的后端 ${backend.name} 版本 ${backend.version} 不支持 bot E2E；" +
+                    "常驻批量必有 bot（rearm 只能由 bot 发），版本过低会让全部场景超时。请选用 1.8 及以上版本。",
+            )
+        }
+        return members
     }
 
     /** 后台起一个集群后端（不等自停，pid 落结果目录供收尾）；同 SCENARIO / RESULT_FILE 交接 env。 */
@@ -2884,6 +3135,283 @@ object McTestkitTasks {
     }
 
     /**
+     * 常驻批量任务体：起服一次 → 逐场景循环{清结果→起 bot→等结果→收集→停 bot→清场} → 停服一次。
+     *
+     * 与 [runBackendForeground] 的本质区别：结果文件出现**不再**意味着「可以杀服」，只意味着
+     * 「这一场景判定完」；进程树收尾延迟到全部成员跑完（或中止）后统一执行一次。
+     * [runBackendForeground] 是单场景模型，逐字节保留——批量是它之外的独立方法（加法非破坏）。
+     *
+     * 收尾结构的两个刻意决策：
+     * 1. `stopProcessTreeQuietly` 在内层 finally——即使中途某场景超时抛出，服务端也被统一收掉。
+     *    批量里杀服的唯一时机是循环结束 / 中止，与单场景车道「结果出现即杀」的时机不同。
+     * 2. `checkRunHealthy()` 放在进程收尾之后、after 钩子之前（与集群路径同位置同理由）：
+     *    输出越限判本次执行不可信，即使结果文件全 PASS。
+     */
+    private fun runBatchForever(
+        ctx: TaskExecutionContext,
+        batch: top.wcpe.mc.testkit.dsl.BatchSpec,
+        members: List<ScenarioSpec>,
+        backend: ResolvedBackend,
+        mavenSources: MavenCoordinateSources,
+        beforeHooksUnion: List<ScenarioHook>,
+        afterHooksUnion: List<ScenarioHook>,
+        batchHookCtx: HookContext,
+    ) {
+        val layout = ctx.layout
+        val runDir = layout.backendRunDir(backend.name)
+        val allBotKeys = members.flatMap { BotProcessPlanner.expand(it.name, it.botSpecs).map { p -> p.key } }
+        // ops.json 与 CMD_SENDERS 都是起服期一次性注入的静态名单，必须覆盖逐场景轮换的全部 bot 身份
+        val opNamesUnion = members.flatMap { BotProcessPlanner.opUsernames(it.name, it.botSpecs) }.distinct()
+        val sendersUnion = members.flatMap { BotProcessPlanner.commandSenders(it.name, it.botSpecs) }.distinct()
+        val currentBots = mutableListOf<BotProcessHandle>()
+        // 场景名 → 失败/缺席原因（聚合判定用）；LinkedHashMap 保持发现顺序，末尾报错按执行序列出
+        val failures = LinkedHashMap<String, String>()
+        var backendProcess: Process? = null
+        try {
+            // 开跑前健康检查放进 try 块开头（同集群路径注释：前置钩子起的资源泄漏防护——
+            // 若此刻因监管判失败而抛出，外层 finally 的 after 钩子仍能收尾那些依赖）
+            ctx.checkRunHealthy()
+            val runtime = preflightRuntimeForTask(ctx, listOf(backend), mavenSources = mavenSources)
+            layout.resultsDir.mkdirs()
+            requirePortsAvailable(
+                listOf(PortTarget(backend.port, "常驻批量后端 ${backend.name}")),
+                stopTaskName = McTestkitTaskNames.stopBatch(batch.name),
+            )
+            // ① prepare 一次（不动既有 prepareE2e<Key> 任务；批量体内的 prepare 与集群同型）
+            prepareRunDirectory(ctx, backend, runDir, runtime.backends.getValue(backend.name), opNames = opNamesUnion)
+            // ② 批量级 before 钩子（一次，配对语义见 registerBatchTask 的钩子注释）
+            runBeforeHooks(ctx, beforeHooksUnion, batchHookCtx)
+            // ③ 起服一次：env 下发 PERSISTENT_BATCH + 首场景交接 + 命令通道双闸（senders 并集）
+            val first = members.first()
+            backendProcess = startBatchBackendOnce(ctx, backend, runDir, first, mavenSources, sendersUnion)
+            val tracker = trackerOf(backendProcess)
+            val pidFile = layout.clusterBackendPidFile(backend.name)
+            // 场间清场钩子的进程监管寿命（逐迭代新建 HookContext 时传入）：批量级，覆盖逐场景等待 + 沉降总和
+            val hookLifetimeMs = batchLifetimeMs(batch, members)
+            try {
+                // ④ 确定性就绪门（与集群同款 awaitPortOpen；守进程等，早夭即报）
+                awaitPortOpen(ctx, backend.port, "常驻批量后端 ${backend.name}", process = backendProcess)
+                // ⑤ 逐场景循环
+                members.forEachIndexed { index, scenario ->
+                    if (failures.isNotEmpty() && !batch.continueOnFail) {
+                        ctx.warn("常驻批量「${batch.name}」因 continueOnFail=false 中止，跳过剩余 ${members.size - index} 个场景")
+                        return@forEachIndexed
+                    }
+                    runBatchOneScenario(ctx, batch, scenario, backend, index == 0, tracker, failures, currentBots, hookLifetimeMs)
+                }
+            } finally {
+                // ⑥ 停服一次（批量结束 / 中止的统一收尾点；runBackendForeground 里「结果出现即杀」的逻辑不进这里）
+                try {
+                    currentBots.forEach { destroyBotQuietly(ctx, it) }
+                    stopOwnedBots(ctx, allBotKeys)
+                    stopProcessTreeQuietly(ctx, tracker, pidFile)
+                    ctx.checkRunHealthy()
+                } finally {
+                    // ⑦ 批量级 after 钩子配对执行（必执行，同集群路径注释——进程收尾 / 健康判定
+                    //    抛异常也不跳过外部依赖收尾）
+                    runAfterHooks(ctx, afterHooksUnion, batchHookCtx)
+                }
+            }
+        } finally {
+            // backendProcess 句柄路径的兜底（startBatchBackendOnce 抛在中途时的防泄漏双保险；
+            // 正常路径已被内层 finally 收尾，此处是幂等 no-op）
+            backendProcess?.let { runCatching { destroyProcessTreeQuietly(ctx, it) } }
+        }
+        // ⑧ 汇总判定（收尾之后）：任一成员失败 / 缺席即任务失败，报全部明细。
+        //    一条报错列全部明细——批量场景多，逐个任务失败会让用户重跑 N 次才看全。
+        if (failures.isNotEmpty()) {
+            val detail = failures.entries.joinToString("\n") { (name, why) -> "  - $name：$why" }
+            throw GradleException("常驻批量「${batch.name}」${failures.size}/${members.size} 个场景未通过：\n$detail")
+        }
+        ctx.info("常驻批量「${batch.name}」全部 ${members.size} 个场景通过（一次起停）")
+    }
+
+    /**
+     * 后台起常驻批量后端（一次）：下发 PERSISTENT_BATCH + 首场景 SCENARIO/RESULT_FILE + 命令通道双闸。
+     *
+     * 为什么不复用 [startBackendBackground]：它把 scenario/resultFile 作为必传参数且不注入
+     * PERSISTENT_BATCH，给它加参数会牵动集群调用点——加法原则下新方法更干净；两者主体高度相似
+     * 是有意的（对照可读）。
+     */
+    private fun startBatchBackendOnce(
+        ctx: TaskExecutionContext,
+        backend: ResolvedBackend,
+        runDir: File,
+        firstScenario: ScenarioSpec,
+        sources: MavenCoordinateSources,
+        commandSenders: List<String>,
+    ): Process {
+        val layout = ctx.layout
+        val jar = resolveBackendJar(ctx, backend, sources)
+        val firstResultFile = File(layout.resultsDir, McTestkitResultFile.fileName(firstScenario.name))
+        val process = ServerLauncher.launch(
+            jar = jar,
+            runDirectory = runDir,
+            key = backend.name,
+            jvmArgs = backendJvmArgs(ctx, backend),
+            serverArgs = backendServerArgs(backend.version),
+            environment = mergeNodeEnvironment(
+                backend.environment,
+                mapOf(
+                    McTestkitEnv.SCENARIO to firstScenario.name,
+                    McTestkitEnv.RESULT_FILE to firstResultFile.absolutePath,
+                    McTestkitEnv.BACKEND_NAME to backend.name,
+                    McTestkitEnv.PERSISTENT_BATCH to "true",
+                ) + ctx.commandChannelEnv(commandSenders),
+            ),
+            javaPath = resolveBackendJava(ctx, backend),
+            logger = { ctx.info(it) },
+        )
+        recordProcessedPid(ctx, layout.clusterBackendPidFile(backend.name), "$LEDGER_KEY_BACKEND/${backend.name}", process, backend.port)
+        // 启动即建真 JVM 追踪（包装还活着时快照子孙），供就绪门 / 收尾穿透包装层判活与收尾
+        trackServerProcess(process, backend.name)
+        ctx.info("已启动常驻批量后端 ${backend.name} pid=${process.pid()} 端口=${backend.port}（首场景=${firstScenario.name}，桩常驻不关服）")
+        return process
+    }
+
+    /**
+     * 常驻批量循环的单场景迭代：清旧结果 → 起 bot → 等结果 → 收集判定（不抛）→ 停 bot → 场间清场。
+     *
+     * 判定结论写进 [failures]（PASS 不写），**绝不抛出**——中止语义由调用方按 continueOnFail 裁决。
+     * 唯一例外是「结果文件超时缺席」：迟写污染风险下立即抛出中止整批（见 [awaitBatchScenarioResult]）。
+     *
+     * [isFirst] 只控制「不需要 rearm 沉降窗口」：首场景前没有「上一场景 finish 后的复位在途」，
+     * 无需等沉降；首场景与后续场景在 bot 侧完全同构（统一走 rearm，重指到相同值是幂等 no-op）。
+     */
+    private fun runBatchOneScenario(
+        ctx: TaskExecutionContext,
+        batch: top.wcpe.mc.testkit.dsl.BatchSpec,
+        scenario: ScenarioSpec,
+        backend: ResolvedBackend,
+        isFirst: Boolean,
+        tracker: ServerProcessTracker,
+        failures: LinkedHashMap<String, String>,
+        currentBots: MutableList<BotProcessHandle>,
+        batchLifetimeMs: Long,
+    ) {
+        val layout = ctx.layout
+        val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
+        // a. 清旧结果（删不掉即抛，同 deleteStaleResult 严格口径——防旧文件被当本轮结果）
+        clearPreviousScenarioResult(layout.resultsDir, scenario.name)
+        val iterBots = mutableListOf<BotProcessHandle>()
+        try {
+            // b. rearm 沉降窗口（首场景不需要——桩启动即该场景，无复位竞态）。
+            //    【加固】落地（rearm 内联复位）后该窗口退化为纯保险丝（保留默认无害，可配 0）。
+            if (!isFirst && batch.rearmSettleSeconds > 0) {
+                Thread.sleep(batch.rearmSettleSeconds * 1000L)
+            }
+            // c. 起该场景全部 bot（重起进程即「跨场景重连」的最简落地；kernel 单次门不再是障碍——
+            //    每一迭代都是全新 node 进程 + 全新玩家会话，bot 侧状态污染天然为零）。
+            //    复用 launchScenarioBots，用其既有 sharedExtraEnv 参数注入批量三件套。
+            iterBots += launchScenarioBots(
+                ctx,
+                scenario,
+                backendVersion = backend.version,
+                // 直连：bot 打后端端口（与直连车道一致）
+                backendPort = backend.port,
+                // 直连不固定协议版本（与直连车道一致）
+                protocolVersion = null,
+                sharedExtraEnv = mapOf(
+                    McTestkitEnv.BATCH_SCENARIO to scenario.name,
+                    McTestkitEnv.BATCH_RESULT_FILE to resultFile.absolutePath,
+                    McTestkitEnv.BATCH_MODE to "true",
+                ),
+            )
+            currentBots += iterBots
+            // d. 等结果文件（守活 + 超时）；轮询口径照抄 runBackendForeground
+            awaitBatchScenarioResult(ctx, resultFile, scenario, tracker)
+            // e. 读取判定：PASS 收集成功日志；FAIL 记入 failures 不抛出（聚合语义）
+            readBatchScenarioVerdict(ctx, scenario, failures)
+        } finally {
+            // f. 停该场景 bot（句柄精确停 + 按 key 双保险，同直连口径）
+            iterBots.forEach { destroyBotQuietly(ctx, it) }
+            currentBots.removeAll(iterBots)
+            stopScenarioBots(ctx, scenario)
+            // g. 场间清场钩子（隔离接缝）：在 bot 收净后、下一场景前执行；抛异常中止整批
+            runBetweenHooks(ctx, batch, scenario, backend, batchLifetimeMs)
+        }
+    }
+
+    /**
+     * 轮询等某成员场景的结果文件写出（常驻批量循环内）。
+     *
+     * 与单场景车道的本质区别：服务端常驻，等待期间进程树死亡 = 桩 / 服务端崩溃（批量地基崩塌），
+     * 必须立即中止整批；而单场景车道里「结果出现前进程退出」还可能是桩正常自停。
+     *
+     * 超时缺席必须中止整批而不是跳过：上一场景迟到的判定写**可能落在已被 rearm 的新结果文件上**
+     * （污染后续场景结论），继续跑会得到不可信结果——宁可中止（用可用性换正确性，风险 R2）。
+     */
+    private fun awaitBatchScenarioResult(
+        ctx: TaskExecutionContext,
+        resultFile: File,
+        scenario: ScenarioSpec,
+        tracker: ServerProcessTracker,
+    ) {
+        ctx.info("常驻批量：等待场景 ${scenario.name} 的结果文件（上限 ${scenario.resultTimeoutSeconds}s）…")
+        val deadlineMs = System.currentTimeMillis() + scenario.resultTimeoutSeconds * 1000L
+        while (!resultFile.exists() && System.currentTimeMillis() < deadlineMs) {
+            if (!tracker.isServerAlive()) {
+                throw GradleException(
+                    "常驻批量后端在等待场景 ${scenario.name} 结果期间死亡" +
+                        "（桩常驻复用地基崩塌：服务端进程退出，后续场景无从判定）；将收尾全部进程。",
+                )
+            }
+            Thread.sleep(2000)
+        }
+        if (!resultFile.exists()) {
+            throw GradleException(
+                "常驻批量场景 ${scenario.name} 在 ${scenario.resultTimeoutSeconds}s 内未写出结果文件" +
+                    "（bot 未连上 / rearm 未生效 / 桩未判定）；中止整批以防迟写污染后续场景。",
+            )
+        }
+    }
+
+    /**
+     * 读取某成员场景的判定并收集进 [failures]（不抛，聚合语义）。
+     *
+     * 用 [ResultReader.readLenient] 而非 [ResultReader.read]：批量要逐成员收集判定、末尾聚合报错，
+     * 而不是首个 FAIL 就抛出。PASS 收集成功日志；FAIL / 缺席记入 failures，由 runBatchForever 末尾统一抛出。
+     */
+    private fun readBatchScenarioVerdict(ctx: TaskExecutionContext, scenario: ScenarioSpec, failures: LinkedHashMap<String, String>) {
+        ctx.checkRunHealthy()
+        val result = ResultReader.readLenient(ctx.layout.resultsDir, scenario.name)
+        if (result.isPass) {
+            ctx.info("常驻批量场景 ${scenario.name} PASS：${result.message}")
+        } else {
+            failures[scenario.name] = "status=${result.status.ifBlank { "<缺席>" }} ${result.message}".trim()
+            ctx.warn("常驻批量场景 ${scenario.name} 未通过：${failures[scenario.name]}")
+        }
+    }
+
+    /**
+     * 执行常驻批量的场间清场钩子（隔离接缝）。
+     *
+     * 与 before/after 的失败语义不同：清场失败必须**中止整批**——在脏状态上继续跑后续场景得到的
+     * 结论不可信（与超时缺席的中止理由同源）。因此这里不用 runAfterHooks 的「记 warn 继续」口径，
+     * 而是让异常直接向上抛（runBatchOneScenario 的 finally 里调用，异常会中止整个批量循环）。
+     *
+     * HookContext 逐场景构造：scenarioName 是刚跑完的成员名而非批量名——钩子要知道自己在清哪一场的场，
+     * 且 hook 日志 / pid 文件按场景名区分（`hook-<scenario>.log` 各场景独立，不互相覆盖）。
+     * hookContext 每次迭代新建（它是廉价纯数据对象），不承担跨迭代状态。
+     *
+     * 注意：最后一迭代后也执行一次（统一执行更简单，消费方清场通常幂等；对「批量结束后服务端状态」
+     * 也有意义，例如想保留干净现场给下一轮）。
+     */
+    private fun runBetweenHooks(
+        ctx: TaskExecutionContext,
+        batch: top.wcpe.mc.testkit.dsl.BatchSpec,
+        scenario: ScenarioSpec,
+        backend: ResolvedBackend,
+        batchLifetimeMs: Long,
+    ) {
+        if (batch.betweenHooks.isEmpty()) return
+        val iterCtx = hookContext(ctx, scenario.name, listOf(backend.name), null, batchLifetimeMs)
+        iterCtx.attachOutputBudget(ctx.outputBudget())
+        ctx.info("常驻批量：执行场间清场钩子（${batch.betweenHooks.size} 条，场景 ${scenario.name} 后）")
+        batch.betweenHooks.forEach { it.run(iterCtx) }
+    }
+
+    /**
      * 只做单代理运行目录的 stage（清旧目录、铺框架配置、备平台模块），不起进程——
      * 返回代理实际使用版本。与集群 [stageClusterProxyRuntime] 同构：经代理任务把它与进程起动拆开，
      * 以便在「目录已铺好、进程未起」的窗口跑场景前钩子（钩子写入的接入配置 / 外部插件 jar
@@ -3003,6 +3531,23 @@ object McTestkitTasks {
         val capSeconds = TimeUnit.MILLISECONDS.toSeconds(RunOutputSupervisor.MAX_LIFETIME_MS)
         val seconds = scenario.resultTimeoutSeconds.coerceAtMost(capSeconds) +
             (scenario.stressSpec?.durationSeconds ?: 0L).coerceIn(0L, capSeconds) +
+            PROCESS_LIFETIME_SLACK_SECONDS
+        return TimeUnit.SECONDS.toMillis(seconds.coerceAtMost(capSeconds))
+    }
+
+    /**
+     * 常驻批量的钩子进程监管寿命上限（毫秒）：Σ每成员 resultTimeout + 每成员 rearmSettle + 宽限。
+     *
+     * 批量比单场景活得久（一次起停连续判定 N 个场景），直接复用单场景的 lifetime 会被监管误判
+     * TIMEOUT——监管期限只是兜底，必须覆盖「逐场景等待 + 场间沉降」的总和再留宽限。
+     * 封顶 [RunOutputSupervisor.MAX_LIFETIME_MS]（与 [scenarioProcessLifetimeMs] 同口径）。
+     *
+     * 注意：本值只喂给**钩子**进程监管；逐场景的 bot 只活在自己那一迭代里，仍用成员自己的
+     * [scenarioProcessLifetimeMs]（场景粒度寿命正确，不需要批量级寿命）。
+     */
+    internal fun batchLifetimeMs(batch: top.wcpe.mc.testkit.dsl.BatchSpec, members: List<ScenarioSpec>): Long {
+        val capSeconds = TimeUnit.MILLISECONDS.toSeconds(RunOutputSupervisor.MAX_LIFETIME_MS)
+        val seconds = members.sumOf { it.resultTimeoutSeconds + batch.rearmSettleSeconds } +
             PROCESS_LIFETIME_SLACK_SECONDS
         return TimeUnit.SECONDS.toMillis(seconds.coerceAtMost(capSeconds))
     }

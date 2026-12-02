@@ -55,6 +55,30 @@ object ResultReader {
     }
 
     /**
+     * 读取结果文件并返回**原始判定（不抛）**，供常驻批量聚合各成员成败。
+     *
+     * 与 [read] 的区别只在「不抛」：批量要逐成员收集判定、末尾聚合报错，而不是首个 FAIL 就抛出——
+     * 首个 FAIL 就中止会把批量退化成串行单场景，丢掉「多场景一览」的核心价值。文件缺失返回
+     * `status=""` 的 [ScenarioResult]（调用方按缺席处理）；其余（UTF-8 严格解码失败降级、message 提取）
+     * 与 [read] 同口径。仍是纯函数，便于穷举单测。
+     *
+     * @param resultsDir 结果文件所在目录。
+     * @param scenario 场景名（决定文件名 `<scenario>.properties`）。
+     * @return 原始判定（`status` / `message` 原样；文件缺失时 `status=""`、message 说明缺席）。
+     */
+    fun readLenient(resultsDir: File, scenario: String): ScenarioResult {
+        val resultFile = File(resultsDir, McTestkitResultFile.fileName(scenario))
+        if (!resultFile.exists()) {
+            return ScenarioResult(status = "", message = "结果文件缺席")
+        }
+        val properties = loadProperties(resultFile, scenario)
+        return ScenarioResult(
+            status = properties.getProperty(McTestkitResultFile.STATUS_KEY).orEmpty(),
+            message = properties.getProperty(McTestkitResultFile.MESSAGE_KEY).orEmpty(),
+        )
+    }
+
+    /**
      * 读结果文件，UTF-8 解码。
      *
      * 用 UTF-8 Reader 加载：`Properties.load(InputStream)` 按 ISO-8859-1 解码会把中文 message 弄乱，

@@ -15,9 +15,9 @@ plugins {
 }
 
 group = "top.wcpe.mc"
-// 0.3.0：新增 McTestkitRecorder（录屏 / 截图证据，可选降级）与
-// McTestkitEnv 的 RECORD / RECORD_DIR 契约常量。属于**新增能力**，按语义化版本升 minor。
-version = "0.4.0"
+// 0.5.0：常驻批量复用桩地基——判定后复位不关服（finish 分流）、结果文件运行期重指
+// （rearmScenario）、onScenarioRearmed per-scenario bootstrap 接缝。属于**新增能力**，按语义化版本升 minor。
+version = "0.5.0"
 
 repositories {
     mavenCentral()

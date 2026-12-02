@@ -357,7 +357,8 @@ class RunOutputGuardTest {
             }
             assertTrue(
                 b.supervisor.admittedTotalOf(root) > 4,
-                "必须先确认监管已观察到超过旧上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），负向用例才算真正触发回归条件",
+                "必须先确认监管已观察到超过旧上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），负向用例才算真正触发回归条件" +
+                    "［诊断：${b.supervisor.diagnosticOf(root)}］",
             )
             // 回归条件确曾触发后，再给一两个扫描周期让潜在误判浮现，断言仍不判 descendant-count。
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
@@ -418,7 +419,8 @@ class RunOutputGuardTest {
             }
             assertTrue(
                 b.supervisor.admittedTotalOf(root) > 4,
-                "必须先确认监管在边界高周转下累计观察到超过上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），才算真正踩到边界回归条件",
+                "必须先确认监管在边界高周转下累计观察到超过上限的不同子孙（累计=${b.supervisor.admittedTotalOf(root)}），才算真正踩到边界回归条件" +
+                    "［诊断：${b.supervisor.diagnosticOf(root)}］",
             )
             // 回归条件确曾触发后再给几个扫描周期，断言仍不判 descendant-count。
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)

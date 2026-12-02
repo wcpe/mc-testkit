@@ -183,6 +183,17 @@ internal class RunOutputSupervisor(
     fun admittedTotalOf(process: Process): Int =
         children.firstOrNull { it.process === process }?.admittedTotal ?: 0
 
+    /**
+     * 测试诊断探针：当前观察树的尺寸与快照对照，用于排查平台相关的计数异常。
+     * 返回每个登记进程的「观察树尺寸 / 累计准入 / 树内句柄仍存活数」。生产逻辑不读。
+     */
+    @Synchronized
+    fun diagnosticOf(process: Process): String {
+        val c = children.firstOrNull { it.process === process } ?: return "未登记"
+        val aliveInTree = c.tree.count { it.isAlive }
+        return "tree=${c.tree.size} admitted=${c.admittedTotal} aliveInTree=$aliveInTree"
+    }
+
     /** 本 JVM 当前全部子孙进程；一次调用只扫一遍进程表。 */
     private fun scan(): List<ProcessHandle> = ProcessHandle.current().descendants().use { it.toList() }
 
@@ -193,11 +204,14 @@ internal class RunOutputSupervisor(
         if (roots.isEmpty()) return
         val byPid = HashMap<Long, ProcessHandle>(snapshot.size * 2)
         snapshot.forEach { byPid[it.pid()] = it }
+        // 快照本身就是「当前谁活着」的权威名单：判死不依赖 isAlive 的平台语义，
+        // 以「句柄是否在快照中」为准（详见 pruneTree 注释）。
+        val aliveSet = snapshot.toHashSet()
         // 先剔除观察树里确认已死的子孙，使 [MAX_DESCENDANTS] 溢出口径反映「当前存活多少」而非「累计过多少」
         // （见 Child.tree 注解）。即便本次 snapshot 为空也要剔——那恰恰说明此刻没有存活子孙、死条目该清掉。
-        children.forEach { if (!it.retired) pruneTree(it) }
+        children.forEach { if (!it.retired) pruneTree(it, aliveSet) }
         if (snapshot.isEmpty()) return
-        parents.keys.retainAll(snapshot.toHashSet())
+        parents.keys.retainAll(aliveSet)
         val owners = HashMap<Long, Child?>()
         var overflow = false
         snapshot.forEach { ph ->
@@ -211,7 +225,7 @@ internal class RunOutputSupervisor(
             if (!ph.isAlive) return@forEach
             if (c.tree.size < maxDescendants) {
                 if (c.tree.add(ph)) c.admittedTotal++
-            } else if (!tryAdmitOrOverflow(c, ph)) {
+            } else if (!tryAdmitOrOverflow(c, ph, aliveSet)) {
                 overflow = true
             }
         }
@@ -226,8 +240,8 @@ internal class RunOutputSupervisor(
      * 且 [ph] 此刻仍是与之不同的**新**存活进程，才是真的第 max+1 个并发存活子孙（返回 false）。恰好顶在上限、
      * 有进程在剔除后正常退出的情形，复核后腾出名额被准入，不误报。
      */
-    private fun tryAdmitOrOverflow(c: Child, ph: ProcessHandle): Boolean {
-        pruneTree(c)
+    private fun tryAdmitOrOverflow(c: Child, ph: ProcessHandle, aliveSet: Set<ProcessHandle>): Boolean {
+        pruneTree(c, aliveSet)
         if (!ph.isAlive) return true
         if (c.tree.size < maxDescendants) {
             if (c.tree.add(ph)) c.admittedTotal++
@@ -239,14 +253,16 @@ internal class RunOutputSupervisor(
     /**
      * 把 [c] 观察树里**确认已死**的子孙条目剔除，使 [MAX_DESCENDANTS] 溢出口径反映当前存活数而非累计值。
      *
-     * 判死的句柄对收尾与计数都毫无价值——进程已退出，`destroy` 是无操作，留存只会把口径拖回累计制。
-     * 即便 pid 随后被系统复用也不必靠它兜底：[refresh] 每轮都用全机快照重新观察，复用了该 pid 的**新**存活子孙
-     * 会以绑着新启动时刻的句柄重新登记进来（`isAlive` / `destroy` 核对的是新进程本身，pid 复用防护不被破坏），
-     * 而判死的旧句柄杀不到新占用者、留着只会占名额并漏算真实存活数，故一律剔除。
+     * 判死标准是**快照比对**而非 `ProcessHandle.isAlive`：快照（`current().descendants()`）就是
+     * 「此刻哪些子孙活着」的权威名单，句柄不在其中即已退出。这避开了一个平台缺陷——Windows 的进程对象
+     * 按引用计数存活，进程退出后只要还有打开句柄，对象就不销毁，`isAlive` 对已退出进程可能仍返回 true，
+     * 死条目因此永远占着名额（实测 Windows 上 fork 密集用例的累计观察数恒等于上限，正是死条目占满的表现）。
+     * `ProcessHandle.equals` 同时核对 pid 与启动时刻，故 pid 被复用的旧句柄不会与快照里的新进程混淆：
+     * 旧句柄不在快照中即被剔除，复用 pid 的新进程以新句柄正常登记。
      */
-    private fun pruneTree(c: Child) {
+    private fun pruneTree(c: Child, aliveSet: Set<ProcessHandle>) {
         if (c.tree.isEmpty()) return
-        c.tree.removeIf { handle -> !handle.isAlive }
+        c.tree.removeIf { handle -> handle !in aliveSet }
     }
 
     private fun ownerOf(

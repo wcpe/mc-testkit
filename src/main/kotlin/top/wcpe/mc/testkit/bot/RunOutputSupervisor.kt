@@ -192,7 +192,8 @@ internal class RunOutputSupervisor(
         val c = children.firstOrNull { it.process === process } ?: return "未登记"
         val aliveInTree = c.tree.count { it.isAlive }
         return "tree=${c.tree.size} admitted=${c.admittedTotal} aliveInTree=$aliveInTree" +
-            " retired=${c.retired} rootAlive=${c.process.isAlive} pumpDone=${c.handle.pump.isFinished()}"
+            " retired=${c.retired} rootAlive=${c.process.isAlive} pumpDone=${c.handle.pump.isFinished()}" +
+            " failure=${budget.failureReason() ?: "无"} stopping=${c.stopping}"
     }
 
     /** 本 JVM 当前全部子孙进程；一次调用只扫一遍进程表。 */

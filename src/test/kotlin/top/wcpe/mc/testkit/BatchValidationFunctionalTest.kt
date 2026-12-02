@@ -314,6 +314,7 @@ class BatchValidationFunctionalTest {
         // dry-run 按调度顺序逐行列出 ":任务名 状态"：e2eA 一键入口应出现在 e2eBatchSuite 之前。
         val output = runner("e2eA", "e2eBatchSuite", "--dry-run", "--stacktrace").build().output
         // 取任务名出现的首个行号：行首 ":e2eA"（后跟空白）才算，避免子串误配。
+
         fun lineIndexOf(task: String): Int =
             output.lineSequence().indexOfFirst { it.trimStart().startsWith("$task ") || it.trimStart() == task }
         val scenarioIndex = lineIndexOf(":e2eA")

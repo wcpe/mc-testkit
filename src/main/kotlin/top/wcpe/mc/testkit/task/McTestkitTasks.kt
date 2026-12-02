@@ -3307,8 +3307,10 @@ object McTestkitTasks {
                 ctx,
                 scenario,
                 backendVersion = backend.version,
-                backendPort = backend.port, // 直连：bot 打后端端口（与直连车道一致）
-                protocolVersion = null, // 直连不固定协议版本（与直连车道一致）
+                // 直连：bot 打后端端口（与直连车道一致）
+                backendPort = backend.port,
+                // 直连不固定协议版本（与直连车道一致）
+                protocolVersion = null,
                 sharedExtraEnv = mapOf(
                     McTestkitEnv.BATCH_SCENARIO to scenario.name,
                     McTestkitEnv.BATCH_RESULT_FILE to resultFile.absolutePath,

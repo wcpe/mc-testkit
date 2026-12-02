@@ -610,6 +610,29 @@ internal fun fixtureClasspath(): String =
             .let { File(it).absolutePath }
 
 object GuardChild {
+    /**
+     * 等待 [batch] 里的进程**真正从系统进程表消失**（而不只是 Java 侧 waitFor 返回）。
+     *
+     * `Process.waitFor` 只保证进程已终止；OS 侧的进程对象清理可能滞后（Windows 尤甚），
+     * 这段时间里它仍会被 `ProcessHandle.current().descendants()` 枚举到、isAlive 也可能仍为 true。
+     * 对 fork 密集的 fixture 来说这意味着两批的死进程会短暂同时占住观察树名额，
+     * 使「并发存活恒定远低于上限」的前提在监管侧不成立、进而误判溢出。
+     *
+     * 判定沿用 `descendants()` 快照口径：进程不再出现在本进程的后代集合里，即视为已消失。
+     * 超时即放弃等待（继续跑，不把 fixture 判死），避免在异常机器上无限等待。
+     */
+    private fun awaitProcessesGone(batch: List<Process>, timeoutMs: Long = 10000) {
+        if (batch.isEmpty()) return
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            val present = ProcessHandle.current().descendants().use { stream ->
+                stream.anyMatch { handle -> batch.any { it.pid() == handle.pid() } }
+            }
+            if (!present) return
+            Thread.sleep(50)
+        }
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
         when (args[0]) {
@@ -694,6 +717,12 @@ object GuardChild {
                     }
                     forked += batch.size
                     batch.forEach { it.waitFor() }
+                    // 等这一批真正从系统进程表消失再起下一批：waitFor 只代表 Java 侧进程对象结束，
+                    // OS 侧（尤其 Windows）进程对象的清理可能滞后，此时它仍会出现在 descendants()
+                    // 快照里、isAlive 也可能仍为 true。若不等就起下一批，两批的死进程会同时占住
+                    // 观察树名额，第 max+1 个候选被判溢出——而该用例的前提恰是「并发存活恒为 2、
+                    // 远低于上限」，误报会直接让 budget 判失败并停掉全部进程（含本根进程）。
+                    awaitProcessesGone(batch)
                 }
                 // 全部 fork 完后继续长寿命驻留，期间不再新增子孙（观察溢出口径是否回落/收敛）。
                 Thread.sleep(60000)

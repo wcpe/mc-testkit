@@ -119,6 +119,22 @@ class RunOutputGuardTest {
         }
     }
 
+    /**
+     * 等 [root] 及其后代真正退出，最多 [timeoutMs]。
+     *
+     * `destroyForcibly` 是异步的：它只发出终止请求就返回。进程在真正退出前仍持有继承来的 stdout
+     * 文件句柄，而 JUnit 会在用例结束后删除 `@TempDir` —— Windows 上这会撞文件锁，报
+     * 「Failed to delete temp directory ... <log 文件>」，把一次成功的断言变成失败。
+     * 故收尾后显式等进程消失再返回；超时即放弃（用例结论已由断言决定，不因清场不彻底翻红）。
+     */
+    private fun awaitRootGone(root: Process, timeoutMs: Long = 15000) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
+            if (!root.isAlive && root.toHandle().descendants().noneMatch { it.isAlive }) return
+            Thread.sleep(50)
+        }
+    }
+
     private fun waitDone(h: BotProcessHandle) {
         assertTrue(h.process.waitFor(6, TimeUnit.SECONDS), "子进程必须在外部期限内退出")
         assertTrue(h.awaitPump(4), "泵必须在外部期限内结束")
@@ -454,6 +470,10 @@ class RunOutputGuardTest {
             // 收尾阶段吞掉它是安全的：目标只是尽力不留孤儿，不是判定条件。
             destroyDescendantsQuietly(root)
             if (root.isAlive) root.destroyForcibly()
+            // 强杀是异步的：进程未真正退出前仍握着 stdout 继承来的文件句柄，
+            // JUnit 随后删临时目录会撞上 Windows 文件锁而报「Failed to delete temp directory」。
+            // 故等它们真的消失再返回（超时即放弃，不把用例判红）。
+            awaitRootGone(root)
         }
     }
 

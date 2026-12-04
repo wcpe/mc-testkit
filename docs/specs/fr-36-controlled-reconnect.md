@@ -40,7 +40,7 @@
 
 **实现要点**
 
-1. 配置解析：`reconnectDelayMs` 经 `envInt` + `sanitizeReconnectDelayMs`（`envInt` 只接受整串十进制整数，避免 `30s` 被 `parseInt` 误读成 30；纯函数再由「整数且在 `[0, 2^31-1]`」校验，否则回落缺省 3000）。超上限若不拦，Node 会把定时器静默改按 1ms 排程（重连提前、离场窗口失效）。
+1. 配置解析：`reconnectDelayMs` 经 `envStrictInt` + `sanitizeReconnectDelayMs`（`envStrictInt` 只接受整串十进制整数，避免 `30s` 被 `parseInt` 误读成 30；纯函数再由「整数且在 `[0, 2^31-1]`」校验，否则回落缺省 3000）。超上限若不拦，Node 会把定时器静默改按 1ms 排程（重连提前、离场窗口失效）。
 2. 逐次覆盖：`reconnectOnDisconnect({ delayMs })` 的取值同样过 `sanitizeReconnectDelayMs`，非法视为未指定（回落 env）；覆盖值在 `end` 事件被消费后复位，保证「仅下一次重连生效」。
 3. **重试预算**（`scheduleRetry` 的 `Date.now() - startedAt`）：`startedAt` 的刷新从 `end` 事件移入重连定时器回调、即「真正发起重连」的时刻。离场等待不产生任何连接尝试，计入预算会让「离场 30s + 连接总超时 10s」的配置在等待耗尽后第一次探测失败时直接判超时退出（elapsed 已含 30s），一次重试都不发生。初次登录的预算语义不变。
 4. 测试注入接缝：`runBot({ scenarios, deps })` 的 `deps`（**非契约**，仅供单测）可替换 `createConnection` / `createBot` / `setTimeout` / `clearTimeout` / `exitProcess` / `now`——受控时钟 + 端口开关 + 定时器捕获，使「断线 → 等待 → 重连」「等待是否挤占预算」这类时序契约可在毫秒内确定性复现，不起真服、不测墙钟。

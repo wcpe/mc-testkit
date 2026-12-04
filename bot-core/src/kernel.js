@@ -2,7 +2,7 @@
 
 const net = require('net')
 const mineflayer = require('mineflayer')
-const { envValue, envInt, optionalEnv } = require('./lib/env')
+const { envValue, envInt, envStrictInt, optionalEnv } = require('./lib/env')
 const { extractMessageText } = require('./lib/messages')
 const { normalizeText, formatReason } = require('./lib/normalize')
 
@@ -71,11 +71,11 @@ function runBot({ scenarios, deps = {} }) {
     // 断线重连延迟（毫秒）：「end 事件 → 发起重连」的间隔。崩溃接管只需几秒（给端口关闭留时间），
     // 而「玩家离场 N 秒再同身份重进」类会话状态机验收需要几十秒——故开成契约 env，
     // 场景还可在 reconnectOnDisconnect({ delayMs }) 逐次覆盖本值。
-    // envInt 要求整串十进制整数（带单位的「30s」不会被误读成 30），负数 / 超 Node 定时器上限的
+    // envStrictInt 要求整串十进制整数（带单位的「30s」不会被误读成 30），负数 / 超 Node 定时器上限的
     // 值仍会被 Node 改按 1ms 排程（重连提前），故再经 sanitizeReconnectDelayMs 范围校验，越界一律
     // 回落缺省——「按 3000ms 慢重连」远比「按 1ms 抢重连」接近配置者的意图
     reconnectDelayMs:
-      sanitizeReconnectDelayMs(envInt('MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS', RECONNECT_DELAY_FALLBACK_MS)) ??
+      sanitizeReconnectDelayMs(envStrictInt('MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS', RECONNECT_DELAY_FALLBACK_MS)) ??
       RECONNECT_DELAY_FALLBACK_MS,
     // ── 压测维度（压测编排；仅 continuous-stress 场景用）──
     // 每 bot 序号 + 共享种子：seed ^ botIndex 播种确定性 RNG，使各 bot 可复现且互异

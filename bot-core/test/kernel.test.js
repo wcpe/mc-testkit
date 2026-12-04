@@ -272,7 +272,7 @@ test('非法 delayMs 视为未指定，回落 env/缺省', async () => {
 })
 
 test('越界 env 重连延迟回落 3000ms 缺省（负数 / 超 Node 定时器上限）', async () => {
-  // envInt 只接受整串整数（带单位的「30s」已回落缺省，见 lib.test.js）——负数与超上限值仍能穿过解析，
+  // envStrictInt 只接受整串整数（带单位的「30s」已回落缺省，见 lib.test.js）——负数与超上限值仍能穿过解析，
   // 必须在内核范围校验处拦下：否则 Node 把定时器改按 1ms 排程，崩溃接管的 3s 等待会退化成 1ms 抢重连
   for (const badEnv of ['-1', '2147483648', '99999999999']) {
     let scenarioContext = null

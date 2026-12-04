@@ -82,8 +82,11 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     /** 首次入服采到的身份样本（quit 瞬间 / 重进后两态都与它比对同身份）。 */
     @Volatile private var quitReconnectFirstJoin: QuitReconnectJoinSample? = null
 
-    /** quit 瞬间样本：事件触发时刻 + 当时在线人数（quit 事件触发时玩家尚未从在线表移除，+1 属预期）。 */
+    /** quit 瞬间样本：事件触发墙钟时刻（结果明细展示；时长判定用单调钟，避免校时扰动）。 */
     @Volatile private var quitReconnectQuitAtMs: Long? = null
+
+    /** quit 瞬间的单调钟读数（纳秒；只用于算离场窗口，不做墙钟展示）。 */
+    @Volatile private var quitReconnectQuitMonotonicNs: Long? = null
 
     /** 离场期中段采样是否已挂（幂等门，防多次 quit 事件重复挂调度）。 */
     private val quitReconnectMidSampleArmed = AtomicBoolean(false)
@@ -91,8 +94,11 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     /** 离场期中段样本：记录窗口过半时该身份是否仍离线；只作观测证据，硬判定由重进终采的精确计时完成。 */
     @Volatile private var quitReconnectMidSample: String? = null
 
-    /** 重进样本（第二次 join）：记录重进时刻用于算离场窗口。 */
+    /** 重进样本（第二次 join）：记录重进墙钟时刻用于结果明细。 */
     @Volatile private var quitReconnectRejoinAtMs: Long? = null
+
+    /** 重进瞬间的单调钟读数（纳秒；与 quit 单调钟读数相减得真实离场窗口）。 */
+    @Volatile private var quitReconnectRejoinMonotonicNs: Long? = null
 
     /**
      * 业务启动钩子（基类已处理协议准备）：先解析场景 id，失败即判 FAIL，再延迟少量 tick bootstrap。
@@ -363,14 +369,17 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             )
             return
         }
+        val rejoinMonotonicNs = System.nanoTime()
+        quitReconnectRejoinMonotonicNs = rejoinMonotonicNs
         val rejoinAtMs = System.currentTimeMillis()
         quitReconnectRejoinAtMs = rejoinAtMs
         val quitAtMs = quitReconnectQuitAtMs
-        if (quitAtMs == null) {
+        val quitMonotonicNs = quitReconnectQuitMonotonicNs
+        if (quitAtMs == null || quitMonotonicNs == null) {
             fail("受控重连场景状态机异常：未观测到 quit 事件就发生重进（状态迁移缺环）")
             return
         }
-        val absenceMs = rejoinAtMs - quitAtMs
+        val absenceMs = (rejoinMonotonicNs - quitMonotonicNs) / 1_000_000
         if (absenceMs < QUIT_RECONNECT_ABSENCE_MS) {
             fail(
                 "受控重连场景离场窗口不足：实际 ${absenceMs}ms < 场景约定下界 ${QUIT_RECONNECT_ABSENCE_MS}ms。" +
@@ -407,6 +416,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         if (quitReconnectQuitAtMs != null) {
             return
         }
+        quitReconnectQuitMonotonicNs = System.nanoTime()
         quitReconnectQuitAtMs = System.currentTimeMillis()
         logger.info("[E2E][QUIT-RECONNECT] quit 瞬间采样：${player.name} 离场，挂离场期中段采样")
         if (quitReconnectMidSampleArmed.compareAndSet(false, true)) {
@@ -438,11 +448,13 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         val firstJoin = quitReconnectFirstJoin ?: return
         val quitAtMs = quitReconnectQuitAtMs ?: return
         val rejoinAtMs = quitReconnectRejoinAtMs ?: return
+        val quitMonotonicNs = quitReconnectQuitMonotonicNs ?: return
+        val rejoinMonotonicNs = quitReconnectRejoinMonotonicNs ?: return
         // 只认重进者本人发的标记：旁人（/别的 bot）发同字面量不构成确认
         if (rejoinedPlayer.uniqueId != firstJoin.uuid) {
             return
         }
-        val absenceMs = rejoinAtMs - quitAtMs
+        val absenceMs = (rejoinMonotonicNs - quitMonotonicNs) / 1_000_000
         runOnMainThread {
             pass(
                 "受控重连场景通过：quit 后离场 ${absenceMs}ms（≥ 下界 ${QUIT_RECONNECT_ABSENCE_MS}ms）并以同身份重进",

@@ -180,6 +180,7 @@ function runBot({ scenarios, deps = {} }) {
   // 缺省用 MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS（再缺省 3000ms）。崩溃接管只需几秒（给宕机
   // 后端端口关闭留时间）；「玩家 quit → 离场 ≥30s → 同身份重进」类会话状态机验收在此传 30000。
   // 覆盖只生效一次：本次重连落地后复位，下一次登记不带参数即回到 env / 缺省。
+  // 重复登记不累加延迟，也不会让先前的 Promise resolve；登记须发生在本次 quit/end 前，end 后登记无法改变已排程的本次等待。
   function reconnectOnDisconnect(options = {}) {
     reconnectExpected = true
     reconnectDelayOverrideMs = options ? sanitizeReconnectDelayMs(options.delayMs) : null

@@ -59,6 +59,14 @@ enum class ScenarioName(val id: String) {
      * approve 链与 send→poll→ack 自检全由钩子承担，桩只需就绪即 PASS。
      */
     BROKER_MESSAGING("broker-messaging"),
+
+    /**
+     * 受控重连示例场景（quit → 离场 ≥N 秒 → 同身份重进）：bot 主动 quit 后按
+     * `reconnectOnDisconnect({ delayMs })` 撑出客户端重连等待，再由桩侧实测服务端离场窗口。
+     * 桩侧做三态观测（quit 瞬间 / 离场期中段 / 重进后）并判定：重进终采的离场窗口 ≥ 场景约定下界、
+     * 重进者 UUID 与首次入服一致（同身份）；中段离线样本写入明细作证据。
+     */
+    QUIT_RECONNECT("quit-reconnect"),
     ;
 
     companion object {

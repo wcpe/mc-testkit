@@ -94,6 +94,14 @@ object McTestkitEnv {
     const val BOT_RETRY_DELAY_MS = PREFIX + "BOT_RETRY_DELAY_MS"
     const val BOT_READY_TIMEOUT_MS = PREFIX + "BOT_READY_TIMEOUT_MS"
 
+    /**
+     * 机器人断线重连延迟（毫秒）：「end 事件 → 发起重连」的间隔，崩溃接管缺省 3000。
+     * 「玩家 quit → 离场 N 秒 → 同身份重进」类会话状态机验收按场景调大；
+     * 场景还可在 `reconnectOnDisconnect({ delayMs })` 逐次覆盖（仅下一次重连生效）。
+     * 编排不下发缺省——内核自带兜底，消费方经 `bot { env(...) }` 或 shell env 覆盖。
+     */
+    const val BOT_RECONNECT_DELAY_MS = PREFIX + "BOT_RECONNECT_DELAY_MS"
+
     /** 机器人生命周期回执文件；只用于 E2E 排障，不包含玩家、IP 或协议载荷。 */
     const val BOT_RECEIPT_FILE = PREFIX + "BOT_RECEIPT_FILE"
 

@@ -15,6 +15,7 @@ function envValue(name, defaultValue) {
 }
 
 // 读取整数环境变量；未设置或非法整数时回落到默认值。
+// 保留 parseInt 的既有兼容语义：既有端口 / 超时覆盖可能由外部脚本序列化成「25566.0」。
 function envInt(name, defaultValue) {
   const raw = optionalEnv(name)
   if (!raw) {
@@ -24,8 +25,20 @@ function envInt(name, defaultValue) {
   return Number.isFinite(parsed) ? parsed : defaultValue
 }
 
+// 读取严格整数环境变量：必须整串都是十进制整数。
+// 用于「严格下界」类新契约，避免 30s 被静默读成 30 或 30000.5 被截断。
+function envStrictInt(name, defaultValue) {
+  const raw = optionalEnv(name)
+  if (!raw) {
+    return defaultValue
+  }
+  const parsed = /^[+-]?\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN
+  return Number.isFinite(parsed) ? parsed : defaultValue
+}
+
 module.exports = {
   optionalEnv,
   envValue,
-  envInt
+  envInt,
+  envStrictInt
 }

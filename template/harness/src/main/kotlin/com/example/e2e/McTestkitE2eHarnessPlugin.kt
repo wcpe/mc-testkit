@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 本类只保留**业务与示例场景**：
  * 1. 入服玩家装备：清背包、给一个示例授权位（演示 PermissionAttachment 模式）；
- * 2. 内置示例场景（smoke / example-bot / cross-server / continuous-stress / multi-bot / crash-takeover）；
+ * 2. 内置示例场景（smoke / example-bot / cross-server / continuous-stress / multi-bot / crash-takeover / quit-reconnect）；
  * 3. 判定收尾经基类 [pass] / [fail] 完成。
  *
  * 扩展自己的场景：在 [ScenarioName] 加 id → 在 [dispatchScenario] 加分支 → 写驱动 / 判定逻辑。
@@ -74,6 +74,31 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
     /** 多 bot 是否已聚合收尾（幂等门）。 */
     private val multiBotFinalized = AtomicBoolean(false)
+
+    // ── 受控重连场景（quit → 离场 ≥N 秒 → 同身份重进）三态观测状态机 ──
+    // 状态机迁移：FIRST_JOIN（首进采样）→ QUIT_SEEN（quit 瞬间采样 + 挂中段采样）→
+    // REJOINED（重进终采 + 算离场窗口）→ 收 REJOINED 标记落判定。各字段只在主线程事件 / 调度回调里写，
+    // 但聊天事件是异步线程，读侧统一走 volatile / 原子引用。
+    /** 首次入服采到的身份样本（quit 瞬间 / 重进后两态都与它比对同身份）。 */
+    @Volatile private var quitReconnectFirstJoin: QuitReconnectJoinSample? = null
+
+    /** quit 瞬间样本：事件触发墙钟时刻（结果明细展示；时长判定用单调钟，避免校时扰动）。 */
+    @Volatile private var quitReconnectQuitAtMs: Long? = null
+
+    /** quit 瞬间的单调钟读数（纳秒；只用于算离场窗口，不做墙钟展示）。 */
+    @Volatile private var quitReconnectQuitMonotonicNs: Long? = null
+
+    /** 离场期中段采样是否已挂（幂等门，防多次 quit 事件重复挂调度）。 */
+    private val quitReconnectMidSampleArmed = AtomicBoolean(false)
+
+    /** 离场期中段样本：记录窗口过半时该身份是否仍离线；只作观测证据，硬判定由重进终采的精确计时完成。 */
+    @Volatile private var quitReconnectMidSample: String? = null
+
+    /** 重进样本（第二次 join）：记录重进墙钟时刻用于结果明细。 */
+    @Volatile private var quitReconnectRejoinAtMs: Long? = null
+
+    /** 重进瞬间的单调钟读数（纳秒；与 quit 单调钟读数相减得真实离场窗口）。 */
+    @Volatile private var quitReconnectRejoinMonotonicNs: Long? = null
 
     /**
      * 业务启动钩子（基类已处理协议准备）：先解析场景 id，失败即判 FAIL，再延迟少量 tick bootstrap。
@@ -153,6 +178,16 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
                     }
                 }
             }
+            ScenarioName.QUIT_RECONNECT -> {
+                // 首进采样在「首个 bot 加入」时发生（见 onPlayerJoin 前置分支，不走单次 started 门）；
+                // 此处只挂「迟迟无 bot」失败兜底——判据是首进样本是否已采到，而非 started 门
+                logger.info("[E2E] 受控重连场景，等待首个 bot 入服（首进采样）")
+                runLater(harnessConfig.waitForPlayerSeconds * TICKS_PER_SECOND) {
+                    if (quitReconnectFirstJoin == null && !isFinished()) {
+                        fail("受控重连场景等待首个 bot 加入超时，场景=${scenario.id}")
+                    }
+                }
+            }
             else -> {
                 logger.info("[E2E] 场景 ${scenario.id} 等待首个玩家加入，超时 ${harnessConfig.waitForPlayerSeconds}s")
                 runLater(harnessConfig.waitForPlayerSeconds * TICKS_PER_SECOND) {
@@ -206,6 +241,13 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             }
             return
         }
+        // 受控重连：同一玩家会入服两次（首进 / 重进），不走单次 started 门，按三态状态机处理
+        if (scenario == ScenarioName.QUIT_RECONNECT) {
+            if (!isFinished()) {
+                handleQuitReconnectJoin(event.player)
+            }
+            return
+        }
         if (isFinished()) {
             return
         }
@@ -224,9 +266,10 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             ScenarioName.CROSS_SERVER -> prepareCrossServerScenario(player)
             ScenarioName.CRASH_TAKEOVER -> prepareCrashTakeoverScenario(player)
             ScenarioName.BOT_COMMAND -> prepareBotCommandScenario(player)
-            // 持续压测 / 单场景多 bot 在 onPlayerJoin 前置分支处理（不走单次 started 门），不到此
+            // 持续压测 / 单场景多 bot / 受控重连在 onPlayerJoin 前置分支处理（不走单次 started 门），不到此
             ScenarioName.CONTINUOUS_STRESS -> Unit
             ScenarioName.MULTI_BOT -> Unit
+            ScenarioName.QUIT_RECONNECT -> Unit
             // serve 持久手测在基类 onEnable 已短路（桩空闲），不到此
             ScenarioName.SERVE -> Unit
             // smoke / broker-messaging 不经玩家驱动；其余场景由消费方补充分支
@@ -281,7 +324,155 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     }
 
     /**
-     * 持续压测示例场景（压测编排，照抄物，刻意最薄）。
+     * 受控重连示例场景（quit → 离场 ≥N 秒 → 同身份重进）——**框架能力的实机验证 + 三态观测消费方范式**。
+     *
+     * 三态观测状态机（判定权全在桩侧——只有服务端内部才看得见会话状态，bot 只负责离场再回来）：
+     *
+     * 1. **首进采样**：记录身份样本（用户名 / UUID / 入服时刻），装备 + 发 READY，bot 据此 quit；
+     * 2. **quit 瞬间采样**：[onPlayerQuit] 记 quit 时刻，并按场景约定的离场窗口挂**中段采样**；
+     * 3. **离场期中段采样**：窗口过半时看该身份是否**仍离线**（`Bukkit.getPlayer(uuid) == null`）——
+     *    这是「离场窗口真的撑出来了」的服务端正证据（只观测写进明细，判定在第 4 步用精确计时做）。
+     *    **注意采样点由服务端 tick 排程（`runLater`），低 TPS / 卡顿时可能晚于重进**：
+     *    此时明细里记的是「online」且判定已由第 4 步落定，本样本**不能**当作离场期证据；
+     * 4. **重进终采**：第二次 join 时比对 UUID（同身份）并算实际离场窗口 = 重进时刻 − quit 时刻，
+     *    必须 ≥ 场景约定下界 [QUIT_RECONNECT_ABSENCE_MS]——提前重连（如内核延迟没生效，3s 缺省
+     *    撑不出 30s 窗口）在此精确判负；通过后发第二个 READY，bot 据此回重进确认标记；
+     * 5. 收重进确认标记后落 PASS，三态样本全部写进结果明细键。
+     *
+     * 薄示例只验**框架层**「离场窗口可撑出 + 同身份重进」；真实业务语义——离场期间会话租约
+     * TTL 过期清场、重进后会话恢复还是重建——由消费方在三态采样点替换为对业务插件内部状态的断言。
+     * **复制范式时注意**：中段样本目前只写明细、不进判定（模板刻意不押业务语义）；一旦把它换成
+     * 业务读取（「离场期租约是否已清」这类），就必须把该样本**纳入判定**并处理「采样点晚于重进」
+     * 的退化情形（如记 `sampledLate` 标记后重采样 / 直接判失败），否则样例通过≠离场期状态被验证过。
+     */
+    private fun handleQuitReconnectJoin(player: Player) {
+        val firstJoin = quitReconnectFirstJoin
+        if (firstJoin == null) {
+            // 首进采样：记录身份样本（之后 quit / 重进两态都与它比对）
+            quitReconnectFirstJoin = QuitReconnectJoinSample(
+                name = player.name,
+                uuid = player.uniqueId,
+                atMs = System.currentTimeMillis(),
+            )
+            prepareTestPlayer(player)
+            sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
+            armScenarioTimeout()
+            logger.info("[E2E][QUIT-RECONNECT] 首进采样完成：${player.name}（${player.uniqueId}），等待其主动离场")
+            return
+        }
+        // 重进终采：同身份（UUID 一致）是硬判据——离线模式同用户名派生同 UUID，
+        // 若此处不一致说明重进者根本不是同一人，后续一切会话恢复语义都无从谈起
+        if (player.uniqueId != firstJoin.uuid) {
+            fail(
+                "受控重连场景重进者身份不符：首进 UUID=${firstJoin.uuid}（${firstJoin.name}），" +
+                    "重进 UUID=${player.uniqueId}（${player.name}）——同身份重进不成立",
+            )
+            return
+        }
+        val rejoinMonotonicNs = System.nanoTime()
+        quitReconnectRejoinMonotonicNs = rejoinMonotonicNs
+        val rejoinAtMs = System.currentTimeMillis()
+        quitReconnectRejoinAtMs = rejoinAtMs
+        val quitAtMs = quitReconnectQuitAtMs
+        val quitMonotonicNs = quitReconnectQuitMonotonicNs
+        if (quitAtMs == null || quitMonotonicNs == null) {
+            fail("受控重连场景状态机异常：未观测到 quit 事件就发生重进（状态迁移缺环）")
+            return
+        }
+        val absenceMs = (rejoinMonotonicNs - quitMonotonicNs) / 1_000_000
+        if (absenceMs < QUIT_RECONNECT_ABSENCE_MS) {
+            fail(
+                "受控重连场景离场窗口不足：实际 ${absenceMs}ms < 场景约定下界 ${QUIT_RECONNECT_ABSENCE_MS}ms。" +
+                    "重连延迟未按 delayMs 撑出离场窗口（缺省仅 3000ms）——" +
+                    "检查 bot 侧 reconnectOnDisconnect({ delayMs }) 是否传入、或内核版本是否 < 0.4.0",
+            )
+            return
+        }
+        // 重进身份与窗口都成立：发第二个 READY，bot 据此回重进确认标记（聊天），
+        // 标记到达后才落最终判定——让「bot 视角也确认自己回来了」成为 PASS 的一环
+        prepareTestPlayer(player)
+        sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
+        logger.info(
+            "[E2E][QUIT-RECONNECT] 重进终采完成：同身份（${player.uniqueId}），" +
+                "离场窗口 ${absenceMs}ms ≥ 下界 ${QUIT_RECONNECT_ABSENCE_MS}ms，等待重进确认标记",
+        )
+    }
+
+    /**
+     * 受控重连：quit 瞬间采样 + 挂离场期中段采样。
+     *
+     * 中段采样取窗口**过半**时点，只观测、不判定：过半时该身份仍离线是「离场窗口真的撑出来了」
+     * 的服务端正证据，写进结果明细键。提前重连的判负不在此处做——重进终采的精确计时
+     * （重进时刻 − quit 时刻 < 下界）比任何采样点都准，且必然先于中段采样落定
+     * （在线即意味着重进已发生、重进即判负、isFinished 短路本采样）；消费方业务观测
+     * （如「离场期内租约是否已过期清场」）替换的正是这个采样点的读取内容。
+     */
+    private fun handleQuitReconnectQuit(player: Player) {
+        val firstJoin = quitReconnectFirstJoin ?: return
+        if (player.uniqueId != firstJoin.uuid) {
+            return
+        }
+        // 只认首次 quit：重进后场景收尾关服时玩家被断开还会再触发一次 quit，那不是离场样本
+        if (quitReconnectQuitAtMs != null) {
+            return
+        }
+        quitReconnectQuitMonotonicNs = System.nanoTime()
+        quitReconnectQuitAtMs = System.currentTimeMillis()
+        logger.info("[E2E][QUIT-RECONNECT] quit 瞬间采样：${player.name} 离场，挂离场期中段采样")
+        if (quitReconnectMidSampleArmed.compareAndSet(false, true)) {
+            val midSampleTicks = (QUIT_RECONNECT_ABSENCE_MS / 2 / 1000) * TICKS_PER_SECOND
+            runLater(midSampleTicks) {
+                if (isFinished()) {
+                    return@runLater
+                }
+                val onlineNow = Bukkit.getPlayer(firstJoin.uuid) != null
+                quitReconnectMidSample = if (onlineNow) {
+                    "online（离场窗口过半时该身份已在线——或提前重连、或采样点因低 TPS 晚于重进，" +
+                        "判负与否以重进终采的精确计时为准）"
+                } else {
+                    "offline（离场窗口过半时该身份仍离线，离场成立）"
+                }
+                logger.info("[E2E][QUIT-RECONNECT] 离场期中段采样：$quitReconnectMidSample")
+            }
+        }
+    }
+
+    /**
+     * 受控重连最终判定：重进确认标记到达时三态样本须齐备，全部写进结果明细键。
+     *
+     * 判定升在主线程（聊天事件是异步线程，写结果 + 关服是主线程动作，基类调度处理）。
+     * 若中段采样尚未触发（重连窗口过短、调度还没跑到），如实记「未采到」但不豁免已成立的判据——
+     * 窗口下界断言在重进时已判过，这里的缺失只说明采样点排布，不洗白任何失败。
+     */
+    private fun finalizeQuitReconnect(rejoinedPlayer: Player) {
+        val firstJoin = quitReconnectFirstJoin ?: return
+        val quitAtMs = quitReconnectQuitAtMs ?: return
+        val rejoinAtMs = quitReconnectRejoinAtMs ?: return
+        val quitMonotonicNs = quitReconnectQuitMonotonicNs ?: return
+        val rejoinMonotonicNs = quitReconnectRejoinMonotonicNs ?: return
+        // 只认重进者本人发的标记：旁人（/别的 bot）发同字面量不构成确认
+        if (rejoinedPlayer.uniqueId != firstJoin.uuid) {
+            return
+        }
+        val absenceMs = (rejoinMonotonicNs - quitMonotonicNs) / 1_000_000
+        runOnMainThread {
+            pass(
+                "受控重连场景通过：quit 后离场 ${absenceMs}ms（≥ 下界 ${QUIT_RECONNECT_ABSENCE_MS}ms）并以同身份重进",
+                linkedMapOf(
+                    "player" to firstJoin.name,
+                    "uuid" to firstJoin.uuid.toString(),
+                    "absenceMs" to absenceMs.toString(),
+                    "absenceFloorMs" to QUIT_RECONNECT_ABSENCE_MS.toString(),
+                    "stateAtFirstJoin" to "join=${firstJoin.atMs}（首进采样：身份登记）",
+                    "stateAtQuit" to "quit=$quitAtMs（quit 瞬间采样：离场计时起点）",
+                    "stateMidAbsence" to (quitReconnectMidSample ?: "（未采到：窗口过短或判定先于采样点落定）"),
+                    "stateAfterRejoin" to "rejoin=$rejoinAtMs（重进终采：UUID 一致 = 同身份）",
+                ),
+            )
+        }
+    }
+
+    /** 持续压测示例场景（压测编排，照抄物，刻意最薄）。
      *
      * 桩对称无角色：每个入服 bot 都装备 + 发就绪信号，bot 据此持续施压并到时上报 `E2E_STRESS_RESULT`；
      * 桩收集各 bot 摘要、到 duration 末由 [finalizeContinuousStress] 聚合写 PASS。**不做业务断言**——
@@ -366,6 +557,9 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     @EventHandler
     fun onPlayerQuit(event: PlayerQuitEvent) {
         permissionAttachments.remove(event.player.uniqueId)?.remove()
+        if (scenario == ScenarioName.QUIT_RECONNECT && !isFinished()) {
+            handleQuitReconnectQuit(event.player)
+        }
     }
 
     /**
@@ -392,6 +586,11 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         // bot 命令通道自检：机器人验完两段后经标记回传结论，桩据此落判定
         if (scenario == ScenarioName.BOT_COMMAND) {
             handleBotCommandVerdict(event.player.name, message)
+            return
+        }
+        // 受控重连：重进确认标记到达，三态样本齐备，落最终判定
+        if (scenario == ScenarioName.QUIT_RECONNECT && message == QUIT_RECONNECT_REJOINED_MARKER) {
+            finalizeQuitReconnect(event.player)
             return
         }
         // 崩溃接管：默认后端收到崩溃触发标记 → 模拟宕机（不写结果，由存活后端判定）
@@ -508,5 +707,23 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
         /** 模拟崩溃的 JVM 退出码（`Runtime.halt`）。 */
         const val CRASH_EXIT_CODE = 70
+
+        /**
+         * 受控重连场景的离场窗口下界（毫秒，template 约定，非冻结契约）：
+         * 与 bot 侧 `quitReconnect.js` 的 `ABSENCE_WINDOW_MS` 是**同一个场景约定的两端**——
+         * bot 按它向内核要离场窗口，桩按它断言窗口真的撑出来了；改一边必须同步另一边。
+         * 30s 对齐「离场间隔 ≥30s」的验收口径（离场租约 TTL / 会话清场类业务的常见量级）。
+         */
+        const val QUIT_RECONNECT_ABSENCE_MS = 30_000L
+
+        /** 受控重连：bot 重进后回传的「重进确认」标记（聊天）；桩收到即落最终判定（template 约定，非冻结契约）。 */
+        const val QUIT_RECONNECT_REJOINED_MARKER = "E2E_QUIT_RECONNECT_REJOINED"
     }
+
+    /** 受控重连场景的首进身份样本：quit 瞬间 / 重进后两态都与它比对同身份。 */
+    private data class QuitReconnectJoinSample(
+        val name: String,
+        val uuid: UUID,
+        val atMs: Long,
+    )
 }

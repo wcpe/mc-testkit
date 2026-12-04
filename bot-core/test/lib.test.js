@@ -5,7 +5,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 
-const { optionalEnv, envValue, envInt } = require('../src/lib/env')
+const { optionalEnv, envValue, envInt, envStrictInt } = require('../src/lib/env')
 const { normalizeText, stripMinecraftFormatting, formatReason } = require('../src/lib/normalize')
 const { mulberry32, weightedPick, jitter } = require('../src/lib/random')
 
@@ -26,11 +26,26 @@ test('optionalEnv 对空串 / 空白返回 null', () => {
 test('envInt 读取整数并回退默认', () => {
   process.env.MC_TESTKIT_E2E_TEST_INT = '42'
   process.env.MC_TESTKIT_E2E_TEST_BAD = 'not-a-number'
+  process.env.MC_TESTKIT_E2E_TEST_UNIT_SUFFIX = '30s'
   assert.equal(envInt('MC_TESTKIT_E2E_TEST_INT', 7), 42)
   assert.equal(envInt('MC_TESTKIT_E2E_TEST_BAD', 7), 7, '非法整数应回退默认')
+  assert.equal(envInt('MC_TESTKIT_E2E_TEST_UNIT_SUFFIX', 7), 30, '既有 envInt 保留 parseInt 兼容语义')
   assert.equal(envInt('MC_TESTKIT_E2E_TEST_UNSET', 7), 7)
   delete process.env.MC_TESTKIT_E2E_TEST_INT
   delete process.env.MC_TESTKIT_E2E_TEST_BAD
+  delete process.env.MC_TESTKIT_E2E_TEST_UNIT_SUFFIX
+})
+
+test('envStrictInt 只接受整串整数', () => {
+  process.env.MC_TESTKIT_E2E_TEST_STRICT = '30000'
+  process.env.MC_TESTKIT_E2E_TEST_STRICT_UNIT = '30s'
+  process.env.MC_TESTKIT_E2E_TEST_STRICT_FRACTION = '30000.0'
+  assert.equal(envStrictInt('MC_TESTKIT_E2E_TEST_STRICT', 7), 30000)
+  assert.equal(envStrictInt('MC_TESTKIT_E2E_TEST_STRICT_UNIT', 7), 7)
+  assert.equal(envStrictInt('MC_TESTKIT_E2E_TEST_STRICT_FRACTION', 7), 7)
+  delete process.env.MC_TESTKIT_E2E_TEST_STRICT
+  delete process.env.MC_TESTKIT_E2E_TEST_STRICT_UNIT
+  delete process.env.MC_TESTKIT_E2E_TEST_STRICT_FRACTION
 })
 
 test('normalizeText 去颜色码并压缩空白', () => {

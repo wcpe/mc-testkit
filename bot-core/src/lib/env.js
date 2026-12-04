@@ -15,12 +15,14 @@ function envValue(name, defaultValue) {
 }
 
 // 读取整数环境变量；未设置或非法整数时回落到默认值。
+// 必须整串都是十进制整数：Number.parseInt 会把「30s」静默读成 30，
+// 配置者写错单位时系统会按另一个数量级运行而不报错。
 function envInt(name, defaultValue) {
   const raw = optionalEnv(name)
   if (!raw) {
     return defaultValue
   }
-  const parsed = Number.parseInt(raw, 10)
+  const parsed = /^[+-]?\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN
   return Number.isFinite(parsed) ? parsed : defaultValue
 }
 

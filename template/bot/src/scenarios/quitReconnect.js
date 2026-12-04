@@ -38,8 +38,8 @@ module.exports = async function runQuitReconnect(context) {
   )
   log(`已就绪，登记受控重连（离场窗口下界 ${ABSENCE_WINDOW_MS}ms）并主动离场`)
 
-  // ② 先登记「断线后延迟重连」，再 quit——内核自 end 事件起等满 delayMs 才重连，
-  //    服务端可见的离场窗口必然 ≥ delayMs
+  // ② 先登记「断线后延迟重连」，再 quit——内核自 end 事件起等满 delayMs 才重连；
+  //    服务端可见离场窗口受代理传导影响，是否达标由桩侧精确计时判定
   const reconnected = reconnectOnDisconnect({ delayMs: ABSENCE_WINDOW_MS })
   bot.quit('quit-reconnect 场景：玩家离场')
   log('已离场，等待离场窗口耗尽后自动重连…')

@@ -88,7 +88,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     /** 离场期中段采样是否已挂（幂等门，防多次 quit 事件重复挂调度）。 */
     private val quitReconnectMidSampleArmed = AtomicBoolean(false)
 
-    /** 离场期中段样本：此刻该身份必须已离线——这是「离场窗口真的成立」的服务端正证据。 */
+    /** 离场期中段样本：记录窗口过半时该身份是否仍离线；只作观测证据，硬判定由重进终采的精确计时完成。 */
     @Volatile private var quitReconnectMidSample: String? = null
 
     /** 重进样本（第二次 join）：记录重进时刻用于算离场窗口。 */

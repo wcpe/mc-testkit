@@ -253,9 +253,9 @@ test('非法 delayMs 视为未指定，回落 env/缺省', async () => {
   try {
     await settle()
 
-    // 负数 / 非数值 / 非有限值，以及超 Node 定时器上限（2^31-1）的值：
-    // 超上限若不拦，Node 会把定时器改按 1ms 排程——重连提前而场景一无所知
-    for (const bad of [-1, Number.NaN, '30000', null, 2147483648, Number.MAX_SAFE_INTEGER]) {
+    // 负数 / 小数 / 非数值 / 非有限值，以及超 Node 定时器上限（2^31-1）的值：
+    // 小数若静默取整会破坏严格下界；超上限若不拦，Node 会把定时器改按 1ms 排程——重连提前而场景一无所知
+    for (const bad of [-1, 30000.5, Number.NaN, '30000', null, 2147483648, Number.MAX_SAFE_INTEGER]) {
       probe.timers.length = 0
       const reconnected = scenarioContext.reconnectOnDisconnect({ delayMs: bad })
       const bot = probe.bots.at(-1)
@@ -272,8 +272,8 @@ test('非法 delayMs 视为未指定，回落 env/缺省', async () => {
 })
 
 test('越界 env 重连延迟回落 3000ms 缺省（负数 / 超 Node 定时器上限）', async () => {
-  // envInt 只挡非数值——负数与超上限值都能穿过解析，必须在内核范围校验处拦下：
-  // 否则 Node 把定时器改按 1ms 排程，崩溃接管的 3s 等待会退化成 1ms 抢重连
+  // envInt 只接受整串整数（带单位的「30s」已回落缺省，见 lib.test.js）——负数与超上限值仍能穿过解析，
+  // 必须在内核范围校验处拦下：否则 Node 把定时器改按 1ms 排程，崩溃接管的 3s 等待会退化成 1ms 抢重连
   for (const badEnv of ['-1', '2147483648', '99999999999']) {
     let scenarioContext = null
     const probe = startKernelWithFakes({

@@ -34,13 +34,14 @@ const RECONNECT_DELAY_FALLBACK_MS = 3000
 // 两路配置入口（env / 逐次 delayMs）统一按它校验。
 const NODE_TIMER_MAX_DELAY_MS = 2147483647
 
-// 校验重连延迟取值：有限数且在 [0, NODE_TIMER_MAX_DELAY_MS] 内才合法，否则返回 null 由调用方回落。
+// 校验重连延迟取值：整数且在 [0, NODE_TIMER_MAX_DELAY_MS] 内才合法，否则返回 null 由调用方回落。
+// 小数若静默取整会破坏「严格下界」语义（如 30000.4 被压成 30000），故按非法值处理。
 // 纯函数，可单测。
 function sanitizeReconnectDelayMs(value) {
-  if (!Number.isFinite(value) || value < 0 || value > NODE_TIMER_MAX_DELAY_MS) {
+  if (!Number.isInteger(value) || value < 0 || value > NODE_TIMER_MAX_DELAY_MS) {
     return null
   }
-  return Math.round(value)
+  return value
 }
 
 /**
@@ -70,9 +71,9 @@ function runBot({ scenarios, deps = {} }) {
     // 断线重连延迟（毫秒）：「end 事件 → 发起重连」的间隔。崩溃接管只需几秒（给端口关闭留时间），
     // 而「玩家离场 N 秒再同身份重进」类会话状态机验收需要几十秒——故开成契约 env，
     // 场景还可在 reconnectOnDisconnect({ delayMs }) 逐次覆盖本值。
-    // envInt 只挡非数值，负数 / 超 Node 定时器上限的值会被 Node 改按 1ms 排程（重连提前），
-    // 故再经 sanitizeReconnectDelayMs 范围校验，越界一律回落缺省——「按 3000ms 慢重连」
-    // 远比「按 1ms 抢重连」接近配置者的意图
+    // envInt 要求整串十进制整数（带单位的「30s」不会被误读成 30），负数 / 超 Node 定时器上限的
+    // 值仍会被 Node 改按 1ms 排程（重连提前），故再经 sanitizeReconnectDelayMs 范围校验，越界一律
+    // 回落缺省——「按 3000ms 慢重连」远比「按 1ms 抢重连」接近配置者的意图
     reconnectDelayMs:
       sanitizeReconnectDelayMs(envInt('MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS', RECONNECT_DELAY_FALLBACK_MS)) ??
       RECONNECT_DELAY_FALLBACK_MS,
@@ -174,7 +175,7 @@ function runBot({ scenarios, deps = {} }) {
   // options.delayMs（可选）：本次重连的「断线 → 发起重连」延迟覆盖（毫秒），自 end 事件起计——
   // 内核侧的客户端重连等待下界；服务端实际离场时长以桩侧观测为准（经代理时后端判离线
   // 可能晚于客户端断开，桩的重进 − quit 精确计时才是判定真源）。合法区间 [0, 2147483647]
-  // （Node 定时器上限），越界 / 非数值视为未指定，回落 env / 缺省——超上限若不拦，
+  // （Node 定时器上限）且必须为整数毫秒，越界 / 非数值 / 小数视为未指定，回落 env / 缺省——超上限若不拦，
   // Node 会把定时器改按 1ms 排程，重连提前而场景对此一无所知。
   // 缺省用 MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS（再缺省 3000ms）。崩溃接管只需几秒（给宕机
   // 后端端口关闭留时间）；「玩家 quit → 离场 ≥30s → 同身份重进」类会话状态机验收在此传 30000。

@@ -26,11 +26,14 @@ test('optionalEnv 对空串 / 空白返回 null', () => {
 test('envInt 读取整数并回退默认', () => {
   process.env.MC_TESTKIT_E2E_TEST_INT = '42'
   process.env.MC_TESTKIT_E2E_TEST_BAD = 'not-a-number'
+  process.env.MC_TESTKIT_E2E_TEST_UNIT_SUFFIX = '30s'
   assert.equal(envInt('MC_TESTKIT_E2E_TEST_INT', 7), 42)
   assert.equal(envInt('MC_TESTKIT_E2E_TEST_BAD', 7), 7, '非法整数应回退默认')
+  assert.equal(envInt('MC_TESTKIT_E2E_TEST_UNIT_SUFFIX', 7), 7, '带单位前缀整数不得被 parseInt 静默截断')
   assert.equal(envInt('MC_TESTKIT_E2E_TEST_UNSET', 7), 7)
   delete process.env.MC_TESTKIT_E2E_TEST_INT
   delete process.env.MC_TESTKIT_E2E_TEST_BAD
+  delete process.env.MC_TESTKIT_E2E_TEST_UNIT_SUFFIX
 })
 
 test('normalizeText 去颜色码并压缩空白', () => {

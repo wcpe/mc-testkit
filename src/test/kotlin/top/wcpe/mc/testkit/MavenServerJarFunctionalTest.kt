@@ -11,6 +11,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.jar.Attributes
+import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 import kotlin.test.Test
@@ -95,7 +96,7 @@ class MavenServerJarFunctionalTest {
      *
      * 该探针写框架结果文件为 PASS 后短暂存活，故 `e2e<Key>` 能判定通过——无需真实 Paper 服务端。
      */
-    private fun createProbeServerJar(): ByteArray {
+    private fun createProbeServerJar(marker: String = ""): ByteArray {
         val classPath = listOf(codeSourceFile(MavenServerProbeMain::class.java), codeSourceFile(Unit::class.java))
             .map { it.toURI().toString() }
             .joinToString(" ")
@@ -105,7 +106,13 @@ class MavenServerJarFunctionalTest {
             mainAttributes[Attributes.Name.CLASS_PATH] = classPath
         }
         val target = File.createTempFile("fake-server-", ".jar").apply { deleteOnExit() }
-        JarOutputStream(target.outputStream(), manifest).use { }
+        JarOutputStream(target.outputStream(), manifest).use { jar ->
+            if (marker.isNotEmpty()) {
+                jar.putNextEntry(JarEntry("probe-marker.txt"))
+                jar.write(marker.toByteArray())
+                jar.closeEntry()
+            }
+        }
         return target.readBytes()
     }
 
@@ -169,6 +176,35 @@ class MavenServerJarFunctionalTest {
                 "---- 输出 ----\n${second.output}",
         )
         assertTrue(mirror.isFile, "第二轮应继续复用镜像")
+    }
+
+    @Test
+    @DisplayName("快照坐标重跑应解析仓库新制品而不是复用旧镜像")
+    fun snapshotCoordinateResolvesUpdatedArtifactOnSecondRun() {
+        val coordinate = "com.example:fake-server:1.0.0-SNAPSHOT"
+        val firstBytes = createProbeServerJar("first-snapshot")
+        publishFakeArtifact("com.example", "fake-server", "1.0.0-SNAPSHOT", firstBytes)
+        writeConsumerBuild(coordinate = coordinate, port = allocatePort(), extraBackendLines = "")
+
+        val first = runner("e2eSmoke", "--configuration-cache").build()
+
+        assertEquals(TaskOutcome.SUCCESS, first.task(":e2eSmoke")?.outcome, first.output)
+        val mirror = mirrorOf(coordinate)
+        assertTrue(firstBytes.contentEquals(mirror.readBytes()), "首轮镜像应来自首个快照制品")
+
+        val secondBytes = createProbeServerJar("second-snapshot")
+        assertFalse(firstBytes.contentEquals(secondBytes), "测试前提：两个快照制品字节必须不同")
+        publishFakeArtifact("com.example", "fake-server", "1.0.0-SNAPSHOT", secondBytes)
+        val snapshotJar = file("local-repo/com/example/fake-server/1.0.0-SNAPSHOT/fake-server-1.0.0-SNAPSHOT.jar")
+        snapshotJar.setLastModified(System.currentTimeMillis() + 5_000)
+
+        val second = runner("e2eSmoke", "--configuration-cache").build()
+
+        assertEquals(TaskOutcome.SUCCESS, second.task(":e2eSmoke")?.outcome, second.output)
+        assertTrue(
+            secondBytes.contentEquals(mirror.readBytes()),
+            "快照坐标第二轮必须重新解析并刷新镜像，而不是复用首轮旧快照\n---- 输出 ----\n${second.output}",
+        )
     }
 
     @Test

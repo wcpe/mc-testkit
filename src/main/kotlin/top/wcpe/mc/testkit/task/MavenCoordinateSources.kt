@@ -2,10 +2,12 @@ package top.wcpe.mc.testkit.task
 
 import org.gradle.api.Project
 import org.gradle.api.file.FileCollection
+import top.wcpe.mc.testkit.dsl.MavenCoordinate
 import top.wcpe.mc.testkit.provision.FixedMavenServerJarSource
 import top.wcpe.mc.testkit.provision.JarCache
 import top.wcpe.mc.testkit.provision.MavenServerJarSource
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * 依赖注入与节点运行时所需的 Maven 坐标来源（任务自动编排）。
@@ -23,6 +25,10 @@ import java.io.File
  * - **命中**镜像 → [MavenServerJarSource] 直接持有该普通 `File`，**不创建任何 configuration**
  *   → 该任务被调度时既不触仓库、也不产生配置缓存解析负担（可离线）。
  * - **未命中** → 才创建 detached configuration（解析时机落在配置缓存存储期，无法避免）。
+ *
+ * `-SNAPSHOT` 坐标不适用镜像命中短路：快照是可变制品，必须重新经 Gradle 核对仓库；镜像只保留
+ * 最近一次解析结果的落盘副本。对应 detached configuration 同时关闭 changing-module 缓存，避免
+ * Gradle 自身缓存继续遮挡新快照。
  *
  * 镜像文件对任务属**未声明输入**（与 env `*_JAR` 逃生口同口径：执行期取值、不进配置缓存输入集），
  * 故被删时由 provisioner 在执行期以中文错误拦下，绝不静默用错文件。
@@ -82,8 +88,9 @@ internal class MavenCoordinateSources(
                 pluginJars = pluginCoordinates.associateWith { detachedFor(project, it) },
                 serverJars = serverCoordinates.associateWith { coordinate ->
                     val mirror = cache.mavenJarFile(coordinate)
-                    if (mirror.isFile) {
-                        // 命中镜像：直接持普通文件，不创建 configuration（不触仓库、配置缓存零解析负担）
+                    if (mirror.isFile && !MavenCoordinate.isSnapshot(coordinate)) {
+                        // 命中镜像：直接持普通文件，不创建 configuration（不触仓库、配置缓存零解析负担）。
+                        // 快照坐标除外：镜像只作最近一次解析的落盘副本，不能遮挡仓库里的新快照。
                         FixedMavenServerJarSource(coordinate, mirror)
                     } else {
                         GradleMavenServerJarSource(coordinate, detachedFor(project, coordinate))
@@ -96,6 +103,11 @@ internal class MavenCoordinateSources(
         private fun detachedFor(project: Project, coordinate: String): FileCollection =
             project.configurations.detachedConfiguration(project.dependencies.create(coordinate)).apply {
                 isTransitive = false
+                if (MavenCoordinate.isSnapshot(coordinate)) {
+                    // Gradle 默认会缓存 changing module；快照坐标必须每次都重新核对 Maven 元数据，
+                    // 否则即使绕过 mc-testkit 镜像，仍可能拿到 Gradle 依赖缓存里的旧快照。
+                    resolutionStrategy.cacheChangingModulesFor(0, TimeUnit.SECONDS)
+                }
             }
     }
 }

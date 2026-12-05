@@ -64,8 +64,9 @@ class BackendSpec(val name: String) {
      * 声明该后端的服务端 jar 来自 **Maven 坐标** `group:artifact:version`（框架按 Gradle 原生依赖解析拉取）。
      *
      * 用于制品不随公开仓库分发、或需要固定构建（如自建 / 私有仓库里的服务端）的场景——不必再在本机
-     * 放文件 + 设 `MC_TESTKIT_E2E_<平台>_JAR`。解析优先级：env `*_JAR` 覆盖 > 本坐标 > 内置下载；坐标
+     * 放文件 + 设 `MC_TESTKIT_E2E_<平台>_JAR`。解析优先级：env `*_JAR` 覆盖 > 本坐标 > 内置下载；非快照坐标
      * 解析出的 jar 会**镜像**进 `<mc-testkit-jars>/maven/...`，下次直接命中镜像、不再触发解析。
+     * `-SNAPSHOT` 坐标每次都会重新核对仓库并刷新镜像，不会复用旧快照。
      *
      * 坐标版本与 [version] 字段互不干涉：[version] 仍驱动服务端配置生成与 Java 运行时选择，本坐标只决定
      * 「jar 从哪来」。
@@ -150,8 +151,9 @@ class ProxySpec(val name: String) {
      * 声明该代理的软件 jar 来自 **Maven 坐标** `group:artifact:version`（框架按 Gradle 原生依赖解析拉取）。
      *
      * 与 [BackendSpec.mavenServer] 对称：用于制品不随公开仓库分发、或需要固定构建（如自建代理构建）的场景。
-     * 解析优先级：env `*_JAR` 覆盖 > 本坐标 > 内置下载；坐标 jar 会**镜像**进
-     * `<mc-testkit-jars>/maven/...`，下次直接命中镜像、不再触发解析。
+     * 解析优先级：env `*_JAR` 覆盖 > 本坐标 > 内置下载；非快照坐标 jar 会**镜像**进
+     * `<mc-testkit-jars>/maven/...`，下次直接命中镜像、不再触发解析。`-SNAPSHOT` 坐标每次都会重新核对仓库并刷新镜像，
+     * 不会复用旧快照。
      */
     fun mavenServer(coordinate: String) {
         mutableMavenServer = MavenCoordinate.requireValid(coordinate)

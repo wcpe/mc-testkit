@@ -7,6 +7,7 @@ import org.junit.jupiter.params.provider.ValueSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -81,6 +82,16 @@ class MavenCoordinateTest {
     fun rejectWildcardVersion() {
         val ex = assertFailsWith<GradleException> { MavenCoordinate.requireValid("com.example:foo:1.*") }
         assertTrue("通配符" in ex.message!!, ex.message)
+    }
+
+    @Test
+    @DisplayName("isSnapshot 应按版本段精确识别 Maven 快照后缀")
+    fun identifySnapshotCoordinatesByVersionSegment() {
+        assertTrue(MavenCoordinate.isSnapshot("com.example:foo:1.0.0-SNAPSHOT"))
+        assertTrue(MavenCoordinate.isSnapshot("com.example:foo:1.0.0-SNAPSHOT:mojmap"))
+        assertFalse(MavenCoordinate.isSnapshot("com.example:foo:1.0.0"))
+        assertFalse(MavenCoordinate.isSnapshot("com.example:foo:1.0.0-snapshot"))
+        assertFalse(MavenCoordinate.isSnapshot("com.example:foo"))
     }
 
     @Test

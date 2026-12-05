@@ -30,8 +30,12 @@ import java.util.concurrent.TimeUnit
  * 最近一次解析结果的落盘副本。对应 detached configuration 同时关闭 changing-module 缓存，避免
  * Gradle 自身缓存继续遮挡新快照。
  *
- * 镜像文件对任务属**未声明输入**（与 env `*_JAR` 逃生口同口径：执行期取值、不进配置缓存输入集），
- * 故被删时由 provisioner 在执行期以中文错误拦下，绝不静默用错文件。
+ * `*_JAR` 覆盖的优先级高于坐标解析：注册期经 `providers.environmentVariable` 只读取覆盖是否存在
+ * （Gradle 会把它纳入配置缓存输入），已覆盖的坐标不创建解析配置，避免离线逃生口反被仓库解析阻断。
+ *
+ * 镜像文件对任务属**未声明输入**；`*_JAR` 的具体路径也在执行期取值，但「覆盖是否存在」
+ * 会作为配置缓存输入登记（否则无法在注册期避免创建被覆盖坐标的解析配置）。镜像被删时由
+ * provisioner 在执行期以中文错误拦下，绝不静默用错文件。
  *
  * **为什么单独一个类、而不是塞进 [TaskExecutionContext]**：动作闭包只要捕获了带 configuration 的对象，
  * Gradle 就会在该任务被调度时解析这些坐标。放进共享上下文会让不需要它们的任务（`stop<Key>Serve` /
@@ -76,26 +80,36 @@ internal class MavenCoordinateSources(
          * 注册期按声明坐标建来源；无声明时返回 [EMPTY]（零 Gradle 依赖解析配置）。
          *
          * @param cache 镜像路径推导（决定服务端坐标命中还是需要创建解析配置）。
+         * @param serverCoordinates 坐标 → 该坐标全部使用方对应的 `*_JAR` 覆盖环境变量名。
          */
         fun of(
             project: Project,
             cache: JarCache,
             pluginCoordinates: List<String>,
-            serverCoordinates: List<String>,
+            serverCoordinates: Map<String, Set<String>>,
         ): MavenCoordinateSources {
             if (pluginCoordinates.isEmpty() && serverCoordinates.isEmpty()) return EMPTY
             return MavenCoordinateSources(
                 pluginJars = pluginCoordinates.associateWith { detachedFor(project, it) },
-                serverJars = serverCoordinates.associateWith { coordinate ->
+                serverJars = serverCoordinates.map { (coordinate, overrideEnvNames) ->
                     val mirror = cache.mavenJarFile(coordinate)
-                    if (mirror.isFile && !MavenCoordinate.isSnapshot(coordinate)) {
-                        // 命中镜像：直接持普通文件，不创建 configuration（不触仓库、配置缓存零解析负担）。
-                        // 快照坐标除外：镜像只作最近一次解析的落盘副本，不能遮挡仓库里的新快照。
-                        FixedMavenServerJarSource(coordinate, mirror)
-                    } else {
-                        GradleMavenServerJarSource(coordinate, detachedFor(project, coordinate))
+                    val overridden = overrideEnvNames.isNotEmpty() && overrideEnvNames.all { envName ->
+                        project.providers.environmentVariable(envName).map { it.isNotBlank() }.orNull == true
                     }
-                },
+                    val source = when {
+                        // env 覆盖是最高优先级逃生口：同一坐标的全部使用方都被覆盖时，
+                        // 不得因创建解析配置而在配置缓存存储期触仓库；只要还有一个使用方未覆盖就必须保留解析来源。
+                        // providers.environmentVariable 会把覆盖有无纳入配置缓存输入，覆盖撤销后重新配置。
+                        overridden -> OverriddenMavenServerJarSource(coordinate, overrideEnvNames)
+                        mirror.isFile && !MavenCoordinate.isSnapshot(coordinate) ->
+                            // 命中镜像：直接持普通文件，不创建 configuration（不触仓库、配置缓存零解析负担）。
+                            FixedMavenServerJarSource(coordinate, mirror)
+                        else ->
+                            // 快照坐标也走这里：镜像只作最近一次解析的落盘副本，不能遮挡仓库里的新快照。
+                            GradleMavenServerJarSource(coordinate, detachedFor(project, coordinate))
+                    }
+                    coordinate to source
+                }.toMap(),
             )
         }
 
@@ -110,6 +124,23 @@ internal class MavenCoordinateSources(
                 }
             }
     }
+}
+
+/**
+ * 已被 `*_JAR` 覆盖的 [MavenServerJarSource]（不创建解析配置的占位来源）。
+ *
+ * 正常路径下 provisioner 会先命中覆盖，绝不会调用 [file]；若真被调用，说明配置缓存输入追踪或
+ * 捕获范围出现结构性错误，必须响亮失败而不能拿旧镜像制造假验收。
+ */
+private class OverriddenMavenServerJarSource(
+    override val coordinate: String,
+    private val overrideEnvNames: Set<String>,
+) : MavenServerJarSource {
+    override fun file(): File =
+        error(
+            "Maven 坐标 $coordinate 已被环境变量 ${overrideEnvNames.joinToString("、")} 覆盖，" +
+                "不应再解析；请重跑构建让 Gradle 重新配置。",
+        )
 }
 
 /**

@@ -12,7 +12,7 @@ E2E 编排要先把真实「代理 + 后端」拉起来：下载对应平台 / �
 
 - 范围内：
   - **下载 + 缓存**：Paper / Folia / Velocity / Waterfall 经 PaperMC 下载服务 Fill v3（`fill.papermc.io` / `fill-data.papermc.io`）；BungeeCord 经 SpigotMC Jenkins（`hub.spigotmc.org/jenkins`）；Spigot 经受控公共构件源（首源 GetBukkit、不可达时回退 GitHub 镜像）。按 平台 / 版本 / 构建号 缓存到持久缓存目录；hash 校验复用（PaperMC 给 sha256 则校验远端 hash，BungeeCord / Spigot 无远端校验则校验为结构合法 jar，Spigot 另把实际来源 / 版本 / 本地 hash 写入 `source.properties` 并在命中缓存时复核）。
-  - **jar 解析**：给定 平台 + 版本，返回 jar `File`。解析优先级：**①** [McTestkitEnv] 的 `*_JAR` 覆盖——存在即直接返回该路径、**不发网络、也不求值 Maven 来源**（离线 / CI 逃生口）；**②** Maven 坐标来源（`backend/proxy { mavenServer(...) }`，见 ADR-0016）——非快照坐标命中镜像直接复用，否则取坐标解析结果并镜像进 `<mc-testkit-jars>/maven/...`；`-SNAPSHOT` 坐标每次重新核对仓库并刷新镜像，不复用旧快照；**③** 内置下载，版本可由 `*_VERSION` 覆盖（缺省取 [McTestkitDefaults.MINECRAFT_VERSION] / 平台缺省）。
+  - **jar 解析**：给定 平台 + 版本，返回 jar `File`。解析优先级：**①** [McTestkitEnv] 的 `*_JAR` 覆盖——存在即直接返回该路径、**不发网络、也不求值 Maven 来源**（离线 / CI 逃生口；覆盖有无会作为配置缓存输入登记，确保起服任务不会在序列化阶段先解析被覆盖的坐标）；**②** Maven 坐标来源（`backend/proxy { mavenServer(...) }`，见 ADR-0016）——非快照坐标命中镜像直接复用，否则取坐标解析结果并镜像进 `<mc-testkit-jars>/maven/...`；`-SNAPSHOT` 坐标每次重新核对仓库并刷新镜像，不复用旧快照；**③** 内置下载，版本可由 `*_VERSION` 覆盖（缺省取 [McTestkitDefaults.MINECRAFT_VERSION] / 平台缺省）。
   - **启动助手（精简）**：给定 jar + 运行目录 + JVM 参数，以子进程启动 server / proxy，返回 `Process`；pid 落盘供收尾（复用 FR-06 `bot/` 的 pid 收尾思路，但**不改 `bot/` 包**）。启动命令按构件形态选路：自包含 jar（Paper / 代理）与 paperclip 引导件走 `java -jar`；运行目录带注入运行库目录（`server-libraries/`）的 thin jar 走 `java -cp <启动器 jar> <Main-Class>`，由启动器补齐运行库。
 - 不做（范围外）：
   - **不外挂第三方下载库**（架构红线，ADR-0001）。

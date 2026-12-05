@@ -208,6 +208,49 @@ class MavenServerJarFunctionalTest {
     }
 
     @Test
+    @DisplayName("快照坐标已有镜像且设置 *_JAR 覆盖时配置缓存下不应解析坐标")
+    fun snapshotCoordinateDoesNotResolveWhenJarOverrideIsSet() {
+        val coordinate = "com.example:never-resolvable:1.0.0-SNAPSHOT"
+        file("local-repo/.keep").writeText("")
+        mirrorOf(coordinate).apply {
+            parentFile.mkdirs()
+            writeText("stale-snapshot-mirror")
+        }
+        writeConsumerBuild(coordinate = coordinate, port = allocatePort(), extraBackendLines = "")
+        val overrideJar = file("override-server.jar").apply { writeBytes(createProbeServerJar()) }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withTestKitDir(testKitDir)
+            .withPluginClasspath()
+            .withEnvironment(System.getenv() + mapOf("MC_TESTKIT_E2E_PAPER_JAR" to overrideJar.absolutePath))
+            .withArguments("e2eSmoke", "--configuration-cache")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":e2eSmoke")?.outcome, result.output)
+        assertTrue(
+            result.output.contains("Configuration cache entry stored"),
+            "*_JAR 覆盖优先级最高：即使快照坐标已有镜像，也不应在配置缓存存储期解析坐标\n---- 输出 ----\n${result.output}",
+        )
+
+        val resolvedBytes = createProbeServerJar("resolved-after-override")
+        publishFakeArtifact("com.example", "never-resolvable", "1.0.0-SNAPSHOT", resolvedBytes)
+        val second = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withTestKitDir(testKitDir)
+            .withPluginClasspath()
+            .withEnvironment(System.getenv() - "MC_TESTKIT_E2E_PAPER_JAR")
+            .withArguments("e2eSmoke", "--configuration-cache")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, second.task(":e2eSmoke")?.outcome, second.output)
+        assertTrue(
+            resolvedBytes.contentEquals(mirrorOf(coordinate).readBytes()),
+            "覆盖撤销后配置缓存应按环境输入失效并重新解析坐标\n---- 输出 ----\n${second.output}",
+        )
+    }
+
+    @Test
     @DisplayName("设置 *_JAR 覆盖时应优先于 mavenServer 且不产生镜像")
     fun preferJarOverrideOverMavenServerCoordinate() {
         val coordinate = "com.example:fake-server:1.0.0"

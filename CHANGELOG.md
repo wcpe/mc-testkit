@@ -8,7 +8,7 @@
 
 ### 修复
 
-- **`mavenServer` / `mavenPlugin` 的 `-SNAPSHOT` 坐标会被陈旧镜像与 Gradle changing-module 缓存遮挡（FR-26）**：此前坐标一旦解析出 jar 并镜像进 `<mc-testkit-jars>/maven/...`，后续注册期直接命中镜像、不再查询仓库；即使绕过该镜像，Gradle 默认的 changing-module 缓存也可能继续复用旧快照。仓库发布新快照后，消费方验收因此仍在旧服务端 / 旧依赖插件上运行，结论失真。现快照坐标每次重新创建并解析 detached configuration，同时关闭 changing-module 缓存；解析结果仍原子刷新到同一镜像路径，但该镜像只作为最近一次解析的落盘副本与诊断位置，不再作为后续命中的权威来源。发布版坐标的镜像命中、离线复用与零仓库访问语义不变。
+- **`mavenServer` / `mavenPlugin` 的 `-SNAPSHOT` 坐标会被陈旧镜像与 Gradle changing-module 缓存遮挡（FR-26）**：此前坐标一旦解析出 jar 并镜像进 `<mc-testkit-jars>/maven/...`，后续注册期直接命中镜像、不再查询仓库；即使绕过该镜像，Gradle 默认的 changing-module 缓存也可能继续复用旧快照。仓库发布新快照后，消费方验收因此仍在旧服务端 / 旧依赖插件上运行，结论失真。现快照坐标每次重新创建并解析 detached configuration，同时关闭 changing-module 缓存；解析结果仍原子刷新到同一镜像路径，但该镜像只作为最近一次解析的落盘副本与诊断位置，不再作为后续命中的权威来源。发布版坐标的镜像命中、离线复用与零仓库访问语义不变；设置对应平台 `*_JAR` 覆盖时，被覆盖坐标即使在配置缓存构建下也不参与解析，覆盖有无作为配置缓存输入登记。
 
 ## [0.22.0] - 2026-12-02
 

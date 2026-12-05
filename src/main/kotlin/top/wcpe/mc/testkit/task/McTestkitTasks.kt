@@ -474,11 +474,23 @@ object McTestkitTasks {
      *
      * 去重后返回：同一坐标（如两个后端共用同一服务端构件）只需一份镜像与一份解析配置。
      */
-    private fun serverCoordinatesOf(extension: McTestkitExtension): List<String> =
-        (
-            extension.declaredBackends.mapNotNull { it.mavenServer } +
-                extension.declaredProxies.mapNotNull { it.mavenServer }
-            ).distinct()
+    private fun serverCoordinatesOf(extension: McTestkitExtension): Map<String, Set<String>> {
+        val coordinates = linkedMapOf<String, MutableSet<String>>()
+
+        fun register(coordinate: String?, platform: ProvisionPlatform) {
+            if (coordinate != null) {
+                coordinates.getOrPut(coordinate) { linkedSetOf() } += platform.jarEnv
+            }
+        }
+
+        extension.declaredBackends.forEach { backend ->
+            register(backend.mavenServer, ProvisionPlatform.fromId(backend.platform.name.lowercase()))
+        }
+        extension.declaredProxies.forEach { proxy ->
+            register(proxy.mavenServer, ProvisionPlatform.fromId(proxy.platform.name.lowercase()))
+        }
+        return coordinates.mapValues { it.value.toSet() }
+    }
 
     /**
      * 配置期一次性提取动作执行上下文快照（全部可序列化，供动作闭包安全捕获，兼容配置缓存）。

@@ -1,6 +1,7 @@
 package top.wcpe.mc.testkit.provision
 
 import top.wcpe.mc.testkit.contract.McTestkitDefaults
+import top.wcpe.mc.testkit.dsl.MavenCoordinate
 import java.io.File
 import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
@@ -48,8 +49,9 @@ class FixedMavenServerJarSource(
  * 解析优先级（对齐契约的"环境变量逃生口"，docs/API.md §3.3）：
  * 1. **`*_JAR` 覆盖存在** → 直接返回该路径、**全程不发网络、也不触碰 Maven 来源**（离线 / CI 友好；
  *    文件不存在则抛中文错误）。
- * 2. **Maven 坐标来源存在** → 命中**镜像**则直接复用（跳过解析）；否则取该坐标解析出的 jar 并
- *    **镜像**进 `<mc-testkit-jars>/maven/...`，下次即走命中分支。
+ * 2. **Maven 坐标来源存在** → 非快照坐标命中**镜像**则直接复用（跳过解析）；否则取该坐标解析出的 jar 并
+ *    **镜像**进 `<mc-testkit-jars>/maven/...`。`-SNAPSHOT` 坐标每次重新解析并刷新镜像，防止仓库里的
+ *    新快照被旧镜像遮挡。
  * 3. 否则定版本：`*_VERSION` 覆盖 >（后端）`MINECRAFT_VERSION` 覆盖 / [McTestkitDefaults.MINECRAFT_VERSION]
  *    缺省；BungeeCord 无版本 → 委托 [JarProvisionService] 经对应 API 解析构建 + 缓存命中复用 / 下载。
  *
@@ -111,7 +113,7 @@ class ServerJarProvisioner internal constructor(
     /**
      * 解析 Maven 坐标来源：镜像命中则复用，否则取坐标 jar 并镜像落盘。
      *
-     * 镜像文件对任务属**未声明输入**（与 env `*_JAR` 逃生口同口径：执行期取值、不进配置缓存输入集）。
+     * 镜像文件对任务属**未声明输入**；`*_JAR` 的具体路径在执行期取值，覆盖有无则由注册侧登记为配置缓存输入。
      * 故此处必须复核它仍在：镜像在「配置缓存条目被重用」期间被删掉时，宁可抛**中文错误**提示重跑，
      * 也绝不静默拿错文件或拿不到文件。
      */
@@ -121,10 +123,13 @@ class ServerJarProvisioner internal constructor(
         logger: (String) -> Unit,
     ): File {
         val mirror = cache.mavenJarFile(mavenServer.coordinate)
-        if (mirror.isFile) {
+        val snapshotCoordinate = MavenCoordinate.isSnapshot(mavenServer.coordinate)
+        if (mirror.isFile && !snapshotCoordinate) {
             logger("命中 maven 镜像：${platform.id} ${mavenServer.coordinate} → ${mirror.absolutePath}")
             return mirror
         }
+        // 快照版本是可变制品：镜像只能作为最近一次解析的落盘副本，不能作为命中来源，
+        // 否则仓库发布新快照后验收仍跑旧服务端。
         val resolved = mavenServer.file()
         check(resolved.isFile) {
             "Maven 坐标 ${mavenServer.coordinate} 解析结果不存在：${resolved.absolutePath}" +

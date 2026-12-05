@@ -70,6 +70,10 @@ object MavenCoordinate {
         return versionRejection(segments[2])
     }
 
+    /** 判断坐标版本段是否为 Maven 快照版本（`...-SNAPSHOT`，Maven 语义区分大小写）。 */
+    fun isSnapshot(coordinate: String): Boolean =
+        coordinate.split(':').getOrNull(2)?.endsWith("-SNAPSHOT") == true
+
     /** 版本段的可复现性校验：动态版本 / 区间一律拒绝，`-SNAPSHOT` 放行。 */
     private fun versionRejection(version: String): String? = when {
         version.contains('+') -> "版本含动态占位「+」（如 1.0.+），会破坏可复现性"

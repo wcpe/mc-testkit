@@ -144,7 +144,7 @@ mcTestkit {
 - 聚合 `e2eMatrix<Key>` dependsOn 全部场景任务，并用 `mustRunAfter` 串行，避免并行起多套 Paper
 - 矩阵名/条目 key 与既有 backend/scenario 撞名时配置期中文报错
 
-**节点运行时注入（FR-20/22）**：`BackendSpec` 提供 `env(name, value)`、`templateDirectory(envOrPath)`、`jvmArg(value)`、`javaAgent(envOrPath)` 与 `mavenServer(coordinate)`；`ProxySpec` 额外提供独立 `version`、`javaVersion`、`plugin(envOrPath)`、`env(name, value)`、`templateDirectory(envOrPath)`、`jvmArg(value)`、`javaAgent(envOrPath)` 与 `mavenServer(coordinate)`。`javaAgent` 在执行期优先按环境变量取值，否则按路径解析；同一节点重复声明同名 `env` 时后值覆盖前值，不同节点互不共享。`dependencies { }` 的语义不变，仍只把待测与依赖插件注入后端；代理插件只能经对应代理节点的 `plugin(...)` 声明。
+**节点运行时注入（FR-20/22）**：`BackendSpec` 提供 `env(name, value)`、`templateDirectory(envOrPath)`、`jvmArg(value)`、`javaAgent(envOrPath)` 与 `mavenServer(coordinate)`；`ProxySpec` 额外提供独立 `version`、`javaVersion`、`plugin(envOrPath)`、`env(name, value)`、`templateDirectory(envOrPath)`、`jvmArg(value)`、`javaAgent(envOrPath)` 与 `mavenServer(coordinate)`。`javaAgent` 在执行期优先按环境变量取值，否则按路径解析；同一节点重复声明同名 `env` 时后值覆盖前值，不同节点互不共享。`dependencies { }` 的语义不变，仍只把待测与依赖插件注入后端；代理插件只能经对应代理节点的 `plugin(...)` 声明。`mavenServer` 的非快照坐标命中镜像后可离线复用；`-SNAPSHOT` 坐标每次重新核对仓库并刷新镜像，避免验收被旧快照遮挡。设置对应平台的 `*_JAR` 覆盖时坐标不参与解析，即使在配置缓存构建下也不会被仓库可达性阻断。
 
 新增 `BackendSpec` / `ProxySpec` 的 `envOrPath` 先按环境变量名读取：非空环境值优先且不再回退；未设置或空值时把声明本身作为路径。绝对路径原样使用，相对路径相对应用插件的 `Project.projectDir` 解析；代理插件必须是存在的普通 `.jar` 文件，模板必须是存在的目录，否则在启动任务涉及的任一节点前中文失败。后端未声明节点模板时继续兼容旧全局 `MC_TESTKIT_E2E_SERVER_TEMPLATE_DIR`，声明后只使用节点模板。
 

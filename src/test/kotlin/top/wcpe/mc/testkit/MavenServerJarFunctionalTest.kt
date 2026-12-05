@@ -11,6 +11,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.util.jar.Attributes
+import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 import kotlin.test.Test
@@ -95,7 +96,7 @@ class MavenServerJarFunctionalTest {
      *
      * 该探针写框架结果文件为 PASS 后短暂存活，故 `e2e<Key>` 能判定通过——无需真实 Paper 服务端。
      */
-    private fun createProbeServerJar(): ByteArray {
+    private fun createProbeServerJar(marker: String = ""): ByteArray {
         val classPath = listOf(codeSourceFile(MavenServerProbeMain::class.java), codeSourceFile(Unit::class.java))
             .map { it.toURI().toString() }
             .joinToString(" ")
@@ -105,7 +106,13 @@ class MavenServerJarFunctionalTest {
             mainAttributes[Attributes.Name.CLASS_PATH] = classPath
         }
         val target = File.createTempFile("fake-server-", ".jar").apply { deleteOnExit() }
-        JarOutputStream(target.outputStream(), manifest).use { }
+        JarOutputStream(target.outputStream(), manifest).use { jar ->
+            if (marker.isNotEmpty()) {
+                jar.putNextEntry(JarEntry("probe-marker.txt"))
+                jar.write(marker.toByteArray())
+                jar.closeEntry()
+            }
+        }
         return target.readBytes()
     }
 
@@ -169,6 +176,78 @@ class MavenServerJarFunctionalTest {
                 "---- 输出 ----\n${second.output}",
         )
         assertTrue(mirror.isFile, "第二轮应继续复用镜像")
+    }
+
+    @Test
+    @DisplayName("快照坐标重跑应解析仓库新制品而不是复用旧镜像")
+    fun snapshotCoordinateResolvesUpdatedArtifactOnSecondRun() {
+        val coordinate = "com.example:fake-server:1.0.0-SNAPSHOT"
+        val firstBytes = createProbeServerJar("first-snapshot")
+        publishFakeArtifact("com.example", "fake-server", "1.0.0-SNAPSHOT", firstBytes)
+        writeConsumerBuild(coordinate = coordinate, port = allocatePort(), extraBackendLines = "")
+
+        val first = runner("e2eSmoke", "--configuration-cache").build()
+
+        assertEquals(TaskOutcome.SUCCESS, first.task(":e2eSmoke")?.outcome, first.output)
+        val mirror = mirrorOf(coordinate)
+        assertTrue(firstBytes.contentEquals(mirror.readBytes()), "首轮镜像应来自首个快照制品")
+
+        val secondBytes = createProbeServerJar("second-snapshot")
+        assertFalse(firstBytes.contentEquals(secondBytes), "测试前提：两个快照制品字节必须不同")
+        publishFakeArtifact("com.example", "fake-server", "1.0.0-SNAPSHOT", secondBytes)
+        val snapshotJar = file("local-repo/com/example/fake-server/1.0.0-SNAPSHOT/fake-server-1.0.0-SNAPSHOT.jar")
+        snapshotJar.setLastModified(System.currentTimeMillis() + 5_000)
+
+        val second = runner("e2eSmoke", "--configuration-cache").build()
+
+        assertEquals(TaskOutcome.SUCCESS, second.task(":e2eSmoke")?.outcome, second.output)
+        assertTrue(
+            secondBytes.contentEquals(mirror.readBytes()),
+            "快照坐标第二轮必须重新解析并刷新镜像，而不是复用首轮旧快照\n---- 输出 ----\n${second.output}",
+        )
+    }
+
+    @Test
+    @DisplayName("快照坐标已有镜像且设置 *_JAR 覆盖时配置缓存下不应解析坐标")
+    fun snapshotCoordinateDoesNotResolveWhenJarOverrideIsSet() {
+        val coordinate = "com.example:never-resolvable:1.0.0-SNAPSHOT"
+        file("local-repo/.keep").writeText("")
+        mirrorOf(coordinate).apply {
+            parentFile.mkdirs()
+            writeText("stale-snapshot-mirror")
+        }
+        writeConsumerBuild(coordinate = coordinate, port = allocatePort(), extraBackendLines = "")
+        val overrideJar = file("override-server.jar").apply { writeBytes(createProbeServerJar()) }
+
+        val result = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withTestKitDir(testKitDir)
+            .withPluginClasspath()
+            .withEnvironment(System.getenv() + mapOf("MC_TESTKIT_E2E_PAPER_JAR" to overrideJar.absolutePath))
+            .withArguments("e2eSmoke", "--configuration-cache")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":e2eSmoke")?.outcome, result.output)
+        assertTrue(
+            result.output.contains("Configuration cache entry stored"),
+            "*_JAR 覆盖优先级最高：即使快照坐标已有镜像，也不应在配置缓存存储期解析坐标\n---- 输出 ----\n${result.output}",
+        )
+
+        val resolvedBytes = createProbeServerJar("resolved-after-override")
+        publishFakeArtifact("com.example", "never-resolvable", "1.0.0-SNAPSHOT", resolvedBytes)
+        val second = GradleRunner.create()
+            .withProjectDir(projectDir)
+            .withTestKitDir(testKitDir)
+            .withPluginClasspath()
+            .withEnvironment(System.getenv() - "MC_TESTKIT_E2E_PAPER_JAR")
+            .withArguments("e2eSmoke", "--configuration-cache")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, second.task(":e2eSmoke")?.outcome, second.output)
+        assertTrue(
+            resolvedBytes.contentEquals(mirrorOf(coordinate).readBytes()),
+            "覆盖撤销后配置缓存应按环境输入失效并重新解析坐标\n---- 输出 ----\n${second.output}",
+        )
     }
 
     @Test

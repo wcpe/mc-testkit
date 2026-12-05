@@ -49,6 +49,12 @@
   - 框架不管理仓库，故**不会**替消费方补仓库或凭据；报错只做归因（坐标拼写 / 仓库未在 settings 声明 / 凭据缺失）。
 - **不改动**：任务命名、env 前缀、控制协议、结果文件格式均不变；`pluginUnderTest` / `plugin(...)` 语义与优先级不变（纯加法，SemVer minor）。v1 **不做** `pluginUnderTest` 的坐标形式。
 
+## 补充（2026-12-05）：`-SNAPSHOT` 坐标禁用 changing-module 缓存
+
+快照版本是 Maven 语义下的可变制品。为保证消费方验收能看到仓库里的新快照，`mavenPlugin` 与 `mavenServer` 共用
+的 detached configuration 对 `-SNAPSHOT` 坐标设置 `cacheChangingModulesFor(0, TimeUnit.SECONDS)`；发布版坐标行为不变。
+这不改变「拒绝动态版本与版本区间」的边界：快照仍不是可复现制品，只是不再被 Gradle 依赖缓存长期遮挡。
+
 ## 备选方案
 
 - **复用 `provision/` 下载基建**：该基建面向「平台 + 版本」的服务端 / 代理 jar，接的是 PaperMC API 与 Spigot Jenkins，不通用；扩成通用依赖下载器要自己实现 POM 解析、传递依赖、仓库顺序与鉴权，落选。

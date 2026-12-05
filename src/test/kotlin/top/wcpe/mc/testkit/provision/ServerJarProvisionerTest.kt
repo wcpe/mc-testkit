@@ -328,6 +328,34 @@ class ServerJarProvisionerTest {
     }
 
     @Test
+    @DisplayName("快照坐标已有镜像时仍应重新解析并刷新镜像")
+    fun snapshotCoordinateRefreshesExistingMirror() {
+        val cache = isolatedCache()
+        val provisioner = provisionerWith(cache)
+        val coordinate = "cn.allinmc:folia-paperclip:1.20.1-0.0.2-SNAPSHOT:mojmap"
+        val mirror = cache.mavenJarFile(coordinate).apply {
+            parentFile?.mkdirs()
+            writeText("stale-snapshot")
+        }
+        val fresh = coordinateSource("fresh-snapshot")
+        var resolveCalls = 0
+        val source = object : MavenServerJarSource {
+            override val coordinate: String = coordinate
+
+            override fun file(): File {
+                resolveCalls++
+                return fresh
+            }
+        }
+
+        val resolved = provisioner.resolve("folia", "1.20.1", source)
+
+        assertEquals(mirror.absoluteFile, resolved.absoluteFile)
+        assertEquals(1, resolveCalls, "快照坐标不得被既有镜像短路")
+        assertEquals("fresh-snapshot", mirror.readText(), "镜像应被刷新为本次解析结果")
+    }
+
+    @Test
     @DisplayName("设置 JAR 覆盖时应优先于 Maven 坐标来源且不解析坐标")
     fun preferJarOverrideOverMavenServer() {
         val cache = isolatedCache()

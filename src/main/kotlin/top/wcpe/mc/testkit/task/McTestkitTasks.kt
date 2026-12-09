@@ -867,6 +867,22 @@ object McTestkitTasks {
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 try {
+                    // Velocity 经代理场景的直连入口在执行期即拒绝（不静默挂到结果超时）：
+                    // prepare 已把后端写成 velocity modern-forwarding，直连玩家连接一律被
+                    // 「This server requires you to connect with Velocity」拒收——bot / driver 永远连不上，
+                    // 场景断言桩又在代理侧，后端不会写出结果文件，直连入口在该形态下**构造上无意义**，
+                    // 跑下去只会空转整个结果超时（默认 600s）再报一个误导性的「后端未写结果」。
+                    // Waterfall / BungeeCord 直连仍能握手（spigot.yml bungeecord 模式不拒直连），
+                    // 后端自测型消费方可能故意用直连入口调试后端逻辑，故只拦截 Velocity 一族。
+                    if (viaProxy?.platform == ProxyPlatform.VELOCITY) {
+                        throw GradleException(
+                            "mcTestkit 场景「${scenario.name}」声明了经 Velocity 代理（via = \"${viaProxy.name}\"），" +
+                                "直连入口对本形态构造上无效：后端已被写成 velocity modern-forwarding，" +
+                                "直连玩家连接一律被拒收，场景桩又在代理侧、后端不会写出结果文件。" +
+                                "请改用经代理入口 ${McTestkitTaskNames.verifyVia(scenario.name, viaProxy.name)}" +
+                                "（bot / driver 会连代理端口走完整转发链）。",
+                        )
+                    }
                     // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截）：上一步前置钩子已起外部依赖，
                     // 若此刻因监管判失败而抛出，外层 finally 的场景后钩子仍能收尾那些依赖——
                     // 不放进 try 就会变成「前置起了资源、启动检查拦截、收尾钩子被整任务跳过」的泄漏。

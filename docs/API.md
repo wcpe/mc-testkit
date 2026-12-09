@@ -785,7 +785,7 @@ module.exports = async function runBatchScenario(context) {
    漏一个就会出现「场景 N+1 的驱动被场景 N 的门挡住」的静默卡死，表象是批量超时。
 2. **per-scenario bootstrap 接缝**：基类新增 `protected open fun onScenarioRearmed(requester: Player?, newScenarioId: String)`，rearm 成功后回调（`requester` = 触发 rearm 的 bot 玩家，READY 可直接发给它）。消费方覆盖它做装备发放 / READY 重发 / 超时 arm 等每场景初始化——比挂在 join 时刻干净（后续场景 bot join 时桩尚未 rearm）。
 3. **场景驱动的启动以 rearm 后为准**：join 处理器只做装备（inventory / 权限），**场景驱动的启动挂在业务动作 / 断言触发路径上而不是 join 时刻**。bot 侧的驱动顺序是「先 rearm 再驱动」，桩侧收到的第一个业务动作必然在 rearm 之后——只要消费方桩把「武装玩家」与「开始判定」都挂在业务动作上，就没有错位。**join 即时型（现状模板形态）不适用批量后续场景**——批量场景的桩逻辑要按 rearm 驱动型重排。
-4. **动态读当前场景**：`onHarnessEnabled` 只跑一次，其内解析的场景只是首场景。批量下不得把 `scenario` 缓存为单一值驱动所有逻辑，而要在触发点动态读当前 `scenarioId`（基类的 `scenarioId` 字段是 volatile 可见的 protected）。
+4. **动态读当前场景**：`onHarnessEnabled` 只跑一次，其内解析的场景只是首场景。批量下不得把 `scenario` 缓存为单一值驱动所有逻辑，而要在触发点动态读当前 `scenarioId`（基类的 `scenarioId` 字段是 volatile 可见的 protected 镜像，状态机重指后由基类同步，只读不写）。
 
 落地建议：先做 2 场景 pilot 验证消费方桩改造模式，再铺开几十格。
 

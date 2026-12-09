@@ -52,12 +52,29 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     private static final Charset CHANNEL_CHARSET = Charset.forName("UTF-8");
 
     /**
+     * 编排下发的场景 id（未下发为 null；serve 空闲时为空闲保留 id）。
+     *
+     * <p>状态本体在 {@link #scenarioController}；本字段是对消费方可见的<b>镜像</b>
+     * （API 契约承诺子类可在触发点动态读当前场景），每次重指后由基类同步，
+     * 消费方只读不写——写它不会回流状态机，属于误用。
+     */
+    protected volatile String scenarioId = McTestkitEnv.scenarioIdOrNull();
+
+    /**
+     * 结果文件：env 下发优先（写到 verify 读取处），未下发回退 config.yml 的 result-file。
+     *
+     * <p>镜像性质同 {@link #scenarioId}。
+     */
+    protected volatile File resultFile;
+
+    /**
      * 常驻批量的场景状态机：幂等门 + 触发者 + 场景 id/结果文件的复位与重指。
      *
      * <p>抽成独立 POJO（{@link ScenarioRearmController}）的理由见该类注释：
      * 纯 JVM 单测拿不到插件实例（paper-api 构造链双重封锁），状态机下沉后
-     * 复位/重指/钩子时序可零反射直测。消费方子类不直接读这里的字段——
-     * 判定写文件、READY、回执等协议动作全部由本基类包办。
+     * 复位/重指/钩子时序可零反射直测。判定写文件、READY、回执等协议动作全部
+     * 由本基类经状态机包办；{@link #scenarioId}/{@link #resultFile} 两个 protected
+     * 字段只是给消费方读的镜像，每次状态变动后同步。
      */
     private final ScenarioRearmController scenarioController = new ScenarioRearmController(
         McTestkitEnv.scenarioIdOrNull(), this::getLogger, this::onScenarioRearmed);
@@ -131,6 +148,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         }
         String resultName = fromConfig == null || fromConfig.isEmpty() ? DEFAULT_RESULT_FILE : fromConfig;
         scenarioController.resultFile = fromEnv != null ? new File(fromEnv) : new File(getDataFolder(), resultName);
+        this.resultFile = scenarioController.resultFile;
 
         // 命令通道在 serve 空闲判断之前接上：它在 serve 下同样有用（人手测时也能驱动 console 命令），
         // 而注册本身不驱动、不判定、不关服，不违背 serve「桩空闲」的语义。
@@ -884,8 +902,10 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      */
     protected void rearmScenario(Player requester, String newScenarioId, String newResultFilePath) {
         // 复位与重指绑定的一体时序（先松门、再切字段、最后回调钩子）在状态机里，
-        // 纯 JVM 测试直接钉它；本方法只剩委托。
+        // 纯 JVM 测试直接钉它；本方法只剩委托与镜像同步。
         scenarioController.rearm(requester, newScenarioId, newResultFilePath);
+        this.scenarioId = scenarioController.scenarioId;
+        this.resultFile = scenarioController.resultFile;
     }
 
     /**

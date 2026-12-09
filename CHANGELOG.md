@@ -4,6 +4,16 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 修复
+
+- **velocity 经代理场景的直连入口任务构造上无效却照常注册，跑它只会挂到超时**：声明 `via` 为 Velocity 的场景同时注册直连 `e2e<Key>` 与经代理 `e2e<Key>Via<Proxy>` 两个入口，但直连对本形态结构性无意义——后端按 velocity modern-forwarding 写入后一律拒收直连玩家连接，场景桩又驻在代理侧、后端不会写出结果文件。此前误跑直连任务（包括按 task 名规律想当然地调用）只能等到超时才知道不对，且表象（超时）与真实原因（形态无效）完全脱节。现直连入口执行前 fail-fast，异常信息直接给出应使用的经代理任务名；Waterfall/Bungee 不加守卫——其直连握手仍可用于后端自测调试。回归锚点：`VelocityViaDirectEntryGuardTest`（velocity 直连失败且输出指引、waterfall 直连不受影响）。
+
+### 重构
+
+- **全项目反射清零（禁反射规则核销）**：① harness-core 的 Folia 调度器与 adventure 回执原先走 `getMethod`/`invoke`——目标 API 在 compileOnly 的 folia-api/paper-api 类路径上编译期全部可见，属规则点名的误判；新增 `FoliaRuntimeSupport`/`AdventureRuntimeSupport` 静态门面集中封装，门面参数用 Object 是类加载隔离所需（带类型的参数会进基类常量池，Paper/Spigot 上类验证期即加载失败），宿主版本差异不做反射探测——首次执行的 LinkageError 即探针，负结果按进程缓存。② 复位/重指状态机下沉为 `ScenarioRearmController` 纯 POJO：paper-api 插件构造链双重封锁（无参构造校验类加载器、四参构造依赖服务端加载器设施），纯 JVM 任何路径拿不到插件实例，此前测试只能靠 `Unsafe.allocateInstance` 加反射注入字段；下沉后测试用正常 `new` 直测真代码，`PersistentBatchPluginTest`/`PersistentBatchReinforcementTest` 重写为零反射 POJO 测试并新增「钩子在状态就位后回调」时序用例。③ `AttachCommand` 的 jline 类路径枚举改静态类引用、`PtyAttachConsoleSmokeTest` 依赖可见性探测改类文件资源查找。消费方兼容：protected 字段 `scenarioId`/`resultFile` 保留为只读镜像（状态机变动后基类同步），API 契约不变。回归锚点：harness-core 全部单测与根项目 `./gradlew build` 全绿。
+
 ## [0.23.1] - 2026-12-05
 
 ### 修复

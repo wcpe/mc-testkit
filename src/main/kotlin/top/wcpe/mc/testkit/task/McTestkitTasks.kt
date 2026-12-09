@@ -3165,9 +3165,9 @@ object McTestkitTasks {
     /**
      * 常驻批量任务体：起服一次 → 逐场景循环{清结果→起 bot→等结果→收集→停 bot→清场} → 停服一次。
      *
-     * 与 [runBackendForeground] 的本质区别：结果文件出现**不再**意味着「可以杀服」，只意味着
+     * 与 `runBackendForeground` 的本质区别：结果文件出现**不再**意味着「可以杀服」，只意味着
      * 「这一场景判定完」；进程树收尾延迟到全部成员跑完（或中止）后统一执行一次。
-     * [runBackendForeground] 是单场景模型，逐字节保留——批量是它之外的独立方法（加法非破坏）。
+     * `runBackendForeground` 是单场景模型，逐字节保留——批量是它之外的独立方法（加法非破坏）。
      *
      * 收尾结构的两个刻意决策：
      * 1. `stopProcessTreeQuietly` 在内层 finally——即使中途某场景超时抛出，服务端也被统一收掉。

@@ -16,7 +16,7 @@ import java.nio.charset.StandardCharsets
 /**
  * 场景钩子的运行时支撑：起后台进程、等端口 / 日志就绪、发 HTTP、按 pid 收尾。
  *
- * 这些是钩子的**副作用实现**，与 DSL 声明分离（[ScenarioHooks] 只承载声明值）。
+ * 这些是钩子的**副作用实现**，与 DSL 声明分离（声明值由 `ScenarioHooks.kt` 一侧的数据类承载）。
  * 独立成对象便于单测直接驱动，不必构造 Gradle 环境。
  */
 internal object ScenarioHookRuntime {

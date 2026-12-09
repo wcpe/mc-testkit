@@ -108,7 +108,7 @@ fun bungeeClusterProxyConfigYml(
 }
 
 /**
- * 压测经代理（压测编排）：N 个 listener **一端口对一后端**——listener[i] 的 `priorities` 钉到对应后端、
+ * 压测经代理（压测编排）：N 个 listener **一端口对一后端**——`listener[i]` 的 `priorities` 钉到对应后端、
  * `force_default_server` 钉服，故连某 listener 端口的 bot **钉死在该后端**（不 `/server` 切换）。
  * `servers` 段含全部后端供路由。
  *

@@ -98,7 +98,7 @@ internal fun provisionStagedServerJar(runDirectory: File, key: String): File =
  * `Class-Path` 清单，把服务端 jar 与全部注入运行库接进来（同时规避 Windows 命令行长度限制）。
  * 两条路径的 jar 都相对运行目录给出（见 [launchArgument]），以免 Windows 下命令行里的非 ASCII 字符被吞。
  *
- * 在 [runDirectory] 运行（cwd）。日志重定向到运行目录下 `<key>.log`，合并 stderr。
+ * 在 `runDirectory` 运行（cwd）。日志重定向到运行目录下 `<key>.log`，合并 stderr。
  * 不在此连真服 / 判定（结果以桩写出的结果文件为权威，见 verify/）。
  */
 object ServerLauncher {

@@ -259,10 +259,10 @@ object PtyStubConsole {
 
     /** 逐个探测关键依赖是否可见（缺失说明桩 jar 的 Class-Path 没接全）。 */
     private fun describeDeps(): String = PROBED_CLASSES.joinToString(",") { name ->
-        val state = runCatching {
-            Class.forName(name, false, PtyStubConsole::class.java.classLoader)
-            "ok"
-        }.getOrElse { "missing" }
+        // 类可见性探测用资源查找而不是 Class.forName：类文件资源在 classpath 上存在与否
+        // 与类加载可见性等价（同一份 jar 内容），且纯资源查找不触发类初始化、全程零反射。
+        val resource = name.replace('.', '/') + ".class"
+        val state = if (PtyStubConsole::class.java.classLoader.getResource(resource) != null) "ok" else "missing"
         "$name=$state"
     }
 }

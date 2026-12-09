@@ -20,7 +20,7 @@ private const val HANDSHAKE_TIMEOUT_MILLIS = 5_000
  * 附加控制台端点（服务端侧）：在回环地址上开一个端口，把一个**已经连着终端的客户端**桥接到
  * PTY 里那个服务端的 stdin/stdout 上。
  *
- * 为什么需要它：让服务端真正拿到终端要靠 PTY（见 [PseudoTerminal]），而「把终端切到原始模式、
+ * 为什么需要它：让服务端真正拿到终端要靠 PTY（见 [top.wcpe.mc.testkit.provision.PseudoTerminal]），而「把终端切到原始模式、
  * 搬运按键」这件事只能由开发者自己终端里的进程做——Gradle 守护进程拿不到终端（实测见 ADR-0022）。
  * 端点只做**字节搬运**，不理解、不改写任何内容：补全 / 历史 / 行编辑全部由服务端的 JLine 完成。
  *

@@ -867,6 +867,22 @@ object McTestkitTasks {
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 try {
+                    // Velocity 经代理场景的直连入口在执行期即拒绝（不静默挂到结果超时）：
+                    // prepare 已把后端写成 velocity modern-forwarding，直连玩家连接一律被
+                    // 「This server requires you to connect with Velocity」拒收——bot / driver 永远连不上，
+                    // 场景断言桩又在代理侧，后端不会写出结果文件，直连入口在该形态下**构造上无意义**，
+                    // 跑下去只会空转整个结果超时（默认 600s）再报一个误导性的「后端未写结果」。
+                    // Waterfall / BungeeCord 直连仍能握手（spigot.yml bungeecord 模式不拒直连），
+                    // 后端自测型消费方可能故意用直连入口调试后端逻辑，故只拦截 Velocity 一族。
+                    if (viaProxy?.platform == ProxyPlatform.VELOCITY) {
+                        throw GradleException(
+                            "mcTestkit 场景「${scenario.name}」声明了经 Velocity 代理（via = \"${viaProxy.name}\"），" +
+                                "直连入口对本形态构造上无效：后端已被写成 velocity modern-forwarding，" +
+                                "直连玩家连接一律被拒收，场景桩又在代理侧、后端不会写出结果文件。" +
+                                "请改用经代理入口 ${McTestkitTaskNames.verifyVia(scenario.name, viaProxy.name)}" +
+                                "（bot / driver 会连代理端口走完整转发链）。",
+                        )
+                    }
                     // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截）：上一步前置钩子已起外部依赖，
                     // 若此刻因监管判失败而抛出，外层 finally 的场景后钩子仍能收尾那些依赖——
                     // 不放进 try 就会变成「前置起了资源、启动检查拦截、收尾钩子被整任务跳过」的泄漏。
@@ -2642,7 +2658,7 @@ object McTestkitTasks {
             logFile = logFile,
             startOffset = snapshot.tailStart,
             onLine = { line -> ConsoleOutput.forView(line)?.let { ctx.info("[$logLabel] $it") } },
-            onError = { ctx.logger.debug("[mc-testkit] $it") },
+            onError = { ctx.logger.debug("[mc-testkit] 日志尾部读取异常：$it") },
         )
         val session = ServeConsoleSession(
             commands = snapshot.commands,
@@ -3149,9 +3165,9 @@ object McTestkitTasks {
     /**
      * 常驻批量任务体：起服一次 → 逐场景循环{清结果→起 bot→等结果→收集→停 bot→清场} → 停服一次。
      *
-     * 与 [runBackendForeground] 的本质区别：结果文件出现**不再**意味着「可以杀服」，只意味着
+     * 与 `runBackendForeground` 的本质区别：结果文件出现**不再**意味着「可以杀服」，只意味着
      * 「这一场景判定完」；进程树收尾延迟到全部成员跑完（或中止）后统一执行一次。
-     * [runBackendForeground] 是单场景模型，逐字节保留——批量是它之外的独立方法（加法非破坏）。
+     * `runBackendForeground` 是单场景模型，逐字节保留——批量是它之外的独立方法（加法非破坏）。
      *
      * 收尾结构的两个刻意决策：
      * 1. `stopProcessTreeQuietly` 在内层 finally——即使中途某场景超时抛出，服务端也被统一收掉。
@@ -4158,7 +4174,7 @@ object McTestkitTasks {
  *
  * 直连 `e2e<场景>` 与经代理 `e2e<场景>Via<代理>` **共用**同一个 `<场景>.properties`，而
  * `prepareE2e<场景>` 一次构建只跑一次、跑在两者之前。因此清理点必须落在**每次起服前**
- * （见 [runBackendForeground]），只放在 prepare 里会让同一条命令里的第二个入口一进轮询就
+ * （见 `runBackendForeground`），只放在 prepare 里会让同一条命令里的第二个入口一进轮询就
  * 看到上一个入口写下的旧文件，直接读成 PASS。
  */
 internal fun clearPreviousScenarioResult(resultsDir: File, scenario: String) {

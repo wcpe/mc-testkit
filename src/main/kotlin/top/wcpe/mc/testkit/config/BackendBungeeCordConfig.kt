@@ -10,7 +10,7 @@ import java.io.File
  * 2. `spigot.yml`：`settings.bungeecord: true`（接受代理转发的握手）。
  * 3. `config/paper-global.yml`：`proxies.bungee-cord.online-mode: false`（按转发 UUID 处理）。
  *
- * **版本感知（多版本服务端拉起）**：[version] 决定第三件写哪个文件——1.19+ 写 `config/paper-global.yml`（已有逻辑保留），
+ * **版本感知（多版本服务端拉起）**：`version` 决定第三件写哪个文件——1.19+ 写 `config/paper-global.yml`（已有逻辑保留），
  * 1.13–1.18 写 `paper.yml`，1.7–1.12 跳过（BungeeCord 模式经 `spigot.yml` 即可）。`server.properties` 的
  * overrides 经 [ServerProperties.versionAwareOverrides] 按版本过滤不支持的键。
  *

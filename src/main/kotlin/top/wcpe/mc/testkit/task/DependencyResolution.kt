@@ -36,7 +36,7 @@ data class DependencyDeclarations(
     val pluginUnderTestSelfJar: Boolean = false,
     val mavenPlugins: List<String> = emptyList(),
     /**
-     * 依赖插件的**产物来源**（[DependenciesSpec.plugin] 的 `from` 形式，ADR-0026）：
+     * 依赖插件的**产物来源**（[top.wcpe.mc.testkit.dsl.DependenciesSpec] 的 plugin `from` 形式，ADR-0026）：
      * 构建期已确定的 jar 文件绝对路径，按声明顺序。
      *
      * 与 [plugins] 并列：依赖插件可以有多个，各自来源形式独立。

@@ -15,7 +15,7 @@ import java.io.File
  * 3. **`JAVA_HOME`**：未设专属变量时回退。
  * 4. **当前 JVM**：上述变量都未设时回退到 [javaExecutable]（运行编排插件的同一 JDK）。
  *
- * 纯函数边界：env 取值经注入的 [readEnv] 取值器，不直接读 `System.getenv`，便于穷举单测。
+ * 纯函数边界：env 取值经注入的 `readEnv` 取值器，不直接读 `System.getenv`，便于穷举单测。
  */
 object JavaRuntimeSelector {
 

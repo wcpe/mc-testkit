@@ -539,8 +539,8 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      *
      * <p>该 API 自 Paper 1.16 起提供；更早的纯 Spigot / 老 Paper 上不存在，此时回退到真实
      * console 发送者，{@code output} 只报执行结果说明。回退是**降级而非失败**：命令照常执行，
-     * 只是拿不到业务输出。用反射调用是因为 harness-core 的编译目标是 Java 8 且要跨
-     * 1.7.10–1.21 运行，直接调 {@code createCommandSender} 会在缺该方法的服务端上抛
+     * 只是拿不到业务输出。宿主版本差异的运行期守卫细节见 {@link AdventureRuntimeSupport}：
+     * 桩要跨 1.7.10–1.21 运行，未经守卫直接调 {@code createCommandSender} 会在缺该方法的服务端上抛
      * {@code NoSuchMethodError}，把「降级」变成「崩溃」。
      *
      * @param requester 触发者（回执发回给他；已离线时只记日志）
@@ -698,7 +698,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      * 一次 {@code fail()} 都走不到，外部只表现为「断言永远超时」，与真正的失败原因毫无关系。
      *
      * <p>故这里按运行时选路：Folia 走 {@code AsyncScheduler.runNow}，否则回退 Bukkit。
-     * <b>两条路都包在同一个 try 里</b>——只要调度器投递失败（反射签名对不上、Folia 版本差异
+     * <b>两条路都包在同一个 try 里</b>——只要调度器投递失败（方法签名对不上、Folia 版本差异
      * 导致链接失败、拿不到 BukkitScheduler 等），一律退回独立线程，保证任务仍会执行。
      * 静默不执行会让结论永远不出现，那是这里最不能接受的失败形态。
      */
@@ -715,8 +715,8 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         } catch (RuntimeException | LinkageError e) {
             // 两条路都要兜底，不能只兜 Bukkit 那条。
             //
-            // 反射分支的失败形态尤其隐蔽：invokeScheduler 在方法签名对不上时抛
-            // IllegalStateException，而它若在 try 之外就会一路抛给调用方——对异步断言而言，
+            // Folia 分支的失败形态尤其隐蔽：调度器方法签名对不上时链接失败，
+            // 而它若在 try 之外就会一路抛给调用方——对异步断言而言，
             // 抛点落在聊天事件处理器里，区域线程 / 事件总线只会把它记进日志，断言体一次都不执行，
             // 也就一次 fail() 都不会走，外部看到的仍然只有「断言永远超时」。
             //
@@ -781,7 +781,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     /**
      * 取区域调度器（仅 Folia 非 null）。
      *
-     * <p>反射获取，编译期不依赖 Folia 专有类——桩要能同时跑在两种服务端上。
+     * <p>经 {@link FoliaRuntimeSupport} 静态门面调用，编译期不直接依赖 Folia 专有类——桩要能同时跑在两种服务端上。
      *
      * @return 区域调度器；非 Folia 返回 {@code null}
      */
@@ -949,13 +949,13 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     }
 
     /**
-     * 反射解析 Folia 的 {@code AsyncScheduler}；非 Folia（Paper）返回 null。
+     * 解析 Folia 的 {@code AsyncScheduler}；非 Folia（Paper）返回 null。
      *
      * <p>与 {@link #resolveFoliaScheduler()} 分开解析：两者是不同的调度器对象
      * （{@code GlobalRegionScheduler} 跑主线程 / 全局区域，{@code AsyncScheduler} 跑异步），
      * 不能共用一个缓存字段，否则异步任务会被塞进主线程调度器而卡住 tick。
      *
-     * <p>缓存一个哨兵值区分「已确认非 Folia」与「还没查过」，避免每次调用都走一遍反射。
+     * <p>缓存一个哨兵值区分「已确认非 Folia」与「还没查过」，避免每次调用都重走解析。
      */
     private Object resolveFoliaAsyncScheduler() {
         Object cached = foliaAsyncScheduler;

@@ -35,33 +35,28 @@ internal object AttachCommand {
         return File(File(System.getProperty("java.home"), "bin"), executable).absolutePath
     }
 
-    /** 客户端运行所需的类路径：客户端、Kotlin，以及 JLine 与其原生 provider / 原生库的代码源。 */
+    /**
+     * 客户端运行所需的类路径：客户端、Kotlin，以及 JLine 与其原生 provider / 原生库的代码源。
+     *
+     * 四类全部是 implementation / 其传递依赖，编译期可见，故按禁反射规则直接静态引用
+     * （`Xxx::class.java` 只触发类装载、不触发初始化，对终端库无副作用）——
+     * 原先按名 Class.forName 双类加载器兜底的写法，对「与插件同一类加载器的编译期依赖」
+     * 没有任何额外保证，只多付一层间接。
+     */
     fun classpathEntries(): List<File> {
-        val classes = buildList {
-            add(ServeConsoleAttach::class.java)
-            add(Unit::class.java)
-            JLINE_RUNTIME_CLASS_NAMES.mapNotNullTo(this) { loadClass(it) }
-        }
+        val classes = listOf(
+            ServeConsoleAttach::class.java,
+            Unit::class.java,
+            org.jline.terminal.Terminal::class.java,
+            org.jline.terminal.TerminalBuilder::class.java,
+            // Windows 上 JLine 只有拿到原生 provider 才认得出真终端（否则退化成 dumb 并被客户端拒绝）；
+            // JLine 3.30 按 `META-INF/jline/providers/{name}` 按名加载，故取已按该约定注册的 terminal-jni。
+            org.jline.terminal.impl.jni.JniTerminalProvider::class.java,
+            org.jline.nativ.JLineNativeLoader::class.java,
+        )
         return classes
             .mapNotNull { it.protectionDomain?.codeSource?.location }
             .map { File(it.toURI()) }
             .distinctBy { it.absolutePath }
     }
-
-    /** 从当前插件类加载器可见的代码中定位运行时依赖，不依赖本机缓存路径。 */
-    private fun loadClass(name: String): Class<*>? = sequenceOf(
-        ServeConsoleAttach::class.java.classLoader,
-        Thread.currentThread().contextClassLoader,
-    ).filterNotNull().mapNotNull { loader ->
-        runCatching { Class.forName(name, false, loader) }.getOrNull()
-    }.firstOrNull()
-
-    private val JLINE_RUNTIME_CLASS_NAMES = listOf(
-        "org.jline.terminal.Terminal",
-        "org.jline.terminal.TerminalBuilder",
-        // Windows 上 JLine 只有拿到原生 provider 才认得出真终端（否则退化成 dumb 并被客户端拒绝）；
-        // JLine 3.30 按 `META-INF/jline/providers/{name}` 按名加载，故取已按该约定注册的 terminal-jni。
-        "org.jline.terminal.impl.jni.JniTerminalProvider",
-        "org.jline.nativ.JLineNativeLoader",
-    )
 }

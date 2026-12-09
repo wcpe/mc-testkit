@@ -6,6 +6,8 @@
 
 ## [未发布]
 
+## [0.23.2] - 2026-12-10
+
 ### 修复
 
 - **velocity 经代理场景的直连入口任务构造上无效却照常注册，跑它只会挂到超时**：声明 `via` 为 Velocity 的场景同时注册直连 `e2e<Key>` 与经代理 `e2e<Key>Via<Proxy>` 两个入口，但直连对本形态结构性无意义——后端按 velocity modern-forwarding 写入后一律拒收直连玩家连接，场景桩又驻在代理侧、后端不会写出结果文件。此前误跑直连任务（包括按 task 名规律想当然地调用）只能等到超时才知道不对，且表象（超时）与真实原因（形态无效）完全脱节。现直连入口执行前 fail-fast，异常信息直接给出应使用的经代理任务名；Waterfall/Bungee 不加守卫——其直连握手仍可用于后端自测调试。回归锚点：`VelocityViaDirectEntryGuardTest`（velocity 直连失败且输出指引、waterfall 直连不受影响）。

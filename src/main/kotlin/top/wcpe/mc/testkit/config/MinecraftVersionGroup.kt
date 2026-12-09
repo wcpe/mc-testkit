@@ -4,7 +4,7 @@ package top.wcpe.mc.testkit.config
  * Minecraft 版本分组常量与查询函数（多版本服务端拉起）。
  *
  * 定义 8 个代表版本（覆盖 Legacy → Modern → PaperConfig 三段），并按版本段分组提供查询函数，
- * 供 [ServerProperties.versionAwareOverrides] / [PaperConfigAdapter] / [JavaRuntimeSelector] /
+ * 供 [ServerProperties.versionAwareOverrides] / [PaperConfigAdapter] / [top.wcpe.mc.testkit.provision.JavaRuntimeSelector] /
  * bot 版本范围校验等版本感知逻辑共用。纯函数、不耦合 Gradle，便于穷举单测。
  *
  * 分组边界（按 Minecraft 版本号 major.minor.patch 比较）：

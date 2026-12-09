@@ -2658,7 +2658,7 @@ object McTestkitTasks {
             logFile = logFile,
             startOffset = snapshot.tailStart,
             onLine = { line -> ConsoleOutput.forView(line)?.let { ctx.info("[$logLabel] $it") } },
-            onError = { ctx.logger.debug("[mc-testkit] $it") },
+            onError = { ctx.logger.debug("[mc-testkit] 日志尾部读取异常：$it") },
         )
         val session = ServeConsoleSession(
             commands = snapshot.commands,
@@ -4174,7 +4174,7 @@ object McTestkitTasks {
  *
  * 直连 `e2e<场景>` 与经代理 `e2e<场景>Via<代理>` **共用**同一个 `<场景>.properties`，而
  * `prepareE2e<场景>` 一次构建只跑一次、跑在两者之前。因此清理点必须落在**每次起服前**
- * （见 [runBackendForeground]），只放在 prepare 里会让同一条命令里的第二个入口一进轮询就
+ * （见 `runBackendForeground`），只放在 prepare 里会让同一条命令里的第二个入口一进轮询就
  * 看到上一个入口写下的旧文件，直接读成 PASS。
  */
 internal fun clearPreviousScenarioResult(resultsDir: File, scenario: String) {

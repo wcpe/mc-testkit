@@ -181,6 +181,6 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
 
     private companion object {
         private const val HEARTBEAT_INTERVAL_MILLIS = 15_000L
-        val logger = Logging.getLogger(RunOutputService::class.java)
+        val logger: org.gradle.api.logging.Logger = Logging.getLogger(RunOutputService::class.java)
     }
 }

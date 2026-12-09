@@ -37,6 +37,9 @@ internal fun interface PortAvailabilityProbe : java.io.Serializable {
  */
 private object DefaultPortAvailabilityProbe : PortAvailabilityProbe {
 
+    /** 反序列化收敛回单例（probe 经任务闭包进配置缓存图，反序列化不得造出第二实例）。 */
+    private fun readResolve(): Any = DefaultPortAvailabilityProbe
+
     /** 连接探测超时（毫秒）：只判「有没有人接」，不等待真实握手。 */
     private const val CONNECT_TIMEOUT_MS = 300
 

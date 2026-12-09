@@ -30,7 +30,7 @@ internal fun interface ConsoleLineHandler {
  *
  * 之所以需要它：`ProcessBuilder` 只把子进程 stdout/stderr 接到日志文件，**stdin 没有任何接线**，
  * 终端输入不会自己到达服务端控制台——serve 挂住后敲 `stop` / `say` 全无反应，只能另开终端跑
- * `stop<Key>Serve` 或 Ctrl+C（[ServerLauncher] 不设 stdin 重定向，见其 launch）。
+ * `stop<Key>Serve` 或 Ctrl+C（[top.wcpe.mc.testkit.provision.ServerLauncher] 不设 stdin 重定向，见其 launch）。
  *
  * 结束路径都是**安静**的，不刷屏、不抛：
  * - 来源 EOF（`./gradlew serveDev < /dev/null`、CI 无终端、Gradle 会话结束）：正常返回；

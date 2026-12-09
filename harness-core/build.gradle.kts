@@ -30,7 +30,14 @@ java {
 }
 
 dependencies {
-    compileOnly("io.papermc.paper:paper-api:1.20.1-R0.1-SNAPSHOT")
+    // folia-api 取代 paper-api 作为 compileOnly：它是 paper-api 的超集（Folia 是 Paper 分支，
+    // 多出 RegionScheduler / AsyncScheduler / GlobalRegionScheduler 等专有类型）。
+    // 静态调用面（FoliaRuntimeSupport / AdventureRuntimeSupport）编译期需要这些类型可见；
+    // 运行期不随构件分发（compileOnly 不传递），非 Folia 宿主靠链接守卫降级。
+    compileOnly("dev.folia:folia-api:1.20.1-R0.1-SNAPSHOT")
+    // adventure-text-serializer-plain 在 paper-api/folia-api 里只是 BOM 约束而非真实依赖，
+    // 命令反馈的纯文本转换编译期需要它可见（运行期由 Paper 一族服务端提供）。
+    compileOnly("net.kyori:adventure-text-serializer-plain:4.14.0")
 
     testImplementation(platform("org.junit:junit-bom:5.10.2"))
     testImplementation("org.junit.jupiter:junit-jupiter")

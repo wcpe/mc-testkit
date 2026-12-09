@@ -1,6 +1,5 @@
 package top.wcpe.mc.testkit.harness;
 
-import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -13,8 +12,6 @@ import org.bukkit.plugin.messaging.PluginMessageListener;
 import java.io.File;
 import java.nio.charset.Charset;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
 /**
  * mc-testkit E2E 桩插件公共基类（共享胶水构件）。
@@ -33,7 +30,7 @@ import java.util.function.Consumer;
  *       <b>投主线程</b>以服务端 console 身份执行，并通过同一通道回
  *       {@code E2E_CMD_DONE:<id>:<PASS|FAIL>:<output>}。消费方无需任何接线；</li>
  *   <li>调度：{@link #runLater(long, Runnable)} / {@link #runOnMainThread(Runnable)} 兼容
- *       Paper（Bukkit 调度器）与 Folia（GlobalRegionScheduler，反射调用、编译期不依赖 Folia 专有类）。</li>
+ *       Paper（Bukkit 调度器）与 Folia（{@link FoliaRuntimeSupport} 静态门面，编译期不依赖 Folia 专有类）。</li>
  * </ul>
  *
  * <p>消费方继承本类，在 {@link #onHarnessEnabled()} 里驱动 / 判定自己的业务场景；
@@ -55,22 +52,15 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     private static final Charset CHANNEL_CHARSET = Charset.forName("UTF-8");
 
     /**
-     * 编排下发的场景 id（未下发为 null；serve 空闲时为空闲保留 id）。
+     * 常驻批量的场景状态机：幂等门 + 触发者 + 场景 id/结果文件的复位与重指。
      *
-     * <p>去 final 化（volatile）：常驻批量模式下 {@link #rearmScenario(Player, String, String)}
-     * 会在运行期把它重指到下一个场景；普通「每场景起停」车道下启动期赋值后不再变。
+     * <p>抽成独立 POJO（{@link ScenarioRearmController}）的理由见该类注释：
+     * 纯 JVM 单测拿不到插件实例（paper-api 构造链双重封锁），状态机下沉后
+     * 复位/重指/钩子时序可零反射直测。消费方子类不直接读这里的字段——
+     * 判定写文件、READY、回执等协议动作全部由本基类包办。
      */
-    protected volatile String scenarioId = McTestkitEnv.scenarioIdOrNull();
-
-    /**
-     * 结果文件：env 下发优先（写到 verify 读取处），未下发回退 config.yml 的 result-file。
-     *
-     * <p>volatile 理由同 {@link #scenarioId}：常驻批量模式运行期随场景一起重指。
-     */
-    protected volatile File resultFile;
-
-    /** 判定是否已结束（幂等门：防重复写结果文件 / 重复关服）。 */
-    private final AtomicBoolean finished = new AtomicBoolean(false);
+    private final ScenarioRearmController scenarioController = new ScenarioRearmController(
+        McTestkitEnv.scenarioIdOrNull(), this::getLogger, this::onScenarioRearmed);
 
     /**
      * 是否启用常驻批量复用模式。
@@ -104,7 +94,8 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      */
     private final McTestkitServerAssertions assertions = new McTestkitServerAssertions();
 
-    /** Folia 全局区域调度器（仅 Folia 运行时非 null；反射取，避免编译期依赖 Folia 专有类）。 */
+
+    /** Folia 全局区域调度器（仅 Folia 运行时非 null；非 Folia 缓存 {@link #NOT_FOLIA} 哨兵）。 */
     private volatile Object foliaGlobalScheduler;
 
     /** Folia 异步调度器（{@code AsyncScheduler}）；非 Folia 时缓存 {@link #NOT_FOLIA} 哨兵。 */
@@ -139,7 +130,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
             fromConfig = getConfig().getString("result-file", "result.properties");
         }
         String resultName = fromConfig == null || fromConfig.isEmpty() ? DEFAULT_RESULT_FILE : fromConfig;
-        this.resultFile = fromEnv != null ? new File(fromEnv) : new File(getDataFolder(), resultName);
+        scenarioController.resultFile = fromEnv != null ? new File(fromEnv) : new File(getDataFolder(), resultName);
 
         // 命令通道在 serve 空闲判断之前接上：它在 serve 下同样有用（人手测时也能驱动 console 命令），
         // 而注册本身不驱动、不判定、不关服，不违背 serve「桩空闲」的语义。
@@ -215,7 +206,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
 
     /** 判定是否已结束（消费方据此短路重复驱动 / 重复上报）。 */
     protected final boolean isFinished() {
-        return finished.get();
+        return scenarioController.finished.get();
     }
 
     /**
@@ -323,13 +314,6 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      *
      * @param name 断言名
      */
-    /**
-     * 最近一次触发断言的玩家：用于把完成回执发回给<b>触发者</b>。
-     *
-     * <p>记玩家而不是广播：断言是点对点触发-应答，发给全服会让无关的机器人与玩家
-     * 也收到控制消息，而控制协议本就该只走这条点对点的边。
-     */
-    private volatile Player assertionCaller;
 
     private void runServerAssertion(String name) {
         if (isFinished()) {
@@ -422,7 +406,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      * @param passed 是否通过
      */
     private void notifyAssertionDone(String name, boolean passed) {
-        Player caller = assertionCaller;
+        Player caller = scenarioController.assertionCaller;
         if (caller == null || !caller.isOnline()) {
             return;
         }
@@ -464,7 +448,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
             return false;
         }
         String name = message.substring(prefix.length()).trim();
-        assertionCaller = player;
+        scenarioController.assertionCaller = player;
         // 取证优先分流：它是"只看一眼"，绝不能走到判定路径上（那会写 PASS 并关服，
         // 把机器人随后的真实结论吞掉）。协议前缀相同，行为截然不同。
         java.util.function.Supplier<String> probe = probes.get(name);
@@ -489,7 +473,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
 
     /** 发送就绪信号：{@code E2E_READY:<scenario>}，通知机器人可开始驱动。 */
     protected final void sendReady(Player player) {
-        String id = scenarioId == null ? "" : scenarioId;
+        String id = scenarioController.scenarioId == null ? "" : scenarioController.scenarioId;
         sendControlMessage(player, McTestkitProtocol.readyMessage(id));
     }
 
@@ -620,72 +604,38 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         sendCommandDone(requester, McTestkitProtocol.commandDone(id, passed, output));
     }
 
+    /** Adventure 反馈通道可用性：0 未探测 / 1 可用 / -1 不可用（宿主不兼容，进程内不变，缓存安全）。 */
+    private volatile int adventureFeedbackState = 0;
+
     /**
      * 取一个能把命令输出回传的 sender；拿不到就退回真实 console sender。
      *
      * <p>走 Paper 的 {@code Server#createCommandSender(Consumer)}：它返回
-     * {@code FeedbackForwardingSender}，命令写的每一行都会转给这个消费者。用反射调用有两个
-     * 硬理由，缺一不可：
-     *
-     * <ol>
-     *   <li><b>版本兼容</b>：该方法在 Paper 1.16+ 才有，纯 Spigot / 更早的 Paper 上没有。
-     *       直接调用会在这些服务端上抛 {@code NoSuchMethodError}，把「降级」变成「崩溃」。</li>
-     *   <li><b>Java 8 字节码</b>：harness-core 编译目标是 Java 8 且跨 1.7.10–1.21 运行，
-     *       编译期不假设该方法存在更安全。</li>
-     * </ol>
+     * {@code FeedbackForwardingSender}，命令写的每一行都会转给这个消费者。该方法与
+     * adventure 类型在编译类路径上可见，按禁反射规则静态调用（见
+     * {@link AdventureRuntimeSupport}）；「纯 Spigot 无 adventure、老 Paper 无此方法」
+     * 的宿主差异由运行期守卫处理——首次执行抛 {@link LinkageError} 一族即缓存否定结论，
+     * 降级到 console sender，命令照常执行只是拿不到业务输出。不告警：
+     * 这是预期内的版本差异，不是故障。</p>
      *
      * <p>消费者收到的 {@code Component} 转成纯文本再收集：回执是给断言与日志看的，
-     * 保留颜色码会让「输出里到底写了什么」更难读。
+     * 保留颜色码会让「输出里到底写了什么」更难读。</p>
      *
      * @param captured 收集命令输出的列表（按服务端调用顺序）
      * @return 能捕获输出的 sender；该服务端不支持时返回真实 console sender（此时列表保持为空）
      */
     private CommandSender commandFeedbackSender(final java.util.List<String> captured) {
         CommandSender console = getServer().getConsoleSender();
-        try {
-            java.lang.reflect.Method create = getServer().getClass()
-                .getMethod("createCommandSender", java.util.function.Consumer.class);
-            Object sender = create.invoke(getServer(), new java.util.function.Consumer<Object>() {
-                @Override
-                public void accept(Object component) {
-                    String text = componentText(component);
-                    if (text != null && !text.trim().isEmpty()) {
-                        captured.add(text.trim());
-                    }
-                }
-            });
-            if (sender instanceof CommandSender) {
-                return (CommandSender) sender;
-            }
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
-            // 该方法不存在（纯 Spigot / 老 Paper）或签名不同：降级到 console sender，
-            // 命令照常执行，只是拿不到业务输出。不告警——这是预期内的版本差异，不是故障。
-        }
-        return console;
-    }
-
-    /**
-     * 把 Adventure {@code Component} 转成不带颜色码的纯文本。
-     *
-     * <p>同样用反射：harness-core 不能编译期依赖 Adventure（旧服务端没有），
-     * 而 {@code PlainTextComponentSerializer} 在 Paper 各版本上都在。
-     *
-     * @param component Adventure 组件
-     * @return 纯文本；转换失败时返回 {@code null}（调用方会跳过这一行）
-     */
-    private String componentText(Object component) {
-        if (component == null) {
-            return null;
+        if (adventureFeedbackState < 0) {
+            return console;
         }
         try {
-            Class<?> serializerClass =
-                Class.forName("net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer");
-            Object serializer = serializerClass.getMethod("plainText").invoke(null);
-            Object text = serializerClass.getMethod("serialize", Class.forName("net.kyori.adventure.text.Component"))
-                .invoke(serializer, component);
-            return text == null ? null : text.toString();
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
-            return null;
+            CommandSender sender = AdventureRuntimeSupport.createCapturingSender(getServer(), captured);
+            adventureFeedbackState = 1;
+            return sender;
+        } catch (RuntimeException | LinkageError e) {
+            adventureFeedbackState = -1;
+            return console;
         }
     }
 
@@ -712,7 +662,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         Object folia = resolveFoliaScheduler();
         if (folia != null) {
             // GlobalRegionScheduler.runDelayed(Plugin, Consumer<ScheduledTask>, long)；delay 须 >= 1
-            invokeScheduler(folia, "runDelayed", this, (Consumer<Object>) ignored -> task.run(), Math.max(1L, delayTicks));
+            FoliaRuntimeSupport.runDelayed(folia, this, task, delayTicks);
         } else {
             getServer().getScheduler().runTaskLater(this, task, delayTicks);
         }
@@ -739,7 +689,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         try {
             if (folia != null) {
                 // AsyncScheduler.runNow(Plugin, Consumer<ScheduledTask>)
-                invokeScheduler(folia, "runNow", this, (Consumer<Object>) ignored -> task.run());
+                FoliaRuntimeSupport.runNow(folia, this, task);
             } else {
                 getServer().getScheduler().runTaskAsynchronously(this, task);
             }
@@ -765,7 +715,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         Object folia = resolveFoliaScheduler();
         if (folia != null) {
             // GlobalRegionScheduler.run(Plugin, Consumer<ScheduledTask>)
-            invokeScheduler(folia, "run", this, (Consumer<Object>) ignored -> task.run());
+            FoliaRuntimeSupport.run(folia, this, task);
         } else {
             getServer().getScheduler().runTask(this, task);
         }
@@ -796,16 +746,14 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         if (regionScheduler != null) {
             // 用 `execute(Plugin, Location, Runnable)`，不用 `run(Plugin, World, Consumer)`。
             //
-            // 三条实测理由（folia-api 1.20.1 的真实签名，已用 javap 核对）：
-            // 1. `execute` 是接口的**抽象方法**，`run(Plugin, World, …)` 只是 default 方法；
-            //    `Class#getMethod` 在实现类上找 default 接口方法会落空。
-            // 2. `run` 的抽象形态要求区块坐标 `(Plugin, World, int, int, Consumer)`，
+            // 两条理由（folia-api 1.20.1 的真实签名，已用 javap 核对）：
+            // 1. `run` 的世界形态要求区块坐标 `(Plugin, World, int, int, Consumer)`，
             //    而这里表达的是"在某世界的线程上跑一下"，没有特定区块。
-            // 3. `execute` 直接收 `Runnable`，不需要再包一层 Consumer。
+            // 2. `execute` 直接收 `Runnable`，不需要再包一层 Consumer。
             //
             // Location 取世界出生点：`execute(Plugin, Location, Runnable)` 会按该位置
             // 解析出所属区域，正是我们要的那条线程。
-            invokeScheduler(regionScheduler, "execute", this, world.getSpawnLocation(), task);
+            FoliaRuntimeSupport.execute(regionScheduler, this, world.getSpawnLocation(), task);
         } else {
             // Paper：世界操作本来就在主线程，等价于直接投递。
             runOnMainThread(task);
@@ -819,15 +767,24 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      *
      * @return 区域调度器；非 Folia 返回 {@code null}
      */
+    private volatile Object foliaRegionScheduler;
+
+    /** 解析 Folia 区域调度器；非 Folia 返回 null（否定结论经 {@link #resolveFoliaScheduler()} 的哨兵缓存）。 */
     private Object resolveRegionScheduler() {
         if (resolveFoliaScheduler() == null) {
             return null;
         }
+        Object cached = foliaRegionScheduler;
+        if (cached != null) {
+            return cached;
+        }
         try {
-            Object server = getServer();
-            java.lang.reflect.Method m = server.getClass().getMethod("getRegionScheduler");
-            return m.invoke(server);
-        } catch (ReflectiveOperationException e) {
+            Object resolved = FoliaRuntimeSupport.regionScheduler(getServer());
+            foliaRegionScheduler = resolved;
+            return resolved;
+        } catch (LinkageError | RuntimeException e) {
+            // 全局调度器在而区域调度器不在的组合不预期存在；万一遇上按不可用降级并缓存
+            // （主线程投递兜底语义不变），但每次重试成本不过一次静态调用，不另设哨兵。
             getLogger().warning("[E2E] 取不到 RegionScheduler：" + e.getMessage());
             return null;
         }
@@ -852,7 +809,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
     protected static final long DEFAULT_SHUTDOWN_DELAY_TICKS = 20L;
 
     private void finish(String status, String message, Map<String, String> details) {
-        if (!finished.compareAndSet(false, true)) {
+        if (!scenarioController.finished.compareAndSet(false, true)) {
             return;
         }
         if (McTestkitResultWriter.STATUS_PASS.equals(status)) {
@@ -861,7 +818,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
             getLogger().severe("[E2E][FAIL] " + message);
         }
         try {
-            new McTestkitResultWriter(resultFile).write(status, message, details);
+            new McTestkitResultWriter(scenarioController.resultFile).write(status, message, details);
         } catch (RuntimeException e) {
             // 结果文件是测试结论唯一真源，写失败必须出声（但不再抛给 onEnable 链路，避免掩盖场景本身）
             getLogger().severe("写入 E2E 结果文件失败：" + e.getMessage());
@@ -872,7 +829,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         if (isPersistentBatchEnabled()) {
             // 常驻批量模式：结论已落盘，不关服——复位幂等门待命，让同一进程接着判定下一个场景。
             // 同样留空隙再复位：回执（E2E_ASSERT_DONE）要先发出去，复位不能抢在它前面。
-            getLogger().info("[E2E] 常驻批量模式：结论已写，桩复位待命（不关服），场景=" + scenarioId);
+            getLogger().info("[E2E] 常驻批量模式：结论已写，桩复位待命（不关服），场景=" + scenarioController.scenarioId);
             if (delay <= 0) {
                 runOnMainThread(this::resetForNextScenario);
             } else {
@@ -899,9 +856,7 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      * 写出<b>新的</b>结果文件（此时 {@link #resultFile} 通常已被 {@link #rearmScenario} 重指）。
      */
     protected void resetForNextScenario() {
-        finished.set(false);
-        assertionCaller = null;
-        getLogger().info("[E2E] 常驻批量：桩已复位待命（幂等门已松开），场景=" + scenarioId);
+        scenarioController.resetForNextScenario();
     }
 
     /**
@@ -928,15 +883,9 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
      * @param newResultFilePath 新结果文件绝对路径
      */
     protected void rearmScenario(Player requester, String newScenarioId, String newResultFilePath) {
-        // 复位与重指绑定：rearm 即「上一场景终结」，幂等门必须在切字段之前松开，
-        // 否则切完字段后新场景的第一条断言就会被旧门挡住。
-        resetForNextScenario();
-        String old = this.scenarioId;
-        this.scenarioId = newScenarioId;
-        this.resultFile = new File(newResultFilePath);
-        getLogger().info("[E2E] 常驻批量：重指场景 " + old + " -> " + newScenarioId
-            + "，结果文件 -> " + newResultFilePath);
-        onScenarioRearmed(requester, newScenarioId);
+        // 复位与重指绑定的一体时序（先松门、再切字段、最后回调钩子）在状态机里，
+        // 纯 JVM 测试直接钉它；本方法只剩委托。
+        scenarioController.rearm(requester, newScenarioId, newResultFilePath);
     }
 
     /**
@@ -956,19 +905,25 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
         // 默认空实现：消费方按需覆盖
     }
 
-    /** 反射解析 Folia 全局区域调度器；非 Folia（Paper）返回 null。 */
+    /**
+     * 解析 Folia 全局区域调度器；非 Folia（Paper / Spigot）返回 null。
+     *
+     * <p>访问器在 compileOnly 的 folia-api 上编译期可见，故静态调用（{@link FoliaRuntimeSupport}）
+     * 而非反射探测：非 Folia 宿主的 Server 实现没有此方法，首次执行抛 {@link NoSuchMethodError}
+     * （{@link LinkageError} 一族）即确认非 Folia——否定结论以 {@link #NOT_FOLIA} 哨兵缓存，
+     * 进程内宿主平台不变，不会每次调用都重投一次。</p>
+     */
     private Object resolveFoliaScheduler() {
         Object cached = foliaGlobalScheduler;
         if (cached != null) {
-            return cached;
+            return cached == NOT_FOLIA ? null : cached;
         }
         try {
-            // RegionizedServer 是 Folia 专有类：存在即判定为 Folia 运行时（Paper 无此类）
-            Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
-            Object resolved = Bukkit.getServer().getClass().getMethod("getGlobalRegionScheduler").invoke(Bukkit.getServer());
+            Object resolved = FoliaRuntimeSupport.globalRegionScheduler(getServer());
             foliaGlobalScheduler = resolved;
             return resolved;
-        } catch (Throwable ignored) {
+        } catch (LinkageError | RuntimeException e) {
+            foliaGlobalScheduler = NOT_FOLIA;
             return null;
         }
     }
@@ -988,12 +943,10 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
             return cached == NOT_FOLIA ? null : cached;
         }
         try {
-            // RegionizedServer 是 Folia 专有类：存在即判定为 Folia 运行时（Paper 无此类）
-            Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
-            Object resolved = Bukkit.getServer().getClass().getMethod("getAsyncScheduler").invoke(Bukkit.getServer());
+            Object resolved = FoliaRuntimeSupport.asyncScheduler(getServer());
             foliaAsyncScheduler = resolved;
             return resolved;
-        } catch (Throwable ignored) {
+        } catch (LinkageError | RuntimeException e) {
             foliaAsyncScheduler = NOT_FOLIA;
             return null;
         }
@@ -1001,35 +954,6 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
 
     /** {@link #resolveFoliaAsyncScheduler()} 的「确认非 Folia」哨兵（与「还没查过」区分开）。 */
     private static final Object NOT_FOLIA = new Object();
-
-    /** 反射调用 Folia 调度器方法（避免编译期依赖 Folia 专有类型）。 */
-    private static void invokeScheduler(Object scheduler, String method, Object... args) {
-        Class<?>[] paramTypes = new Class<?>[args.length];
-        for (int i = 0; i < args.length; i++) {
-            Object arg = args[i];
-            if (arg instanceof Plugin) {
-                paramTypes[i] = Plugin.class;
-            } else if (arg instanceof org.bukkit.Location) {
-                // RegionScheduler.execute(Plugin, Location, Runnable) 的第二个参数。
-                //
-                // 漏掉这一支会让 Location 被当成 Consumer 去找签名，于是
-                // `getMethod("execute", Plugin, Consumer, Consumer)` 永远找不到，
-                // 报"反射调用 Folia 调度器失败"——而真正原因只是参数类型没覆盖到。
-                paramTypes[i] = org.bukkit.Location.class;
-            } else if (arg instanceof Runnable) {
-                paramTypes[i] = Runnable.class;
-            } else if (arg instanceof Long) {
-                paramTypes[i] = Long.TYPE;
-            } else {
-                paramTypes[i] = Consumer.class;
-            }
-        }
-        try {
-            scheduler.getClass().getMethod(method, paramTypes).invoke(scheduler, args);
-        } catch (Throwable t) {
-            throw new IllegalStateException("反射调用 Folia 调度器失败：" + method, t);
-        }
-    }
 
     /**
      * 命令通道的入站监听器（FR-30，ADR-0027）：解出 {@code <id>:<command>} 并投主线程执行。

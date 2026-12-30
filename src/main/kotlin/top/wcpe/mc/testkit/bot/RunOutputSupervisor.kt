@@ -183,6 +183,10 @@ internal class RunOutputSupervisor(
     fun admittedTotalOf(process: Process): Int =
         children.firstOrNull { it.process === process }?.admittedTotal ?: 0
 
+    /** 仅供回归测试等待指定子孙的真实登记，不向监管器注入句柄。 */
+    @Synchronized
+    fun observes(process: Process, descendant: ProcessHandle): Boolean = descendant in child(process).tree
+
     /**
      * 测试诊断探针：当前观察树的尺寸与快照对照，用于排查平台相关的计数异常。
      * 返回每个登记进程的「观察树尺寸 / 累计准入 / 树内句柄仍存活数」。生产逻辑不读。
@@ -206,11 +210,10 @@ internal class RunOutputSupervisor(
         if (roots.isEmpty()) return
         val byPid = HashMap<Long, ProcessHandle>(snapshot.size * 2)
         snapshot.forEach { byPid[it.pid()] = it }
-        // 快照本身就是「当前谁活着」的权威名单：判死不依赖 isAlive 的平台语义，
-        // 以「句柄是否在快照中」为准（详见 pruneTree 注释）。
+        // 快照只覆盖当前仍能沿父子关系找到的进程。根退出后，已登记的子孙可能脱离这棵树。
         val aliveSet = snapshot.toHashSet()
         // 先剔除观察树里确认已死的子孙，使 [MAX_DESCENDANTS] 溢出口径反映「当前存活多少」而非「累计过多少」
-        // （见 Child.tree 注解）。即便本次 snapshot 为空也要剔——那恰恰说明此刻没有存活子孙、死条目该清掉。
+        // （见 Child.tree 注解）。对于已退出的根，仍须按句柄核对已脱离进程树的子孙。
         children.forEach { if (!it.retired) pruneTree(it, aliveSet) }
         if (snapshot.isEmpty()) return
         parents.keys.retainAll(aliveSet)
@@ -255,7 +258,7 @@ internal class RunOutputSupervisor(
     /**
      * 把 [c] 观察树里**确认已死**的子孙条目剔除，使 [MAX_DESCENDANTS] 溢出口径反映当前存活数而非累计值。
      *
-     * 判死同时看两个来源，任一判死即剔除：
+     * 根进程仍在时，同时检查两个来源：
      * 1. **快照比对**——`current().descendants()` 是「此刻哪些子孙活着」的名单，句柄不在其中即已退出；
      * 2. **`ProcessHandle.isAlive`**——直接问句柄本身。
      *
@@ -266,12 +269,12 @@ internal class RunOutputSupervisor(
      *   死条目同样剔不掉（实测诊断输出 `tree=4 aliveInTree=0` —— 树满 4 个、按 isAlive 全是死的，
      *   却因仍在快照中而逃过剔除）。
      *
-     * 两者取并（任一判死）即可覆盖这两种失效：活进程必然同时在快照中且 isAlive 为 true，
-     * 不会被误剔。`ProcessHandle.equals` 核对 pid 与启动时刻，pid 复用的旧句柄不会与快照里的新进程混淆。
+     * 根退出后，另一棵树触发的扫描可能已看不到继承管道的进程。此时保留仍存活的已登记句柄，
+     * 直到退出或主动收尾。`ProcessHandle.equals` 核对 pid 与启动时刻，pid 复用的旧句柄不会与快照里的新进程混淆。
      */
     private fun pruneTree(c: Child, aliveSet: Set<ProcessHandle>) {
         if (c.tree.isEmpty()) return
-        c.tree.removeIf { handle -> handle !in aliveSet || !handle.isAlive }
+        c.tree.removeIf { handle -> !handle.isAlive || (handle !in aliveSet && c.process.isAlive) }
     }
 
     private fun ownerOf(

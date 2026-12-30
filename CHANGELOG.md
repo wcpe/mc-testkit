@@ -6,6 +6,8 @@
 
 ## [未发布]
 
+## [0.26.0] - 2026-12-30
+
 ### 新增
 
 - 增加 Mineflayer 兼容运行时选择、mcbot 角色收尾和 chat、look、moveTo 基础动作的 Kotlin 接口。

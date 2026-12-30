@@ -172,6 +172,26 @@ class McbotBinaryResolverTest {
     }
 
     @Test
+    @DisplayName("热缓存摘要正确但程序自报版本错误时，在线和离线均拒绝且不重新下载")
+    fun rejectsMismatchedCachedVersionWithoutFallback() {
+        val cached = from(fixture(version)).resolve(version, null, cache, false)
+        val resolver = McbotDistribution(
+            download = { _, _, _ -> throw AssertionError("版本探测失败后不能静默下载") },
+            probe = {
+                assertEquals(cached, it, "应只探测当前版本的缓存程序")
+                report.replace(version, "v0.34.0")
+            },
+        )
+        for (offline in listOf(true, false)) {
+            val failure = assertFailsWith<IllegalStateException>("错误版本必须拒绝") {
+                resolver.resolve(version, null, cache, offline)
+            }
+            assertTrue("缓存 $version" in failure.message.orEmpty(), "应指出出错的缓存版本")
+        }
+        assertEquals(version, cached.readText(), "探测失败不得替换缓存")
+    }
+
+    @Test
     @DisplayName("离线拒绝损坏缓存且不探测不联网，在线恢复后重新校验")
     fun repairsOnlyOnline() {
         var probes = 0
@@ -227,8 +247,15 @@ class McbotBinaryResolverTest {
             { raw: String -> raw.substringBeforeLast(",{") + "]}" },
         )) {
             val source = fixture(version, invalid)
-            assertFailsWith<IllegalStateException> { from(source).resolve(version, null, cache, false) }
-            assertFalse(cache.walk().any { it.name == platform.file })
+            val resolver = McbotDistribution(
+                download = { _, target, _ ->
+                    assertTrue(target.name in setOf(MANIFEST, CHECKSUMS), "清单异常时不应下载程序")
+                    source.resolve(target.name).copyTo(target)
+                },
+                probe = { throw AssertionError("清单异常时不应探测程序") },
+            )
+            assertFailsWith<IllegalStateException>("错误清单必须拒绝") { resolver.resolve(version, null, cache, false) }
+            assertFalse(cache.walk().any { it.name == platform.file }, "清单异常时不应交付程序")
         }
     }
 

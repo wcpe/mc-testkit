@@ -928,7 +928,7 @@ object McTestkitTasks {
                     try {
                         // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
                         try {
-                            if (native != null) native.stop(ctx) else if (hasBots) stopScenarioBots(ctx, scenario)
+                            if (hasBots) runtime.stop(ctx, scenario)
                         } finally {
                             if (hasDrivers) stopScenarioDrivers(ctx, scenario)
                         }

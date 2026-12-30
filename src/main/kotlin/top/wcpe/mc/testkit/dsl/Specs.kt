@@ -205,13 +205,28 @@ class ProxySpec(val name: String) {
  */
 @McTestkitDsl
 class BotSpec(val role: String? = null) : java.io.Serializable {
+    private var scenarioName = "未绑定"
+
+    internal constructor(role: String?, scenarioName: String) : this(role) {
+        this.scenarioName = scenarioName
+    }
+
     internal var nativeBot: McbotSpec? = null
         private set
 
+    private var explicitScript = false
+
+    /** 显式选择默认脚本路径，继续使用当前的 action、身份和环境声明。 */
+    fun mineflayer() {
+        require(nativeBot == null && !explicitScript) { "每个 bot 只能选择一次运行时" }
+        explicitScript = true
+    }
+
     /** 显式选择原生运行时；没有此块时仍使用原来的 Mineflayer 脚本。 */
     fun mcbot(configure: McbotSpec.() -> Unit) {
-        require(nativeBot == null) { "同一 bot 只能声明一次 mcbot" }
-        nativeBot = McbotSpec().apply(configure)
+        require(!explicitScript) { "每个 bot 只能选择一次运行时" }
+        nativeBot?.invalid("mcbot", "同一 bot 只能声明一次 mcbot")
+        nativeBot = McbotSpec().also { it.bind(scenarioName, role) }.apply(configure)
     }
 
     /** 机器人用户名。 */
@@ -408,17 +423,17 @@ class ScenarioSpec(val name: String) : java.io.Serializable {
     /** 首个机器人声明（向后兼容单 bot 读取 + 压测取首个）；null 表示无机器人。 */
     val botSpec: BotSpec? get() = mutableBots.firstOrNull()
 
-    /** 声明该场景由一个匿名 mineflayer 机器人驱动。 */
+    /** 声明该场景由一个匿名机器人驱动。 */
     fun bot(configure: BotSpec.() -> Unit) {
-        mutableBots += BotSpec().apply(configure)
+        mutableBots += BotSpec(null, name).apply(configure)
     }
 
     /**
-     * 声明该场景由一个**具名角色** mineflayer 机器人驱动（单场景多 bot）。同场景声明多个 bot 时须各有唯一
+     * 声明该场景由一个**具名角色**机器人驱动（单场景多 bot）。同场景声明多个 bot 时须各有唯一
      * role（异质角色，如 `admin` / `target`）；role 兼作该 bot 的日志/pid/username 基名。
      */
     fun bot(role: String, configure: BotSpec.() -> Unit) {
-        mutableBots += BotSpec(role).apply(configure)
+        mutableBots += BotSpec(role, name).apply(configure)
     }
 
     private val mutableDrivers = mutableListOf<DriverSpec>()

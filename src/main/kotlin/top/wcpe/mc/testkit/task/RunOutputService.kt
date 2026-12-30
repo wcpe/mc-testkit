@@ -27,16 +27,29 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     private val runId = UUID.randomUUID().toString()
 
     // 配置缓存会给不同任务反序列化出不同上下文。用本次构建共享的服务交接进程。
-    private val sessions = java.util.concurrent.ConcurrentHashMap<File, BotSession>()
+    private val processes = java.util.concurrent.ConcurrentHashMap<File, McbotProcess>()
+    private val scripts = java.util.concurrent.ConcurrentHashMap<File, MineflayerSession>()
 
-    internal fun registerBot(key: File, session: BotSession) {
-        check(sessions.putIfAbsent(key, session) == null) { "mcbot 会话已存在" }
+    internal fun registerScript(key: File, session: MineflayerSession) {
+        check(scripts.putIfAbsent(key, session) == null) { "Mineflayer 角色已存在" }
     }
 
-    internal fun botSession(key: File): BotSession = checkNotNull(sessions[key]) { "mcbot 会话尚未启动" }
+    internal fun detachScript(key: File, session: MineflayerSession) {
+        scripts.remove(key, session)
+    }
 
-    internal fun releaseBot(key: File) {
-        sessions.remove(key)?.close()
+    internal fun stopScript(key: File) {
+        scripts.remove(key)?.close()
+    }
+
+    internal fun registerProcess(key: File, process: McbotProcess) {
+        check(processes.putIfAbsent(key, process) == null) { "mcbot 进程已存在" }
+    }
+
+    internal fun botProcess(key: File): McbotProcess = checkNotNull(processes[key]) { "mcbot 进程尚未启动" }
+
+    internal fun releaseProcess(key: File) {
+        processes.remove(key)?.close()
     }
 
     /**
@@ -164,8 +177,10 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
 
     override fun close() {
         // 若只执行了启动任务或后端任务被跳过，仍应先走 IPC 正常收尾。
-        sessions.keys.toList().forEach { key ->
-            runCatching { releaseBot(key) }.onFailure { budget.fail("RUN_FAIL mcbot-cleanup") }
+        // 未配对收尾的脚本仍由监管器检测和报告，不能在构建结束时静默吞掉遗留进程。
+        scripts.clear()
+        processes.keys.toList().forEach { key ->
+            runCatching { releaseProcess(key) }.onFailure { budget.fail("RUN_FAIL mcbot-cleanup") }
         }
         heartbeatThreads.values.forEach { it.interrupt() }
         heartbeatThreads.values.forEach { it.join(2000) }

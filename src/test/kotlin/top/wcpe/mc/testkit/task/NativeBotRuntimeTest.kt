@@ -4,6 +4,8 @@ import org.gradle.api.GradleException
 import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.io.TempDir
+import top.wcpe.mc.testkit.bot.BotEvent
+import top.wcpe.mc.testkit.dsl.BotSpec
 import top.wcpe.mc.testkit.dsl.McbotSpec
 import top.wcpe.mc.testkit.dsl.ScenarioSpec
 import java.io.File
@@ -79,6 +81,68 @@ class NativeBotRuntimeTest {
     }
 
     @Test
+    @DisplayName("显式 Mineflayer 与默认路径保持原有角色、动作、序号、权限和业务环境")
+    fun preservesScriptIdentityAndRejectsAmbiguousSelections() {
+        fun scenario(explicit: Boolean) = ScenarioSpec("pair").apply {
+            bot("worker") {
+                if (explicit) mineflayer()
+                username = "Player"
+                action = "work"
+                count = 2
+                op = true
+                env("TEST_ACTION", "example")
+            }
+            bot("observer") { username = "Observer" }
+        }
+        val defaults = scenario(false)
+        val explicit = scenario(true)
+        assertEquals(MineflayerRuntime, BotRuntime.select(explicit, "1.20.1", false))
+        val plans = BotProcessPlanner.expand(explicit.name, explicit.botSpecs)
+        assertEquals(BotProcessPlanner.expand(defaults.name, defaults.botSpecs), plans)
+        assertEquals(listOf("worker-1", "worker-2", "observer"), plans.map { it.key })
+        assertEquals(listOf("Player1", "Player2"), BotProcessPlanner.opUsernames(explicit.name, explicit.botSpecs))
+        assertEquals("example", plans.first().env["TEST_ACTION"])
+        val script = BotSpec().apply { mineflayer() }
+        assertFailsWith<IllegalArgumentException> { script.mineflayer() }
+        assertFailsWith<IllegalArgumentException> { script.mcbot {} }
+        assertFailsWith<IllegalArgumentException> { BotSpec().apply { mcbot {} }.mineflayer() }
+    }
+
+    @Test
+    @DisplayName("脚本角色关闭幂等且只影响本角色，不把脚本运行误当作玩家出生")
+    fun releasesOneScriptWithoutStoppingSiblings() {
+        val live = mutableSetOf("left", "right")
+        val stopped = mutableListOf<String>()
+        val sessions = live.associateWith { id ->
+            MineflayerSession(id, { id in live }) {
+                stopped += id
+                live.remove(id)
+            }
+        }
+        val left = sessions.getValue("left")
+        left.close()
+        left.close()
+        assertEquals(listOf("left"), stopped)
+        assertEquals(BotEvent.Script("left", false), left.lifecycle)
+        assertEquals(BotEvent.Script("right", true), sessions.getValue("right").lifecycle)
+    }
+
+    @Test
+    @DisplayName("从实际计划生成预检动作，按声明顺序去重且不要求未声明的动作")
+    fun checksOnlyDeclaredActionsInOrder() {
+        val spec = McbotSpec()
+        spec.waitSpawn()
+        assertTrue(requiredMcbotActions(spec.actions).isEmpty())
+        spec.command("probe")
+        assertEquals(listOf("command"), requiredMcbotActions(spec.actions).toList())
+        spec.waitReady()
+        spec.switchItem(1)
+        spec.waitMessage("收到")
+        spec.command("probe")
+        assertEquals(listOf("command", "wait_message", "switch_item"), requiredMcbotActions(spec.actions).toList())
+    }
+
+    @Test
     @DisplayName("纯原生任务不依赖 npm 和脚本目录，旧入口仍保留安装依赖")
     fun separatesInstallTasks() {
         File(dir, "settings.gradle.kts").writeText("rootProject.name = \"runtime-test\"")
@@ -106,7 +170,10 @@ class NativeBotRuntimeTest {
                 }
                 scenario("legacy") {
                     backend = "first"
-                    bot { action = "example-bot" }
+                    bot {
+                        mineflayer()
+                        action = "example-bot"
+                    }
                 }
                 dependencies { pluginUnderTest = "PROBE_JAR" }
             }

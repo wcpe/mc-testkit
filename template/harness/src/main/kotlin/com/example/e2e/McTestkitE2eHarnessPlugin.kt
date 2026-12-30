@@ -55,25 +55,16 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     /** 为每个被装备玩家挂的授权附件，退出时移除，避免泄漏。 */
     private val permissionAttachments = ConcurrentHashMap<UUID, PermissionAttachment>()
 
-    // ── 持续压测场景（压测编排）状态 ──
-    /** 各 bot 玩家上报的压测摘要（玩家名 → E2E_STRESS_RESULT 载荷）。 */
-    private val stressResults = ConcurrentHashMap<String, String>()
+    /** 编排按实际启动的机器人下发名单，修订示例时不要改用“已到场人数”推测期望人数。 */
+    private val plannedBots by lazy { McTestkitEnv.envOrNull(McTestkitEnv.CMD_SENDERS)?.split(',').orEmpty() }
+    private val roster by lazy { BotRoster(plannedBots, scenario == ScenarioName.CONTINUOUS_STRESS) }
 
-    /** 压测是否已聚合收尾（幂等门）。 */
-    private val stressFinalized = AtomicBoolean(false)
+    /** 单人示例只接受本轮收到就绪信号的玩家发出的指定聊天。 */
+    @Volatile private var examplePlayerId: UUID? = null
 
-    /** 压测计时是否已开始（首个 bot 加入 CAS，避免多 bot 重复挂计时）。 */
+    /** 压测及多角色场景从首个玩家入服起计时。 */
     private val stressClockStarted = AtomicBoolean(false)
-
-    // ── 单场景多 bot 场景（单场景多 bot）状态 ──
-    /** 已入服的各 bot 玩家名（多 bot 各唯一 username，单场景多 bot）。 */
-    private val multiBotJoined: MutableSet<String> = ConcurrentHashMap.newKeySet()
-
-    /** 多 bot settle 计时是否已开始（首个 bot 加入 CAS）。 */
     private val multiBotClockStarted = AtomicBoolean(false)
-
-    /** 多 bot 是否已聚合收尾（幂等门）。 */
-    private val multiBotFinalized = AtomicBoolean(false)
 
     // ── 受控重连场景（quit → 离场 ≥N 秒 → 同身份重进）三态观测状态机 ──
     // 状态机迁移：FIRST_JOIN（首进采样）→ QUIT_SEEN（quit 瞬间采样 + 挂中段采样）→
@@ -162,7 +153,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             ScenarioName.SMOKE, ScenarioName.BROKER_MESSAGING -> runSmokeScenario()
             ScenarioName.CONTINUOUS_STRESS -> {
                 // 压测计时在「首个 bot 加入」时启动（见 onPlayerJoin）；此处只挂「迟迟无 bot」失败兜底
-                logger.info("[E2E] 持续压测场景，等待首个 bot 加入后开始 ${harnessConfig.stressDurationSeconds}s 计时")
+                logger.info("[E2E] 持续压测场景，等待本服计划中的全部机器人入服并上报")
                 runLater(harnessConfig.waitForPlayerSeconds * TICKS_PER_SECOND) {
                     if (!stressClockStarted.get() && !isFinished()) {
                         fail("持续压测等待首个 bot 加入超时，场景=${scenario.id}")
@@ -215,40 +206,33 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
     @EventHandler
     fun onPlayerJoin(event: PlayerJoinEvent) {
-        // 持续压测：每个 bot 都装备 + 发就绪信号（不走单次 started 门）；首个 bot 加入起计时
-        if (scenario == ScenarioName.CONTINUOUS_STRESS) {
-            if (stressFinalized.get()) {
+        if (isFinished()) return
+        if (scenario == ScenarioName.CONTINUOUS_STRESS || scenario == ScenarioName.MULTI_BOT) {
+            val player = event.player
+            roster.join(player.name, player.uniqueId)?.let { reason ->
+                fail(reason)
                 return
             }
-            prepareContinuousStressBot(event.player)
-            if (stressClockStarted.compareAndSet(false, true)) {
-                logger.info("[E2E] 首个压测 bot 已加入，开始 ${harnessConfig.stressDurationSeconds}s 计时")
-                runLater(harnessConfig.stressDurationSeconds * TICKS_PER_SECOND) { finalizeContinuousStress() }
-            }
-            return
-        }
-        // 单场景多 bot：每个 bot 都装备 + 发就绪信号（不走单次 started 门）；首个 bot 加入起 settle 计时
-        if (scenario == ScenarioName.MULTI_BOT) {
-            if (multiBotFinalized.get()) {
-                return
-            }
-            prepareTestPlayer(event.player)
-            multiBotJoined.add(event.player.name)
-            sendControlMessage(event.player, McTestkitProtocol.readyMessage(scenario.id))
-            if (multiBotClockStarted.compareAndSet(false, true)) {
-                logger.info("[E2E] 首个多 bot 已加入，${MULTI_BOT_SETTLE_SECONDS}s settle 窗口后聚合判定")
+            prepareTestPlayer(player)
+            sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
+            if (scenario == ScenarioName.CONTINUOUS_STRESS) {
+                if (stressClockStarted.compareAndSet(false, true)) {
+                    // 桩侧可能没有施压时长环境变量。给晚加入的玩家留出上报时间，收齐后可提前判定。
+                    val seconds = if (McTestkitEnv.envOrNull(McTestkitEnv.STRESS_DURATION_SECONDS) == null) {
+                        maxOf(harnessConfig.stressDurationSeconds, harnessConfig.scenarioTimeoutSeconds)
+                    } else {
+                        harnessConfig.stressDurationSeconds
+                    }
+                    runLater((seconds + REPORT_GRACE_SECONDS) * TICKS_PER_SECOND) { finalizeContinuousStress() }
+                }
+            } else if (multiBotClockStarted.compareAndSet(false, true)) {
                 runLater(MULTI_BOT_SETTLE_SECONDS * TICKS_PER_SECOND) { finalizeMultiBot() }
             }
             return
         }
-        // 受控重连：同一玩家会入服两次（首进 / 重进），不走单次 started 门，按三态状态机处理
+        // 受控重连允许同一身份两次入服，独立按三态观测判定。
         if (scenario == ScenarioName.QUIT_RECONNECT) {
-            if (!isFinished()) {
-                handleQuitReconnectJoin(event.player)
-            }
-            return
-        }
-        if (isFinished()) {
+            handleQuitReconnectJoin(event.player)
             return
         }
         // 单次场景门：只让首个入服玩家触发驱动
@@ -472,75 +456,48 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         }
     }
 
-    /** 持续压测示例场景（压测编排，照抄物，刻意最薄）。
-     *
-     * 桩对称无角色：每个入服 bot 都装备 + 发就绪信号，bot 据此持续施压并到时上报 `E2E_STRESS_RESULT`；
-     * 桩收集各 bot 摘要、到 duration 末由 [finalizeContinuousStress] 聚合写 PASS。**不做业务断言**——
-     * 真实「不超卖」等不变量请在 [finalizeContinuousStress] 里查共享 DB / 缓存改判，并删掉这段无条件 PASS。
-     */
-    private fun prepareContinuousStressBot(player: Player) {
-        prepareTestPlayer(player)
-        // 每个 bot 都发 READY（N×M 个 bot 各需就绪信号，故不用单次 readySignalSent 门）
-        sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
-    }
-
-    /** 持续压测收尾（duration 末，幂等）：聚合各 bot 上报摘要 + 写 PASS + 关服。 */
+    /** 只验证示例统计完整性。真实业务不变量（例如不超卖）应在此查询业务状态后另行断言。 */
     private fun finalizeContinuousStress() {
-        if (!stressFinalized.compareAndSet(false, true)) {
+        if (isFinished()) return
+        val online = Bukkit.getOnlinePlayers().mapTo(mutableSetOf()) { it.uniqueId }
+        roster.problem(online)?.let { reason ->
+            fail(reason)
             return
         }
-        val reportedBots = stressResults.size
-        val onlineCount = Bukkit.getOnlinePlayers().size
+        val summaries = roster.summaries()
         val details = linkedMapOf(
-            "onlinePlayers" to onlineCount.toString(),
-            "reportedBots" to reportedBots.toString(),
+            "onlinePlayers" to online.size.toString(),
+            "reportedBots" to summaries.size.toString(),
             "stressDurationSeconds" to harnessConfig.stressDurationSeconds.toString(),
         )
-        stressResults.toSortedMap().forEach { (name, summary) -> details["bot.$name"] = summary }
-        logger.info("[E2E][STRESS] 持续压测收尾：在线=$onlineCount 上报 bot 数=$reportedBots")
-        // 薄示例：本服跑完压测即 PASS + 收集各 bot 摘要。真实「不超卖」等业务不变量请在此查共享 DB 改判。
-        pass("持续压测场景收尾完成（示例：真实不变量请查共享 DB 断言）", details)
+        summaries.forEach { (name, summary) -> details["bot.$name"] = summary }
+        pass("持续压测示例统计校验通过，名单齐全且分桶与错误数一致", details)
     }
 
-    /**
-     * 单场景多 bot settle 收尾（单场景多 bot，首个 bot 加入后 settle 窗口末，幂等）：聚合各 bot username + 写 PASS + 关服。
-     *
-     * 薄示例只校验「多个各唯一 username 的 bot 都入服」（演示 单场景多 bot 多进程身份注入 + 全回收的真机链路通），
-     * 不做业务断言；唯一 username 的精确断言由 CI 步骤 grep 结果文件完成（不把期望数 N 硬塞进通用骨架）。
-     */
+    /** 由桩核对本轮计划名单和服务端实际身份，结果明细保留原有字段供外部复核。 */
     private fun finalizeMultiBot() {
-        if (!multiBotFinalized.compareAndSet(false, true)) {
+        if (isFinished()) return
+        val online = Bukkit.getOnlinePlayers().mapTo(mutableSetOf()) { it.uniqueId }
+        roster.problem(online)?.let { reason ->
+            fail(reason)
             return
         }
-        val joined = multiBotJoined.toSortedSet()
-        val details = linkedMapOf(
-            "count" to joined.size.toString(),
-            "joinedBots" to joined.joinToString(","),
+        val joined = roster.names()
+        pass(
+            "多角色玩家均已按计划入服且身份唯一",
+            mapOf("count" to joined.size.toString(), "joinedBots" to joined.joinToString(",")),
         )
-        logger.info("[E2E][MULTI-BOT] 多 bot 聚合：count=${joined.size} joinedBots=${joined.joinToString(",")}")
-        pass("单场景多 bot 全部入服（示例：唯一 username 由 CI 断言）", details)
     }
 
-    /**
-     * 机器人驱动示例场景：装备玩家 → 发就绪信号 → 等机器人自行完成最小动作。
-     *
-     * 这里刻意做到最薄：只装备 + 发 READY + 挂超时，不点 GUI、不断言背包，
-     * 避免把任何业务玩法固化进“通用”骨架。消费方按真实用例在此补驱动与判定。
-     */
+    /** 只发就绪信号和挂失败超时，成功必须由本轮玩家的实际聊天事件触发。 */
     private fun prepareExampleBotScenario(player: Player) {
-        prepareTestPlayer(player)
-        sendReadySignal(player)
-        // 示例场景没有服务端侧的成功判据，统一用「机器人完成最小动作」的预期：
-        // 直接挂一个较短的成功延时演示「桩判 PASS」的位置。真实场景应改为由
-        // 业务事件 / 控制消息回报触发 pass，并删掉这段无条件 PASS。
-        runLater(EXAMPLE_PASS_DELAY_TICKS) {
-            if (!isFinished()) {
-                pass(
-                    "机器人驱动示例场景通过（示例：请替换为真实判定）",
-                    mapOf("player" to player.name),
-                )
-            }
+        if (plannedBots.isNotEmpty() && player.name !in plannedBots) {
+            fail("示例玩家不在本轮机器人名单中")
+            return
         }
+        prepareTestPlayer(player)
+        examplePlayerId = player.uniqueId
+        sendReadySignal(player)
         armScenarioTimeout()
     }
 
@@ -571,15 +528,28 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
      */
     @EventHandler
     fun onPlayerChat(event: org.bukkit.event.player.AsyncPlayerChatEvent) {
-        // 持续压测：收集各 bot 上报的 E2E_STRESS_RESULT（不触发 pass/fail，N×M bot 不能各自关服）
-        if (scenario == ScenarioName.CONTINUOUS_STRESS) {
-            if (event.message.startsWith(McTestkitProtocol.STRESS_RESULT_PREFIX)) {
-                stressResults[event.player.name] = event.message.removePrefix(McTestkitProtocol.STRESS_RESULT_PREFIX)
-                logger.info("[E2E][STRESS] 收到 ${event.player.name} 压测汇总: ${event.message}")
+        if (isFinished()) return
+        if (scenario == ScenarioName.EXAMPLE_BOT) {
+            val uuid = event.player.uniqueId
+            val name = event.player.name
+            if (!event.isCancelled && uuid == examplePlayerId && event.message == EXAMPLE_CHAT) {
+                runOnMainThread {
+                    pass("服务端已收到本轮玩家的指定聊天", mapOf("player" to name, "uuid" to uuid.toString(), "chat" to EXAMPLE_CHAT))
+                }
             }
             return
         }
-        if (isFinished()) {
+        if (scenario == ScenarioName.CONTINUOUS_STRESS) {
+            if (event.message.startsWith(McTestkitProtocol.STRESS_RESULT_PREFIX)) {
+                val summary = event.message.removePrefix(McTestkitProtocol.STRESS_RESULT_PREFIX)
+                val problem = roster.report(event.player.name, event.player.uniqueId, summary)
+                if (problem != null) {
+                    runOnMainThread { fail(problem) }
+                } else if (roster.allReported()) {
+                    // 留出短窗口接收同批次的重复上报，结论仍取决于全部身份与汇总校验。
+                    runLater(TICKS_PER_SECOND) { finalizeContinuousStress() }
+                }
+            }
             return
         }
         val message = event.message.trim()
@@ -687,8 +657,11 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         /** 单场景多 bot settle 窗口（秒，单场景多 bot）：首个 bot 加入后等这么久收集其余 bot 再聚合判定。 */
         const val MULTI_BOT_SETTLE_SECONDS = 15L
 
-        /** 示例场景无条件 PASS 的延时（仅演示，真实场景应删除）。 */
-        const val EXAMPLE_PASS_DELAY_TICKS = 40L
+        /** 对齐示例驱动 exampleBot.js 发出的实际聊天动作。 */
+        const val EXAMPLE_CHAT = "mc-testkit example bot says hello"
+
+        /** 压测首个玩家开始计时，给其他玩家登录和最后一轮汇总留出宽限。 */
+        const val REPORT_GRACE_SECONDS = 15L
 
         /** 示例权限节点（消费方按被测插件真实节点替换）。 */
         const val EXAMPLE_PERMISSION = "mctestkit.e2e.example"

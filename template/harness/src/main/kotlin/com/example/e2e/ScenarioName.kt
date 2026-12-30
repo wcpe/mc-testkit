@@ -22,16 +22,16 @@ enum class ScenarioName(val id: String) {
     /** 烟雾场景：无机器人，仅校验桩自身与被测插件已就绪即 PASS。 */
     SMOKE("smoke"),
 
-    /** 机器人驱动示例场景：桩发就绪信号，机器人入服驱动一步最小动作。 */
+    /** 机器人驱动示例场景：桩发就绪信号，核对同一玩家的指定聊天。 */
     EXAMPLE_BOT("example-bot"),
 
     /** 跨服集群示例场景（集群编排）：桩对称——入服发就绪信号、收到机器人切换确认标记即 PASS。 */
     CROSS_SERVER("cross-server"),
 
-    /** 持续压测示例场景（压测编排）：每 bot 入服发就绪信号、收集各 bot 上报，到时聚合写 PASS（薄示例不做业务断言）。 */
+    /** 持续压测示例场景（压测编排）：核对本服名单与每人的分桶汇总，不推断业务不变量。 */
     CONTINUOUS_STRESS("continuous-stress"),
 
-    /** 单场景多 bot 示例场景（单场景多 bot）：多个各唯一 username 的 bot 直连入服，桩收齐 + settle 窗口后聚合写 PASS（薄示例）。 */
+    /** 单场景多 bot 示例场景（单场景多 bot）：窗口末核对本轮计划名单、入服身份和在线状态。 */
     MULTI_BOT("multi-bot"),
 
     /** 崩溃接管 fallback 示例场景（崩溃接管）：默认后端收崩溃触发即模拟宕机；bot 经代理回退到存活后端、确认到达即 PASS（薄示例）。 */

@@ -31,11 +31,54 @@ mcTestkit {
 
 上例的 `nativecheck` 是[测试桩](../../src/test/fixtures/mcbot/src/main/java/probe/NativeProbe.java)提供的玩家命令。使用自己的插件时替换动作和服务端断言。命令允许一个前导斜杠，沿用玩家权限，切槽范围为 0 到 8。不要在动作参数里传入凭据。离场等待只控制连接持续时间，不能证明操作成功。
 
+## 在 Kotlin 中复用场景和角色步骤
+
+`McbotScenario` 可以描述完整场景，也可以只定义一段动作。下面的片段沿用上例的后端与测试桩。把导入放在构建脚本开头，替换上例的场景声明。
+
+```kotlin
+import top.wcpe.mc.testkit.dsl.McbotScenario
+
+val selectSlot = McbotScenario { ctx ->
+    switchItem(ctx.intParameter("slot"), timeoutMs = 3000L)
+}
+
+val checkSlot = McbotScenario { ctx ->
+    waitReady()
+    val slot = ctx.parameter("first")
+    include(selectSlot, mapOf("slot" to slot))
+    command("nativecheck", timeoutMs = 3000L)
+    waitMessage("NATIVE_SLOT:$slot")
+    include(selectSlot, mapOf("slot" to "6"))
+}
+
+mcTestkit {
+    scenario("native-probe") {
+        backend = "server"
+        bot("editor") {
+            username = "NativeBot"
+            mcbot {
+                waitSpawn()
+                include(checkSlot, mapOf("first" to "5"))
+                disconnectAfterMs = 2200L
+            }
+        }
+    }
+}
+```
+
+- `ctx.scenario` 是外层场景名，`ctx.role` 在上例为 `editor`。使用匿名 `bot { … }` 时，角色标识沿用场景名。角色标识与登录用户名分别取值。任务名仍由场景名决定，上例入口为 `e2eNativeProbeWithBot`。
+- 每次 `include` 使用独立的字符串参数表。嵌套片段通过参数显式传值。`parameter(name)` 要求非空白文本，`intParameter(name)` 还要求能转换为十进制 `Int`。槽位等约束由对应步骤校验。已有的 `fun McbotSpec.probe(…)` 扩展函数也可继续使用。
+- 动作名来自参数时可用 `step("switchItem", "5", timeoutMs = 3000L)`。支持的方法名为 `waitSpawn`、`waitReady`、`switchItem`、`command` 和 `waitMessage`。前两项不接受文本参数，其余各需一个参数。按来源或子串匹配时直接使用 `waitMessage` 方法。
+- 配置期按调用顺序展开片段。未知动作、缺少参数、槽位越界和非法时限等错误会标明场景、角色和展开后的步骤位置，例如 `mcbot 场景 native-probe 角色 editor 第 2 步 switchItem 快捷栏槽位必须为 0 至 8`。`waitSpawn` 只设置首次出生时限，不占动作序号。诊断不输出参数值、未知动作名或片段抛出的原始异常文本。场景和角色名使用公开标识。
+- 配置缓存只保存展开后的声明，包括实际命令和匹配文本，请勿传入凭据。片段内只写声明，不发起网络操作。每次执行时同一个 Kotlin 会话依次控制当前 Bot，遇到失败或超时即停止后续动作。缓存复用不会追加步骤。mcbot 自己的文件场景由其文件执行器处理，此 DSL 不解析 YAML，也不会把步骤交给脚本 `action`。
+- `switchItem` 和 `command` 的单步时限默认为 10000 毫秒，可通过 `timeoutMs` 设置为 1 至 86400000 毫秒，并受场景剩余预算限制。动作前的消息游标查询计入该步骤时限。
+
 ## 使用范围
 
 - 首批支持 1.20、1.20.1（763）及 1.21、1.21.1（767），离线模式、直连单后端、单角色单 Bot。名称遵循离线玩家名规则。可用 `bot.op` 显式配置玩家权限。
-- 不支持把 mcbot 与脚本 action、bot 环境变量或其他 Bot 混合声明。代理、集群、压测、常驻批量和 serve 保留已有实现。要回退，请恢复旧 `bot` 声明、脚本目录及 Node.js 依赖。
-- 启动任务先校验程序、启动子进程并协商 IPC。验证任务在端口可连后执行能力查询和登录。每次 spawn 显式打开生命周期事件，等到服务端权威位置确认后才执行动作。仅连接交付前可重试的失败允许在时限内额外尝试三次，不重放动作。
+- 省略运行时选择或在 `bot` 内调用一次 `mineflayer()` 均使用旧脚本。不能同时选择两种运行时，也不支持把 mcbot 与脚本 action、bot 环境变量或其他 Bot 混合声明。代理、集群、压测、常驻批量和 serve 保留已有实现。要回退，请恢复旧 `bot` 声明、脚本目录及 Node.js 依赖。
+- 内部 IPC 支持同一进程的多个角色独立离场。不同角色的连接代次可以相同。关闭某个角色只发送该角色的 `disconnect`，用原登录请求号和代次匹配离场。已失效的会话不能对同名新角色执行动作。场景或构建服务收尾时才执行进程级 `quit`。当前公开 DSL 仍只接受单角色直连。
+- 启动任务先校验程序、启动子进程并协商 IPC。验证任务在端口可连后按实际步骤进行离线预检和登录。每次 spawn 显式打开生命周期事件，等到服务端权威位置确认后，再核对当前角色和代次的连接能力。详见[能力预检顺序](mcbot-capabilities.md)。仅连接交付前可重试的失败允许在时限内额外尝试三次，不重放动作。
 - 进程就绪、玩家出生与插件业务就绪分别处理。客户端回执仅供诊断。最终由 Harness 根据本轮实际状态写出 `build/mc-testkit/results/<场景>.properties`。
 
 ## 等待和订阅
@@ -48,7 +91,7 @@ mcTestkit {
 
 ## 安装与回退
 
-默认从固定版本的 GitHub Release 取得对应系统和架构的程序，核对清单、校验文件、大小、SHA-256 与版本信息。在 Gradle 用户目录的 `caches/mc-testkit-jars/mcbot` 下按版本及平台缓存。缺失或损坏的缓存无法用于离线运行。
+默认从固定版本的 GitHub Release 取得对应系统和架构的程序，核对清单、校验文件、大小、SHA-256 与版本信息。在 Gradle 用户目录的 `caches/mc-testkit-jars/mcbot` 下按版本及平台缓存。缺失或损坏的缓存无法用于离线运行。Linux 冷下载和断网复用的验证方式见[正式制品验收](fr-37-mcbot-distribution.md)。
 
 已经取得受信任的程序时，设置 `executable = file("tools/mcbot")`（Windows 使用对应的 exe）。本地覆盖优先，版本与平台不符时直接报错。自备路径由调用者负责来源与摘要校验，运行时还会核对程序报告的构建信息。纯原生消费路径不调用 npm 或脚本入口。
 

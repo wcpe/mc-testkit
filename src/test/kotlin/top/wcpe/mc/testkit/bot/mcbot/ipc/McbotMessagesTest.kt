@@ -196,6 +196,7 @@ class McbotMessagesTest {
         val key = peer.request("spawn")["request_id"]
         peer.send("""{"event":"connected","request_id":"$key","id":"a","generation":1,"game_protocol":763}""")
         peer.send("""{"event":"spawned","id":"a","generation":1,"spawn_round":1,"game_protocol":763}""")
+        peer.connection(id = "a", required = McbotPeer.actions(true))
         spawn.awaitSuccess()
         val a = peer.subscribe("a")
         val match = McbotMatch("通知")

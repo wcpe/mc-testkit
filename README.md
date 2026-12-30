@@ -134,7 +134,7 @@ mcTestkit {
 
 1. **Gradle 编排插件**（本仓库）——拓扑 DSL、任务装配、下载运行、环境契约、结果判定
 2. **服务端桩插件**（随消费方项目）——装备玩家、驱动场景、写结果文件
-3. **机器人**。旧工程继续使用 Mineflayer 脚本，直连单 Bot 可通过 Kotlin 声明 mcbot 动作。
+3. **机器人**。旧工程继续使用 Mineflayer 脚本，也可显式声明 `mineflayer()`。原生单 Bot 可在 `mcbot { … }` 中用 `include` 复用[带参数的角色步骤](docs/specs/fr-37-native-bot.md#在-kotlin-中复用场景和角色步骤)。登录前和出生后均按实际动作检查能力。
 
 `template/` 是纯拷贝脚手架，不被插件运行期依赖、不进发布产物。
 

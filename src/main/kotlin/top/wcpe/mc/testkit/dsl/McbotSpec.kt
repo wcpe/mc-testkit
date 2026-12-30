@@ -3,6 +3,11 @@ package top.wcpe.mc.testkit.dsl
 import top.wcpe.mc.testkit.bot.BotConnectionDefaults
 import java.io.File
 import java.io.Serializable
+import java.util.concurrent.CancellationException
+
+private const val SPAWN_TIMEOUT_MS = 60_000L
+private const val ACTION_TIMEOUT_MS = 10_000L
+private val readyTimeoutMs = BotConnectionDefaults.READY_TIMEOUT_MS.toLong()
 
 /** 消息来源须明确，动作栏的同文提示不能当作系统通知。 */
 enum class McbotMessageKind(internal val wire: String) {
@@ -29,53 +34,116 @@ class McbotSpec : Serializable {
     internal var spawnTimeoutMs: Long? = null
         private set
 
+    internal var scenarioName = "未绑定"
+        private set
+    internal var roleName = "匿名"
+        private set
+
+    internal fun bind(scenario: String, role: String?) {
+        scenarioName = scenario
+        roleName = role ?: scenario
+        if (roleName.isBlank()) invalid("mcbot", "角色标识不能为空白")
+    }
+
+    /** 按声明顺序立即展开片段，不保留回调、参数表或执行资源。 */
+    fun include(scenario: McbotScenario, parameters: Map<String, String> = emptyMap()) {
+        try {
+            val context = McbotRoleContext(this, parameters.toMap())
+            with(scenario) { declare(context) }
+        } catch (e: Exception) {
+            // 消费方的异常可能包含参数原文。只透传本层固定文案和取消信号。
+            if (e is InvalidDeclaration || e is InterruptedException || e is CancellationException) throw e
+            invalid("include", "场景片段声明失败")
+        }
+    }
+
+    /** 按 DSL 方法名分派参数化步骤。仅允许下列内置动作，不执行脚本或解析文件场景。 */
+    fun step(action: String, argument: String? = null, timeoutMs: Long? = null) {
+        when (action) {
+            "waitSpawn", "waitReady" -> {
+                if (argument != null) invalid(action, "该动作不接收文本参数")
+                if (action == "waitSpawn") {
+                    waitSpawn(timeoutMs ?: SPAWN_TIMEOUT_MS)
+                } else {
+                    waitReady(timeoutMs ?: readyTimeoutMs)
+                }
+            }
+            "waitMessage" -> waitMessage(argument.orEmpty(), timeoutMs ?: ACTION_TIMEOUT_MS)
+            "command" -> command(argument.orEmpty(), timeoutMs ?: ACTION_TIMEOUT_MS)
+            "switchItem" -> {
+                val slot = argument?.toIntOrNull() ?: invalid(action, "快捷栏槽位必须为整数")
+                switchItem(slot, timeoutMs ?: ACTION_TIMEOUT_MS)
+            }
+            else -> invalid("step", "未知动作")
+        }
+    }
+
     /** 可选，限定从首次尝试连接到本轮首次出生的总时限。始终等出生后才执行步骤。 */
-    fun waitSpawn(timeoutMs: Long = 60_000L) {
-        require(steps.isEmpty() && spawnTimeoutMs == null) { "waitSpawn 只能在首个步骤前声明一次" }
-        spawnTimeoutMs = checkedTimeout(timeoutMs)
+    fun waitSpawn(timeoutMs: Long = SPAWN_TIMEOUT_MS) {
+        if (steps.isNotEmpty() || spawnTimeoutMs != null) invalid("waitSpawn", "只能在首个步骤前声明一次")
+        spawnTimeoutMs = checkedTimeout("waitSpawn", timeoutMs)
     }
 
     /** 只接受本场景的完整系统就绪标记，场景名由编排器提供。 */
-    fun waitReady(timeoutMs: Long = BotConnectionDefaults.READY_TIMEOUT_MS.toLong()) {
-        steps.add(McbotStep.WaitReady(checkedTimeout(timeoutMs)))
+    fun waitReady(timeoutMs: Long = readyTimeoutMs) {
+        steps.add(McbotStep.WaitReady(checkedTimeout("waitReady", timeoutMs)))
     }
 
     /** 等待指定来源的字面消息。默认匹配全文，可明确选择子串匹配。 */
     fun waitMessage(
         text: String,
-        timeoutMs: Long = 10_000L,
+        timeoutMs: Long = ACTION_TIMEOUT_MS,
         kind: McbotMessageKind = McbotMessageKind.SYSTEM,
         contains: Boolean = false,
     ) {
-        require(text.toByteArray().size in 1..1024 && text.isNotBlank()) { "mcbot 匹配文本须非空且不超过 1024 个 UTF-8 字节" }
-        steps.add(McbotStep.WaitMessage(text, kind, contains, checkedTimeout(timeoutMs)))
-    }
-
-    private fun checkedTimeout(value: Long): Long {
-        require(value in 1L..86_400_000L) { "mcbot 等待时限须为 1 至 86400000 毫秒" }
-        return value
+        if (text.isBlank() || text.toByteArray().size > 1024) invalid("waitMessage", "匹配文本须非空且不超过 1024 个 UTF-8 字节")
+        steps.add(McbotStep.WaitMessage(text, kind, contains, checkedTimeout("waitMessage", timeoutMs)))
     }
 
     /** 请求切换快捷栏，最终槽位由服务端确认。 */
-    fun switchItem(slot: Int) {
-        require(slot in 0..8) { "mcbot 快捷栏槽位必须为 0 至 8" }
-        steps.add(McbotStep.SwitchItem(slot))
+    fun switchItem(slot: Int) = switchItem(slot, ACTION_TIMEOUT_MS)
+
+    fun switchItem(slot: Int, timeoutMs: Long) {
+        if (slot !in 0..8) invalid("switchItem", "快捷栏槽位必须为 0 至 8")
+        steps.add(McbotStep.SwitchItem(slot, checkedTimeout("switchItem", timeoutMs)))
     }
 
     /** 以玩家身份执行命令，不能在这里传入控制通道凭据。 */
-    fun command(text: String) {
+    fun command(text: String) = command(text, ACTION_TIMEOUT_MS)
+
+    fun command(text: String, timeoutMs: Long) {
         val command = text.removePrefix("/")
-        require(command.isNotBlank() && !command.startsWith('/') && command.none { it == '\r' || it == '\n' || it == '\u0000' }) {
-            "mcbot 玩家命令必须是非空单行文本"
+        if (command.isBlank() || command.startsWith('/') || command.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+            invalid("command", "玩家命令必须是非空单行文本")
         }
-        steps.add(McbotStep.Command(command))
+        steps.add(McbotStep.Command(command, checkedTimeout("command", timeoutMs)))
     }
+
+    private fun checkedTimeout(action: String, value: Long): Long {
+        if (value !in 1L..86_400_000L) invalid(action, "时限须为 1 至 86400000 毫秒")
+        return value
+    }
+
+    internal fun invalid(action: String, reason: String): Nothing =
+        throw InvalidDeclaration("${stepLocation(scenarioName, roleName, steps.size, action)} $reason")
+
+    private class InvalidDeclaration(message: String) : IllegalArgumentException(message)
 }
 
 internal sealed interface McbotStep : Serializable {
-    sealed class Wait(val timeoutMs: Long) : McbotStep
+    val timeoutMs: Long
+
+    val action: String
+        get() = when (this) {
+            is WaitReady -> "waitReady"
+            is WaitMessage -> "waitMessage"
+            is SwitchItem -> "switchItem"
+            is Command -> "command"
+        }
+
+    sealed class Wait(override val timeoutMs: Long) : McbotStep
     class WaitReady(timeoutMs: Long) : Wait(timeoutMs)
     class WaitMessage(val text: String, val kind: McbotMessageKind, val contains: Boolean, timeoutMs: Long) : Wait(timeoutMs)
-    class SwitchItem(val slot: Int) : McbotStep
-    class Command(val text: String) : McbotStep
+    class SwitchItem(val slot: Int, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class Command(val text: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
 }

@@ -2,13 +2,18 @@ package top.wcpe.mc.testkit.task
 
 import org.gradle.api.GradleException
 import top.wcpe.mc.testkit.bot.BotConnectionDefaults
+import top.wcpe.mc.testkit.bot.BotEvent
 import top.wcpe.mc.testkit.bot.BotLauncher
 import top.wcpe.mc.testkit.bot.BotProcessHandle
+import top.wcpe.mc.testkit.bot.BotSession
 import top.wcpe.mc.testkit.bot.botLogFile
 import top.wcpe.mc.testkit.bot.mcbot.distribution.McbotBinaryResolver
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotConnectException
+import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotSession
+import top.wcpe.mc.testkit.bot.mcbot.ipc.WAIT_MESSAGE
 import top.wcpe.mc.testkit.dsl.McbotSpec
+import top.wcpe.mc.testkit.dsl.McbotStep
 import top.wcpe.mc.testkit.dsl.ScenarioSpec
 import top.wcpe.mc.testkit.topology.ResolvedBackend
 import java.io.Serializable
@@ -20,6 +25,8 @@ internal sealed interface BotRuntime : Serializable {
     val requiresNpm: Boolean
 
     fun launch(ctx: TaskExecutionContext, scenario: ScenarioSpec, backend: ResolvedBackend)
+
+    fun stop(ctx: TaskExecutionContext, scenario: ScenarioSpec)
 
     companion object {
         fun validateTopology(scenario: ScenarioSpec) {
@@ -59,7 +66,47 @@ internal object MineflayerRuntime : BotRuntime {
     override val requiresNpm = true
 
     override fun launch(ctx: TaskExecutionContext, scenario: ScenarioSpec, backend: ResolvedBackend) {
-        McTestkitTasks.launchScenarioBots(ctx, scenario, backend.version, backend.port, protocolVersion = null)
+        val handles = McTestkitTasks.launchScenarioBots(ctx, scenario, backend.version, backend.port, protocolVersion = null)
+        if (handles.isEmpty()) return
+        val service = ctx.outputService.get()
+        val plans = BotProcessPlanner.expand(scenario.name, scenario.botSpecs)
+        val attached = mutableListOf<MineflayerSession>()
+        try {
+            check(plans.size == handles.size) { "Mineflayer 启动结果与角色数不符" }
+            for ((plan, handle) in plans.zip(handles)) {
+                val role = MineflayerSession(plan.key, handle.process::isAlive) {
+                    handle.pump.budget.supervisor.stop(handle.process)
+                }
+                service.registerScript(handle.logFile, role)
+                attached += role
+            }
+        } catch (failure: Exception) {
+            // 只退回本次注册的句柄，不能误停另一个同名场景。
+            attached.forEach { service.detachScript(botLogFile(ctx.layout.resultsDir, it.id), it) }
+            handles.forEach { handle -> runCatching { handle.stop() }.onFailure(failure::addSuppressed) }
+            throw failure
+        }
+    }
+
+    override fun stop(ctx: TaskExecutionContext, scenario: ScenarioSpec) {
+        val service = ctx.outputService.get()
+        for (plan in BotProcessPlanner.expand(scenario.name, scenario.botSpecs)) {
+            service.stopScript(botLogFile(ctx.layout.resultsDir, plan.key))
+        }
+    }
+}
+
+/** 脚本仍独占进程，关闭只向原来的监管器交回这一角色。 */
+internal class MineflayerSession(
+    override val id: String,
+    private val running: () -> Boolean,
+    private val stop: () -> Unit,
+) : BotSession {
+    private val closed = AtomicBoolean()
+    override val lifecycle: BotEvent.Script get() = BotEvent.Script(id, running())
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) stop()
     }
 }
 
@@ -90,12 +137,12 @@ internal class NativeRuntime(
             ctx::info,
         )
         try {
-            val session = BotSession(handle, McbotClient(handle.process), key)
+            val process = McbotProcess(handle, McbotClient(handle.process))
             try {
-                session.negotiate(spec.version)
-                ctx.outputService.get().registerBot(botLogFile(ctx.layout.resultsDir, key), session)
+                process.negotiate(spec.version)
+                ctx.outputService.get().registerProcess(botLogFile(ctx.layout.resultsDir, key), process)
             } catch (e: Exception) {
-                session.close()
+                process.close()
                 throw e
             }
         } catch (e: Exception) {
@@ -105,28 +152,36 @@ internal class NativeRuntime(
     }
 
     fun connect(ctx: TaskExecutionContext, port: Int, timeoutSeconds: Long) {
-        val session = ctx.outputService.get().botSession(botLogFile(ctx.layout.resultsDir, key))
+        val process = ctx.outputService.get().botProcess(botLogFile(ctx.layout.resultsDir, key))
         try {
-            session.execute(scenarioName, username, port, protocol, spec, timeoutSeconds, ctx::info)
+            process.execute(scenarioName, key, username, port, protocol, spec, timeoutSeconds, ctx::info)
         } catch (e: Exception) {
             // 后端仍在运行，先让玩家离场，给桩机会记录失败时的真实状态。
-            session.close()
+            process.close()
             if (e is InterruptedException) throw e
             throw GradleException("mcbot 场景 $scenarioName 角色 $key 执行失败", e)
         }
         ctx.info("mcbot 已完成直连动作，等待服务端结果")
     }
 
-    fun stop(ctx: TaskExecutionContext) {
-        ctx.outputService.get().releaseBot(botLogFile(ctx.layout.resultsDir, key))
+    override fun stop(ctx: TaskExecutionContext, scenario: ScenarioSpec) {
+        ctx.outputService.get().releaseProcess(botLogFile(ctx.layout.resultsDir, key))
+    }
+}
+
+/** 只请求当前计划用到的动作，保留首次出现的顺序以便按下标定位拒绝原因。 */
+internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> = steps.mapTo(linkedSetOf()) {
+    when (it) {
+        is McbotStep.Wait -> WAIT_MESSAGE
+        is McbotStep.SwitchItem -> "switch_item"
+        is McbotStep.Command -> "command"
     }
 }
 
 /** 场景退出、任务失败和构建服务关闭都可能发起收尾，只有首个调用者拥有退出权。 */
-internal class BotSession(
+internal class McbotProcess(
     private val handle: BotProcessHandle,
     private val client: McbotClient,
-    private val id: String,
 ) : AutoCloseable {
     private val closed = AtomicBoolean()
 
@@ -137,6 +192,7 @@ internal class BotSession(
 
     fun execute(
         scenario: String,
+        id: String,
         username: String,
         port: Int,
         protocol: Int,
@@ -152,7 +208,9 @@ internal class BotSession(
             return left
         }
 
-        val steps = McbotSteps(client, scenario, spec.actions, ::remaining)
+        val actions = spec.actions
+        val required = requiredMcbotActions(actions)
+        val steps = McbotSteps(client, scenario, actions, ::remaining)
         val spawnBudget = minOf(spec.spawnTimeoutMs ?: 60_000L, budgetMs)
         fun spawnRemaining(): Long {
             val left = spawnBudget - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
@@ -162,9 +220,18 @@ internal class BotSession(
         // 端口开放时后端可能还在初始化。仅重试连接交付前由 mcbot 明确标记可重试的失败。
         val delayMs = BotConnectionDefaults.RETRY_DELAY_MS.toLong()
         var retries = 0
+        var session: McbotSession
         while (true) {
             try {
-                client.spawn(id, username, "${BotConnectionDefaults.HOST}:$port", protocol, spawnRemaining(), steps.needsMessages)
+                session = client.spawn(
+                    id,
+                    username,
+                    "${BotConnectionDefaults.HOST}:$port",
+                    protocol,
+                    spawnRemaining(),
+                    messages = steps.needsMessages,
+                    required = required,
+                )
                 break
             } catch (e: McbotConnectException) {
                 if (!e.retryable || retries >= 3 || spawnRemaining() <= delayMs) throw e
@@ -172,11 +239,11 @@ internal class BotSession(
                 Thread.sleep(delayMs)
             }
         }
-        steps.execute(id, info)
+        steps.execute(session, info)
         spec.disconnectAfterMs?.let { delay ->
             check(delay < remaining()) { "mcbot 离场等待超过剩余时间" }
             Thread.sleep(delay)
-            close()
+            session.close()
         }
     }
 

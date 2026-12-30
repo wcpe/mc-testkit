@@ -75,12 +75,37 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
         call.awaitSuccess()
     }
 
-    fun capabilities(body: String = CAPABILITIES.replace("v0.35.0", version), messages: Boolean = false) {
+    fun capabilities(
+        body: String = CAPABILITIES,
+        messages: Boolean = false,
+        required: List<String> = actions(messages),
+        protocol: Long = 763,
+    ) {
         val query = request("capabilities")
-        assertEquals(763L, query["game_protocol"])
-        val actions = listOf("switch_item", "command")
-        assertEquals(if (messages) actions + "wait_message" else actions, query["required_actions"])
-        send("""{"event":"capabilities","ipc_version":1,"game_protocol":763,"request_id":"${query["request_id"]}","capabilities":$body}""")
+        assertEquals(null, query["id"])
+        assertEquals(protocol, query["game_protocol"])
+        assertEquals(required, query["required_actions"])
+        replyCapabilities(query, body, protocol)
+    }
+
+    fun connection(
+        generation: Long = 1,
+        id: String = "b",
+        required: List<String> = actions(false),
+        protocol: Long = 763,
+        body: String = CONNECTION,
+    ) {
+        val query = request("capabilities")
+        assertEquals(id, query["id"])
+        assertTrue("generation" !in query, "能力查询不接受代次参数")
+        assertEquals(protocol, query["game_protocol"])
+        assertEquals(required, query["required_actions"])
+        replyCapabilities(query, body, protocol, """"id":"$id","generation":$generation,""")
+    }
+
+    private fun replyCapabilities(query: McbotFrame, body: String, protocol: Long, identity: String = "") {
+        val caps = body.replace("v0.35.0", version)
+        send("""{"event":"capabilities","ipc_version":1,"game_protocol":$protocol,"request_id":"${query["request_id"]}",$identity"capabilities":$caps}""")
     }
 
     fun join(generation: Long = 1, messages: Boolean = false): Pair<FutureTask<Unit>, String> {
@@ -102,6 +127,7 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
     fun spawn(generation: Long = 1, messages: Boolean = false): String {
         val (call, key) = join(generation, messages)
         send("""{"event":"spawned","id":"b","generation":$generation,"game_protocol":763,"spawn_round":1,"sequence":3}""")
+        connection(generation, required = actions(messages))
         call.awaitSuccess()
         return key
     }
@@ -119,8 +145,11 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
         const val WAIT = 5_000L
         const val VERSION = """"transport":"stdio-json","application_version":"v0.35.0","supported_ipc_versions":[1]"""
         const val READY = """{"event":"ready",$VERSION}"""
+        fun actions(messages: Boolean) = if (messages) listOf("switch_item", "command", "wait_message") else listOf("switch_item", "command")
+
         val CAPABILITIES = """{
             "scope":"offline","transport":"stdio-json","application_version":"v0.35.0",
+            "connection_state":"offline","session_ready":false,
             "ipc_version":1,"game_protocol":763,"protocol_supported":true,
             "actions":[{"name":"switch_item","supports_async":true,"protocol_supported":true,"available":false},
                        {"name":"command","supports_async":true,"protocol_supported":true,"available":false},
@@ -128,6 +157,10 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
             "event_stream":{"categories":["message"]},"message_history":{"max_messages":128},
             "events":["login","connected","spawned","respawned","disconnected","action","message","subscribed","unsubscribed"]
         }""".replace("\n", "")
+        val CONNECTION = CAPABILITIES.replace("\"scope\":\"offline\"", "\"scope\":\"connection\"")
+            .replace("\"connection_state\":\"offline\"", "\"connection_state\":\"connected\"")
+            .replace("\"session_ready\":false", "\"session_ready\":true")
+            .replace("\"available\":false", "\"available\":true")
     }
 }
 

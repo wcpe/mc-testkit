@@ -3,8 +3,14 @@ package top.wcpe.mc.testkit.task
 import org.gradle.api.GradleException
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotMatch
+import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotSession
 import top.wcpe.mc.testkit.contract.McTestkitControlProtocol
 import top.wcpe.mc.testkit.dsl.McbotStep
+import top.wcpe.mc.testkit.dsl.stepLocation
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+
+private const val CONTROL_TIMEOUT_MS = 10_000L
 
 /** 执行期独占本轮订阅和消费游标，不把会话状态带入 Gradle 配置缓存。 */
 internal class McbotSteps(
@@ -13,36 +19,52 @@ internal class McbotSteps(
     private val actions: List<McbotStep>,
     private val remaining: () -> Long,
 ) {
-    val needsMessages = actions.any { it is McbotStep.Wait }
+    private val firstWait = actions.indexOfFirst { it is McbotStep.Wait }
+    val needsMessages = firstWait >= 0
 
-    private fun timeout() = remaining().coerceAtMost(10_000L)
+    private fun timeout(limit: Long = CONTROL_TIMEOUT_MS): Long {
+        val budget = minOf(remaining(), limit)
+        if (budget <= 0) throw TimeoutException("mcbot 动作已超时")
+        return budget
+    }
 
-    fun execute(id: String, info: (String) -> Unit) {
-        val stream = if (needsMessages) client.subscribeMessages(id, timeout()) else null
+    private inline fun <T> atStep(id: String, index: Int, block: () -> T): T {
+        try {
+            return block()
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: Exception) {
+            val location = stepLocation(scenario, id, index, actions[index].action)
+            throw GradleException("$location 失败", e)
+        }
+    }
+
+    fun execute(session: McbotSession, info: (String) -> Unit) {
+        val id = session.id
+        val stream = if (needsMessages) atStep(id, firstWait) { client.subscribeMessages(id, timeout(), owner = session) } else null
         var cursor = 0L
         var failure: Throwable? = null
         try {
             actions.forEachIndexed { index, step ->
-                try {
-                    // 动作后的响应不能复用旧消息。就绪标记从本轮开头回看，包括订阅前到达的历史。
+                atStep(id, index) {
+                    // 取游标与随后发出的动作共用一个步骤时限，不能复用动作前的旧回复。
+                    var limit = step.timeoutMs
                     if (stream != null && step !is McbotStep.Wait && actions.getOrNull(index + 1) is McbotStep.WaitMessage) {
-                        cursor = maxOf(cursor, client.messageCursor(stream, timeout()))
+                        val start = System.nanoTime()
+                        cursor = maxOf(cursor, client.messageCursor(stream, timeout(minOf(limit, CONTROL_TIMEOUT_MS))))
+                        limit -= TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
                     }
                     when (step) {
-                        is McbotStep.SwitchItem -> client.switchItem(id, step.slot, timeout(), stream)
-                        is McbotStep.Command -> client.command(id, step.text, timeout(), stream)
+                        is McbotStep.SwitchItem -> client.switchItem(id, step.slot, timeout(limit), stream, session)
+                        is McbotStep.Command -> client.command(id, step.text, timeout(limit), stream, session)
                         is McbotStep.Wait -> {
                             val match = when (step) {
                                 is McbotStep.WaitReady -> McbotMatch("${McTestkitControlProtocol.READY}:$scenario")
                                 is McbotStep.WaitMessage -> McbotMatch(step.text, step.kind.wire, step.contains)
                             }
-                            cursor = client.waitMessage(checkNotNull(stream), match, cursor, minOf(remaining(), step.timeoutMs))
+                            cursor = client.waitMessage(checkNotNull(stream), match, cursor, timeout(limit))
                         }
                     }
-                } catch (e: InterruptedException) {
-                    throw e
-                } catch (e: Exception) {
-                    throw GradleException("mcbot 场景 $scenario 角色 $id 第 ${index + 1} 步 ${step.javaClass.simpleName} 失败", e)
                 }
             }
         } catch (e: Throwable) {

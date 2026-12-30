@@ -1,4 +1,5 @@
 import top.wcpe.mc.testkit.dsl.McTestkitExtension
+import top.wcpe.mc.testkit.dsl.McbotScenario
 
 // 用当前检出的插件和 Harness 做独立消费验证，无需发布到任何仓库。
 buildscript {
@@ -53,6 +54,11 @@ val messages = mode != "basic"
 val localTemplate = providers.environmentVariable("NATIVE_PROBE_TEMPLATE").orNull
 val probe = tasks.jar
 
+// 同一片段在命令前后各使用一次，不把配置回调带入执行期。
+val selectSlot = McbotScenario { role ->
+    switchItem(role.intParameter("slot"), timeoutMs = 5000L)
+}
+
 configure<McTestkitExtension> {
     backend("server") {
         platform = if (target == "folia") folia else paper
@@ -73,11 +79,11 @@ configure<McTestkitExtension> {
                 executable = localBinary
                 waitSpawn()
                 if (messages) waitReady(timeoutMs = if (mode == "no-ready") 2500L else 10_000L)
-                if (mode != "missing") switchItem(5)
+                if (mode != "missing") include(selectSlot, mapOf("slot" to "5"))
                 if (mode != "silent") command("nativecheck")
                 if (messages && mode !in setOf("missing", "silent")) {
                     waitMessage("NATIVE_SLOT:5", timeoutMs = 3000L)
-                    switchItem(6)
+                    include(selectSlot, mapOf("slot" to "6"))
                 }
                 disconnectAfterMs = 2200L
             }

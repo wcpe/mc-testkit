@@ -5,7 +5,8 @@ internal val requiredActions = listOf("switch_item", "command")
 
 internal const val WAIT_MESSAGE = "wait_message"
 internal val messageActions = requiredActions + WAIT_MESSAGE
-private val lifecycleEvents = listOf("login", "spawned", "respawned")
+private val lifecycleEvents = listOf("login", "connected", "spawned", "respawned", "disconnected")
+private val messageEvents = listOf("message", "subscribed", "unsubscribed")
 
 /** 固定版本由制品解析器校验。这里核对同一进程在各阶段报告的版本。 */
 internal fun McbotFrame.handshakeVersion(expected: String? = null): String {
@@ -14,7 +15,7 @@ internal fun McbotFrame.handshakeVersion(expected: String? = null): String {
         "mcbot 缺少应用版本或传输通道错误"
     }
     check((this["supported_ipc_versions"] as? List<*>)?.contains(IPC_VERSION) == true) {
-        "mcbot 不支持 IPC v$IPC_VERSION"
+        "mcbot 控制协议版本无交集，需要 IPC v$IPC_VERSION"
     }
     if (expected != null) {
         check(version == expected) { "mcbot 协商的应用版本不匹配" }
@@ -23,30 +24,66 @@ internal fun McbotFrame.handshakeVersion(expected: String? = null): String {
     return version
 }
 
-internal fun McbotFrame.checkCapabilities(protocol: Long, applicationVersion: String, messages: Boolean) {
-    val caps = this["capabilities"] as? Map<*, *> ?: error("mcbot 缺少能力清单")
-    check(
-        this["ipc_version"] == IPC_VERSION && this["game_protocol"] == protocol &&
-            caps["application_version"] == applicationVersion && caps["transport"] == "stdio-json" &&
-            caps["ipc_version"] == IPC_VERSION && caps["scope"] == "offline" &&
-            caps["game_protocol"] == protocol && caps["protocol_supported"] == true,
-    ) { "mcbot 能力清单与协商版本或游戏协议 $protocol 不符" }
-    check((caps["events"] as? List<*>)?.containsAll(lifecycleEvents) == true) {
-        "mcbot 缺少登录或出生事件"
+internal fun McbotFrame.checkCapabilities(
+    protocol: Long,
+    applicationVersion: String,
+    required: Set<String>,
+    id: String?,
+    generation: Long?,
+) {
+    val stage = if (id == null) "离线预检" else "连接预检"
+    if (this["event"] != "capabilities") {
+        // 旧进程可能只返回拒绝的下标，始终从本次请求中定位，不能回显对端的动作名。
+        val index = this["required_action_index"] as? Long
+        val name = index?.takeIf { it in 0L until required.size.toLong() }?.let { required.elementAt(it.toInt()) }
+        throw failure(stage + (name?.let { " 动作 $it" } ?: ""))
     }
-    // 离线查询时所有依赖连接的动作均不可用，只核对协议支持和异步回执能力。
-    val actions = (caps["actions"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
-    if (messages) {
-        val categories = (caps["event_stream"] as? Map<*, *>)?.get("categories") as? List<*>
-        val history = caps["message_history"] as? Map<*, *>
-        check(
-            (caps["events"] as? List<*>)?.containsAll(listOf("message", "subscribed", "unsubscribed")) == true &&
-                categories?.contains("message") == true && (history?.get("max_messages") as? Long ?: 0) > 0,
-        ) { "mcbot 缺少消息订阅或历史能力，请使用 v0.35.0 或更高版本" }
+    val caps = this["capabilities"] as? Map<*, *> ?: error("mcbot $stage 缺少能力清单")
+    check(this["id"] == id) { "mcbot $stage 角色标识不匹配" }
+    val scope = if (id == null) "offline" else "connection"
+    check(caps["scope"] == scope) { "mcbot $stage 能力范围不符" }
+    // 无动作的查询遇到已断开的角色时，对端可返回不带代次的连接清单。
+    if (id != null) check(caps["connection_state"] == "connected") { "mcbot $stage 连接已失效 (ACTION_NOT_CONNECTED)" }
+    check(this["generation"] == generation) { "mcbot $stage 连接代次不匹配" }
+    check(caps["application_version"] == applicationVersion) { "mcbot $stage 应用版本与进程不符" }
+    check(this["ipc_version"] == IPC_VERSION && caps["ipc_version"] == IPC_VERSION && caps["transport"] == "stdio-json") {
+        "mcbot $stage IPC 版本或传输通道不匹配"
     }
-    for (name in if (messages) messageActions else requiredActions) {
-        check(actions.any { it["name"] == name && it["protocol_supported"] == true && it["supports_async"] == true }) {
-            "mcbot 缺少 $name 异步动作能力"
+    check(this["game_protocol"] == protocol && caps["game_protocol"] == protocol && caps["protocol_supported"] == true) {
+        "mcbot $stage 不支持或未选中目标游戏协议 $protocol，请检查后端版本"
+    }
+    if (id != null) check(caps["session_ready"] == true) { "mcbot $stage 会话暂未就绪 (ACTION_NOT_READY)" }
+    caps.checkEvents(stage, required)
+    caps.checkActions(stage, required, id != null)
+}
+
+private fun Map<*, *>.checkEvents(stage: String, required: Set<String>) {
+    val events = (this["events"] as? List<*>).orEmpty()
+    fun requireEvent(name: String) = check(name in events) { "mcbot $stage 缺少事件 $name" }
+
+    lifecycleEvents.forEach(::requireEvent)
+    if (required.isNotEmpty()) requireEvent("action")
+    if (WAIT_MESSAGE in required) {
+        messageEvents.forEach(::requireEvent)
+        val categories = (this["event_stream"] as? Map<*, *>)?.get("categories") as? List<*>
+        val history = this["message_history"] as? Map<*, *>
+        check(categories?.contains("message") == true && (history?.get("max_messages") as? Long ?: 0) > 0) {
+            "mcbot $stage 缺少消息订阅或历史能力，请使用 v0.35.0 或更高版本"
+        }
+    }
+}
+
+private fun Map<*, *>.checkActions(stage: String, required: Set<String>, connected: Boolean) {
+    val actions = (this["actions"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+    for (name in required) {
+        val action = actions.singleOrNull { it["name"] == name }
+        check(action != null && action["protocol_supported"] == true && action["supports_async"] == true) {
+            "mcbot $stage 缺少 $name 异步动作能力 (ACTION_UNSUPPORTED)"
+        }
+        // 离线时所有依赖连接的动作都不可用。出生后还要检查本代会话的实际准入结果。
+        if (connected && action["available"] != true) {
+            val code = (action["unavailable_reason"] as? String)?.takeIf { it in errorCodes }
+            error("mcbot $stage 动作 $name 不可用" + (code?.let { " ($it)" } ?: ""))
         }
     }
 }

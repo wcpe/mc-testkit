@@ -30,6 +30,25 @@ import kotlin.test.assertTrue
 class ServerLauncherTest {
 
     @Test
+    @DisplayName("深层工作目录拼接后超长时，Windows 优先使用较短的纯 ASCII 启动路径")
+    fun shortensDeepWindowsLaunchArgument() {
+        val root = File(".").absoluteFile.toPath().root.toFile()
+        val work = root.resolve("temp").resolve("x".repeat(125)).resolve("run")
+        val cache = root.resolve("cache").resolve("y".repeat(125))
+        fun argument(jar: File): String =
+            ServerLauncher.buildCommand(jar, work, "node", emptyList(), emptyList(), null).last()
+
+        val jar = cache.resolve("server.jar")
+        val relative = jar.relativeTo(work).path
+        assertTrue(work.path.length + relative.length >= 260)
+        val windows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+        assertEquals(if (windows) jar.path else relative, argument(jar))
+        assertEquals("server.jar", argument(work.resolve("server.jar")))
+        val unicode = cache.resolve("中文.jar")
+        assertEquals(unicode.relativeTo(work).path, argument(unicode))
+    }
+
+    @Test
     @DisplayName("解析 pid 文件时应使用服务键命名")
     fun resolvePidFileUsingServerKey() {
         val dir = File("build/test-run-dir")

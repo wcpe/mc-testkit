@@ -177,8 +177,10 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
 
     override fun close() {
         // 若只执行了启动任务或后端任务被跳过，仍应先走 IPC 正常收尾。
-        // 未配对收尾的脚本仍由监管器检测和报告，不能在构建结束时静默吞掉遗留进程。
-        scripts.clear()
+        // 先按角色请求脚本进程温和停止，再由监管器确认进程树和输出泵全部结束。
+        scripts.keys.toList().forEach { key ->
+            runCatching { stopScript(key) }.onFailure { budget.fail("RUN_FAIL script-cleanup") }
+        }
         processes.keys.toList().forEach { key ->
             runCatching { releaseProcess(key) }.onFailure { budget.fail("RUN_FAIL mcbot-cleanup") }
         }

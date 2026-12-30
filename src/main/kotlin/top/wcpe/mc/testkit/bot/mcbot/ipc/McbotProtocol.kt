@@ -2,9 +2,10 @@ package top.wcpe.mc.testkit.bot.mcbot.ipc
 
 internal const val IPC_VERSION = 1L
 internal val requiredActions = listOf("switch_item", "command")
+internal val playerActions = listOf("chat", "look", "move_to")
 
 internal const val WAIT_MESSAGE = "wait_message"
-internal val messageActions = requiredActions + WAIT_MESSAGE
+internal val messageActions = requiredActions + playerActions + WAIT_MESSAGE
 private val lifecycleEvents = listOf("login", "connected", "spawned", "respawned", "disconnected")
 private val messageEvents = listOf("message", "subscribed", "unsubscribed")
 

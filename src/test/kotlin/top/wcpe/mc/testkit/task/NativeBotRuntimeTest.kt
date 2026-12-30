@@ -109,6 +109,38 @@ class NativeBotRuntimeTest {
     }
 
     @Test
+    @DisplayName("显式脚本运行时与默认脚本任务选择一致，混合运行时被拒绝")
+    fun selectsMineflayerRuntimeWithoutChangingLegacyPlan() {
+        val implicit = ScenarioSpec("legacy").apply {
+            bot("worker") {
+                username = "Player"
+                action = "legacy-action"
+                env("LEGACY_CASE", "yes")
+            }
+        }
+        val explicit = ScenarioSpec("legacy").apply {
+            bot("worker") {
+                mineflayer()
+                username = "Player"
+                action = "legacy-action"
+                env("LEGACY_CASE", "yes")
+            }
+        }
+        assertEquals(MineflayerRuntime, BotRuntime.select(implicit, "1.21.1", false))
+        assertEquals(MineflayerRuntime, BotRuntime.select(explicit, "1.21.1", false))
+        assertEquals(
+            BotProcessPlanner.expand(implicit.name, implicit.botSpecs),
+            BotProcessPlanner.expand(explicit.name, explicit.botSpecs),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            ScenarioSpec("mixed").bot {
+                mineflayer()
+                mcbot { command("probe") }
+            }
+        }
+    }
+
+    @Test
     @DisplayName("脚本角色关闭幂等且只影响本角色，不把脚本运行误当作玩家出生")
     fun releasesOneScriptWithoutStoppingSiblings() {
         val live = mutableSetOf("left", "right")
@@ -140,6 +172,19 @@ class NativeBotRuntimeTest {
         spec.waitMessage("收到")
         spec.command("probe")
         assertEquals(listOf("command", "wait_message", "switch_item"), requiredMcbotActions(spec.actions).toList())
+    }
+
+    @Test
+    @DisplayName("动作声明映射聊天、视角和移动，并拒绝非法边界")
+    fun validatesBasicPlayerActions() {
+        val spec = McbotSpec()
+        spec.chat("你好")
+        spec.look(90.0, -15.0)
+        spec.moveTo(1.5, 64.0, -2.5, 0.8)
+        assertEquals(listOf("chat", "look", "move_to"), requiredMcbotActions(spec.actions).toList())
+        assertFailsWith<IllegalArgumentException> { McbotSpec().apply { chat("a\nb") } }
+        assertFailsWith<IllegalArgumentException> { McbotSpec().apply { look(0.0, 91.0) } }
+        assertFailsWith<IllegalArgumentException> { McbotSpec().apply { moveTo(0.0, 64.0, 0.0, -1.0) } }
     }
 
     @Test

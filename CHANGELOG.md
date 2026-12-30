@@ -6,6 +6,12 @@
 
 ## [未发布]
 
+### 新增
+
+- 增加 Mineflayer 兼容运行时选择、mcbot 角色收尾和 chat、look、moveTo 基础动作的 Kotlin 接口。
+- 增加 Paper/Folia 真服 Harness 对基础动作的服务端判定。
+
+
 ## [0.25.0] - 2026-12-30
 
 ### 新增

@@ -150,7 +150,7 @@ class McbotProtocolTest {
         val join = peer.start { spawn("b", "DemoBot", "example.com:25565", 763, WAIT, messages = true) }
         val offline = peer.request("capabilities")["request_id"]
         peer.send("""{"event":"action_error","request_id":"$offline","error_code":"ACTION_UNSUPPORTED","required_action_index":2,"action":"sentinel","error":"sentinel"}""")
-        assertTrue("wait_message" in join.rejected("ACTION_UNSUPPORTED"))
+        assertTrue("chat" in join.rejected("ACTION_UNSUPPORTED"))
         val (call) = peer.join()
         peer.born()
         val key = peer.request("capabilities")["request_id"]

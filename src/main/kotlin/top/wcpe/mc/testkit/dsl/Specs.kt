@@ -205,6 +205,15 @@ class ProxySpec(val name: String) {
  */
 @McTestkitDsl
 class BotSpec(val role: String? = null) : java.io.Serializable {
+    internal var nativeBot: McbotSpec? = null
+        private set
+
+    /** 显式选择原生运行时；没有此块时仍使用原来的 Mineflayer 脚本。 */
+    fun mcbot(configure: McbotSpec.() -> Unit) {
+        require(nativeBot == null) { "同一 bot 只能声明一次 mcbot" }
+        nativeBot = McbotSpec().apply(configure)
+    }
+
     /** 机器人用户名。 */
     var username: String? = null
 

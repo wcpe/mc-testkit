@@ -22,7 +22,7 @@
 - 环境契约（机器人协议版本、代理在线模式、BungeeCord 后端配置、依赖注入校验）**固化在插件一处**，不在各消费方散落复制。
 
 ## 4. 技术栈锁定
-- Kotlin + Gradle（`java-gradle-plugin` + `kotlin-dsl`）实现插件；服务端 / 代理经**本插件内置下载/运行模块**（自实现，见 ADR-0001）；机器人 Node(≥18) / mineflayer。
+- Kotlin + Gradle（`java-gradle-plugin` + `kotlin-dsl`）实现插件；服务端 / 代理经**本插件内置下载/运行模块**（自实现，见 ADR-0001）；机器人默认 Node(≥18) / Mineflayer，直连单 Bot 可按 [ADR-0032](../../docs/adr/0032-kotlin-mcbot-runtime.md) 选择 Kotlin 控制的 mcbot。
 - 构建脚本一律 Gradle Kotlin DSL（KTS）、实现一律 Kotlin（不写 Groovy DSL、不用 Java 写实现）。
 - **Kotlin 语言 / API 版本锁 `1.9`**：保证构件同时被 K1（Gradle 8.x）与 K2（Gradle 9.x）消费方加载（见 ADR-0005）；不擅自抬高。
 - 换语言 / 换 Gradle 形态 / 换下载底座 / 改 Kotlin 版本锁 = 架构决策 → 走新 ADR，不擅自更换。

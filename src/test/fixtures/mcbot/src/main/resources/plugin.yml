@@ -1,0 +1,16 @@
+# 无头客户端真服验收桩
+name: NativeProbe
+# 本地测试插件版本
+version: 1.0.0
+# 复用 harness-core 的结果文件与收尾逻辑
+main: probe.NativeProbe
+# 最低验证版本
+api-version: '1.20'
+# 事件处理只访问所属区域的玩家
+folia-supported: true
+# 只接受真实玩家执行
+commands:
+  # 核对动作发生时的服务端状态
+  nativecheck:
+    # 帮助信息
+    description: 核对当前玩家实际槽位

@@ -1,0 +1,434 @@
+package top.wcpe.mc.testkit.bot.mcbot.ipc
+
+import java.io.IOException
+import java.io.OutputStream
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
+
+/**
+ * 每个进程只绑定一个客户端。独占标准输入输出，不读取标准错误，也不接管进程监管。
+ * 动作完成仅证明客户端执行结束，业务结果仍由服务端桩判定。
+ */
+internal class McbotClient(process: Process) : AutoCloseable {
+    private class Request(
+        val key: String,
+        val cmd: String,
+        val id: String?,
+        val protocol: Long?,
+        val stream: McbotMessages?,
+        val needsMessages: Boolean,
+    ) {
+        val done = CompletableFuture<McbotFrame>()
+        var round = 1L
+        var generation: Long? = null
+        var accepted = false
+    }
+
+    private class Deadline(timeoutMs: Long) {
+        private val start = System.nanoTime()
+        private val budget = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+
+        init {
+            require(timeoutMs > 0) { "mcbot 超时必须为正数" }
+        }
+
+        fun remaining(): Long = budget - (System.nanoTime() - start)
+
+        fun <T> await(operation: String, done: CompletableFuture<T>): T {
+            try {
+                return done.get(remaining(), TimeUnit.NANOSECONDS)
+            } catch (failure: ExecutionException) {
+                throw failure.cause ?: failure
+            } catch (_: TimeoutException) {
+                throw TimeoutException("mcbot $operation 超时")
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw interrupted
+            }
+        }
+    }
+
+    private class Write(val bytes: ByteArray, val request: Request?)
+
+    private val stdin = process.outputStream
+    private val stdout = process.inputStream
+    private val writes = ArrayBlockingQueue<Write>(MAX_PENDING)
+    private val serial = AtomicLong()
+    private val ready = CompletableFuture<Unit>()
+
+    // 锁只保护协议状态与非阻塞入队。读写管道、等待应答均在锁外进行。
+    private val lock = Any()
+    private val pending = mutableMapOf<String, Request>()
+    private val spawned = mutableMapOf<String, Request>()
+    private val subscriptions = mutableMapOf<String, McbotMessages>()
+    private lateinit var applicationVersion: String
+    private var negotiated = false
+    private var quitting = false
+    private var failure: IllegalStateException? = null
+    private val writer = thread(name = "mcbot-stdin", isDaemon = true) { writeLoop() }
+    private val reader = thread(name = "mcbot-stdout", isDaemon = true) { readLoop() }
+
+    fun negotiate(timeoutMs: Long, expectedVersion: String? = null) {
+        val deadline = Deadline(timeoutMs)
+        deadline.await("ready", ready)
+        check(expectedVersion == null || applicationVersion == expectedVersion) { "mcbot 进程与已校验的程序版本不一致" }
+        request(deadline, "negotiate", mapOf("ipc_versions" to listOf(IPC_VERSION)))
+    }
+
+    fun ping(timeoutMs: Long) {
+        request(Deadline(timeoutMs), "ping", emptyMap())
+    }
+
+    fun spawn(id: String, username: String, address: String, protocol: Int, timeoutMs: Long, messages: Boolean = false) {
+        val deadline = Deadline(timeoutMs)
+        require(id.isNotBlank() && username.isNotBlank() && address.isNotBlank() && protocol > 0) { "mcbot 连接参数无效" }
+        request(
+            deadline,
+            "capabilities",
+            mapOf("required_actions" to if (messages) messageActions else requiredActions),
+            protocol = protocol.toLong(),
+            needsMessages = messages,
+        )
+        request(
+            deadline,
+            "spawn",
+            mapOf("username" to username, "addr" to address, "lifecycle_events" to true),
+            id,
+            protocol.toLong(),
+        )
+    }
+
+    fun subscribeMessages(id: String, timeoutMs: Long, capture: Boolean = false): McbotMessages {
+        val stream = synchronized(lock) {
+            val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+            McbotMessages(id, checkNotNull(active.generation), active.round, nextKey(), if (capture) McbotInbox() else null)
+        }
+        val fields = mapOf("category" to "message", "subscription_id" to stream.subscription)
+        request(Deadline(timeoutMs), "subscribe", fields, id, stream = stream)
+        return stream
+    }
+
+    fun unsubscribeMessages(stream: McbotMessages, timeoutMs: Long) {
+        val fields = mapOf("subscription_id" to stream.subscription)
+        request(Deadline(timeoutMs), "unsubscribe", fields, stream.id, stream = stream)
+    }
+
+    /** 在发起动作前取得连接的接收进度。实时队列可能丢样本，不能用最后一个推送代替。 */
+    fun messageCursor(stream: McbotMessages, timeoutMs: Long): Long {
+        val event = request(Deadline(timeoutMs), "capabilities", emptyMap(), stream.id, stream = stream)
+        return stream.snapshotCursor(event)
+    }
+
+    fun waitMessage(stream: McbotMessages, match: McbotMatch, afterCursor: Long, timeoutMs: Long): Long {
+        require(afterCursor >= 0) { "mcbot 消息游标不能为负" }
+        val fields = match.fields(stream.round, afterCursor)
+        val event = request(Deadline(timeoutMs), WAIT_MESSAGE, fields, stream.id, stream = stream)
+        return match.matchedCursor(event, stream.round, afterCursor)
+    }
+
+    fun switchItem(id: String, slot: Int, timeoutMs: Long, stream: McbotMessages? = null) {
+        require(slot in 0..8) { "mcbot 快捷栏槽位须为 0 到 8" }
+        request(Deadline(timeoutMs), "switch_item", mapOf("slot" to slot), id, stream = stream)
+    }
+
+    fun command(id: String, text: String, timeoutMs: Long, stream: McbotMessages? = null) {
+        require(text.isNotBlank()) { "mcbot 命令不能为空" }
+        request(Deadline(timeoutMs), "command", mapOf("text" to text), id, stream = stream)
+    }
+
+    /** 等待对应的退出回执，读线程继续排空管道直到文件尾或显式关闭。 */
+    fun quit(timeoutMs: Long) {
+        request(Deadline(timeoutMs), "quit", emptyMap())
+    }
+
+    private fun request(
+        deadline: Deadline,
+        cmd: String,
+        fields: McbotFrame,
+        id: String? = null,
+        protocol: Long? = null,
+        stream: McbotMessages? = null,
+        needsMessages: Boolean = false,
+    ): McbotFrame {
+        val request = Request(nextKey(), cmd, id, protocol, stream, needsMessages)
+        val frame = buildMap {
+            putAll(fields)
+            put("cmd", cmd)
+            put("request_id", request.key)
+            if (cmd != "negotiate") put("ipc_version", IPC_VERSION)
+            if (id != null) put("id", id)
+            if (protocol != null) put("game_protocol", protocol)
+            if (stream != null && cmd in STREAM_WITH_GENERATION) put("generation", stream.generation)
+            if (cmd in messageActions) {
+                put("timeout_ms", TimeUnit.NANOSECONDS.toMillis(deadline.remaining()).coerceIn(1L, MAX_ACTION_MS))
+            }
+        }
+        val bytes = encodeCommand(frame)
+        synchronized(lock) {
+            failure?.let { throw it }
+            check(!quitting) { "mcbot 正在退出" }
+            check(pending.size < MAX_PENDING) { "mcbot 在途请求过多" }
+            if (cmd == "negotiate") {
+                check(!negotiated && pending.isEmpty()) { "mcbot 重复协商" }
+            } else {
+                check(negotiated) { "mcbot 尚未完成协商" }
+            }
+            if (cmd == "spawn") {
+                check(id !in spawned && pending.values.none { it.cmd == cmd && it.id == id }) { "mcbot 标识已占用" }
+            }
+            if (cmd in messageActions) {
+                request.generation = spawned[id]?.generation ?: error("mcbot 尚未出生或连接已结束")
+            }
+            if (stream != null) {
+                val active = spawned[id]
+                check(active?.generation == stream.generation && (cmd == "unsubscribe" || active.round == stream.round)) {
+                    "mcbot 消息连接代次或出生轮次已失效"
+                }
+                if (cmd == "subscribe") {
+                    check(id !in subscriptions && pending.values.none { it.cmd == cmd && it.id == id }) { "mcbot 消息订阅已存在" }
+                } else {
+                    check(subscriptions[id] === stream) { "mcbot 消息订阅已结束" }
+                }
+                request.generation = stream.generation
+            }
+            if (deadline.remaining() <= 0) throw TimeoutException("mcbot $cmd 超时")
+            if (Thread.currentThread().isInterrupted) throw InterruptedException("mcbot $cmd 已中断")
+            check(writes.offer(Write(bytes, request))) { "mcbot 写入队列已满" }
+            pending[request.key] = request
+            if (cmd == "quit") quitting = true
+        }
+        try {
+            return deadline.await(cmd, request.done)
+        } finally {
+            synchronized(lock) {
+                if (pending.remove(request.key) != null) abandon(request)
+            }
+        }
+    }
+
+    // 超时或调用方取消后不重放。取消本身使用新的请求标识，不能延长原调用的等待。
+    private fun abandon(request: Request) {
+        request.done.cancel(false)
+        if (quitting) return
+        val fields = when (request.cmd) {
+            "spawn" -> mapOf("cmd" to "disconnect")
+            WAIT_MESSAGE -> mapOf("cmd" to "cancel", "target_request_id" to request.key, "generation" to request.generation)
+            "subscribe" -> mapOf(
+                "cmd" to "unsubscribe",
+                "subscription_id" to request.stream?.subscription,
+                "generation" to request.generation,
+            )
+            in requiredActions -> mapOf("cmd" to "cancel", "target_request_id" to request.key)
+            else -> return
+        }
+        val bytes = encodeCommand(fields + mapOf("request_id" to nextKey(), "id" to request.id, "ipc_version" to IPC_VERSION))
+        if (!writes.offer(Write(bytes, null))) stop(IllegalStateException("mcbot 取消队列已满"))
+    }
+
+    private fun nextKey() = "req-" + serial.incrementAndGet()
+
+    private fun receive(event: McbotFrame): Boolean = synchronized(lock) {
+        if (failure != null) return false
+        val type = event["event"]
+        if (event["fatal"] == true) throw event.failure("IPC")
+        if (!ready.isDone) {
+            check(type == "ready") { "mcbot 首帧必须是 ready" }
+            applicationVersion = event.handshakeVersion()
+            ready.complete(Unit)
+            return true
+        }
+        val key = event["request_id"] as? String
+        val id = event["id"] as? String
+        val generation = event["generation"] as? Long
+        if (type == "message") {
+            subscriptions[id]?.receive(event)
+            return true
+        }
+        if (type == "respawned") {
+            val active = spawned[id]
+            val round = event["spawn_round"] as? Long
+            if (
+                active != null && active.generation == generation && round != null && round > active.round &&
+                event["game_protocol"] == active.protocol
+            ) {
+                active.round = round
+                // 重生不能重启步骤，也不能让旧轮次的等待跨轮完成。
+                pending.values.filter { it.id == id && it.stream != null && it.cmd != "unsubscribe" }.forEach {
+                    finish(it, IllegalStateException("mcbot 出生轮次已变化"))
+                    abandon(it)
+                }
+            }
+            return true
+        }
+        if (type == "disconnected") {
+            val active = spawned[id]
+            if (active != null && active.generation == generation && (key == null || key == active.key)) {
+                spawned.remove(id)
+                subscriptions.remove(id)
+                pending.values.filter { it.id == id && it.generation == generation }.forEach {
+                    finish(it, event.failure("disconnected"))
+                }
+                return true
+            }
+        }
+        // 首次位置确认不带请求标识。仅在对应 connected 已绑定代次后才有资格完成 spawn。
+        val request = if ((type == "spawned" || type == "disconnected") && key == null && generation != null) {
+            pending.values.firstOrNull { it.cmd == "spawn" && it.id == id && it.generation == generation }
+        } else {
+            pending[key]
+        }
+        if (request == null) {
+            if (type == "exiting") throw event.failure("意外退出")
+            if (key == null && type in ERRORS) throw event.failure("IPC")
+            return true
+        }
+        if (id != null && id != request.id) return true
+        if ("generation" in event && request.generation != null && request.generation != generation) return true
+        when {
+            type in ERRORS -> finish(request, event.failure(request.cmd))
+            type == "pong" && request.cmd == "ping" -> finish(request)
+            request.stream != null && type in STREAM_REPLIES && id == request.id && generation == request.generation ->
+                receiveStreamReply(request, request.stream, event)
+            type == "negotiated" && request.cmd == "negotiate" -> {
+                event.handshakeVersion(applicationVersion)
+                negotiated = true
+                finish(request)
+            }
+            type == "capabilities" && request.cmd == "capabilities" && request.stream == null -> {
+                try {
+                    event.checkCapabilities(checkNotNull(request.protocol), applicationVersion, request.needsMessages)
+                    finish(request)
+                } catch (invalid: IllegalStateException) {
+                    finish(request, invalid)
+                }
+            }
+            type == "connect_failed" && request.cmd == "spawn" && request.generation == null ->
+                finish(request, event.connectFailure())
+            request.cmd == "spawn" && id == request.id -> when (type) {
+                "connect_failed", "disconnected" -> finish(request, event.failure(request.cmd))
+                "connected" -> {
+                    check(generation != null && generation > 0 && event["game_protocol"] == request.protocol) {
+                        "mcbot 连接代次或游戏协议无效"
+                    }
+                    request.generation = generation
+                }
+                "spawned" -> if (
+                    generation != null && generation == request.generation && event["game_protocol"] == request.protocol &&
+                    event["spawn_round"] == 1L
+                ) {
+                    spawned[checkNotNull(id)] = request
+                    finish(request)
+                }
+            }
+            type == "action" && request.cmd in messageActions && event["action"] == request.cmd &&
+                id == request.id && generation == request.generation -> receiveAction(request, event)
+            type == "exiting" && request.cmd == "quit" -> {
+                check(event["reason"] == "quit") { "mcbot 退出原因不符" }
+                finish(request)
+                return false
+            }
+        }
+        true
+    }
+
+    private fun receiveStreamReply(request: Request, stream: McbotMessages, event: McbotFrame) {
+        if (request.cmd == "capabilities" && event["event"] == "capabilities") {
+            finish(request, reply = event)
+            return
+        }
+        if (!stream.matches(event)) return
+        when {
+            request.cmd == "subscribe" && event["event"] == "subscribed" -> subscriptions[stream.id] = stream
+            request.cmd == "unsubscribe" && event["event"] == "unsubscribed" -> {
+                stream.recordDrops(event)
+                subscriptions.remove(stream.id)
+            }
+            else -> return
+        }
+        finish(request)
+    }
+
+    private fun receiveAction(request: Request, event: McbotFrame) {
+        val status = event["status"]
+        when {
+            status == "accepted" && event["terminal"] != true -> request.accepted = true
+            event["terminal"] != true -> return
+            status == "completed" && request.accepted -> finish(request, reply = event)
+            status == "failed" || status == "cancelled" || status == "timeout" ->
+                finish(request, event.failure(request.cmd + " " + status))
+            else -> finish(request, IllegalStateException("mcbot 动作终态无效或缺少受理回执"))
+        }
+    }
+
+    private fun finish(request: Request, error: IllegalStateException? = null, reply: McbotFrame = emptyMap()) {
+        pending.remove(request.key)
+        if (error == null) request.done.complete(reply) else request.done.completeExceptionally(error)
+    }
+
+    private fun writeLoop() {
+        try {
+            stdin.use { output ->
+                while (!Thread.currentThread().isInterrupted) {
+                    val write = writes.take()
+                    if (write.request?.done?.isDone == true) continue
+                    output.write(write.bytes)
+                    output.flush()
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (_: IOException) {
+            stop(IllegalStateException("mcbot 标准输入写入失败"))
+        }
+    }
+
+    private fun readLoop() {
+        try {
+            stdout.use { input ->
+                try {
+                    readEvents(input, ::receive)
+                    stop(IllegalStateException("mcbot 标准输出已结束"))
+                } catch (invalid: IllegalStateException) {
+                    stop(invalid)
+                }
+                // 即使协商失败或帧损坏也要继续读取，否则子进程可能堵在写管道上。
+                input.transferTo(OutputStream.nullOutputStream())
+            }
+        } catch (_: IOException) {
+            stop(IllegalStateException("mcbot 标准输出读取失败"))
+        }
+    }
+
+    private fun stop(cause: IllegalStateException) {
+        synchronized(lock) {
+            if (failure != null) return
+            failure = cause
+            ready.completeExceptionally(cause)
+            pending.values.forEach { it.done.completeExceptionally(cause) }
+            pending.clear()
+            spawned.clear()
+            subscriptions.clear()
+            writes.clear()
+        }
+        writer.interrupt()
+    }
+
+    override fun close() {
+        stop(IllegalStateException("mcbot 客户端已关闭"))
+        reader.interrupt()
+        stdout.close()
+    }
+
+    private companion object {
+        const val MAX_PENDING = 32
+        const val MAX_ACTION_MS = 86_400_000L
+        val STREAM_WITH_GENERATION = setOf("subscribe", "unsubscribe", WAIT_MESSAGE)
+        val STREAM_REPLIES = setOf("subscribed", "unsubscribed", "capabilities")
+        val ERRORS = setOf("protocol_error", "action_error")
+    }
+}

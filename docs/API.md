@@ -152,6 +152,8 @@ mcTestkit {
 
 节点 `env(...)` 的名称不能为空、不得含等号或空字符，也不得以 `MC_TESTKIT_E2E_` 开头（大小写不敏感）；该保留前缀限制不影响把同前缀字符串用于 `plugin(...)` / `templateDirectory(...)` 的资源定位。子进程环境优先级固定为**宿主环境 < 节点环境 < 框架权威环境**；后端节点环境只进入对应后端，代理节点环境只进入对应代理，`ServerLauncher` 启动日志不输出环境值。
 
+**直连原生机器人（FR-37）**。在单个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.35.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后按声明顺序执行 `waitReady()`、`switchItem(slot: Int)`、`command(text: String)` 和 `waitMessage(text, timeoutMs, kind, contains)`。声明消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。不声明时维持原脚本路径。支持范围、离线安装与回退见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md)。
+
 **bot 原版 OP 提权（`bot { op = true }`，FR-29，[ADR-0027](adr/0027-bot-command-channels.md)）**：`BotSpec` 新增显式开关 `op`，默认 `false`。开启后框架在**起服前**按该 bot 的用户名写后端运行目录的 `ops.json`，机器人就能以**普通玩家身份**执行需要权限的命令，且完整走一遍服务端的玩家权限检查路径（`PlayerCommandPreprocessEvent`、权限节点校验、指令拦截都会真的被过一遍）：
 
 ```kotlin

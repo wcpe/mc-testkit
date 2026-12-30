@@ -41,7 +41,7 @@ class BotProcessHandle(
     /**
      * 泵线程。由 [BotLauncher.launch] 在启动后填入；收尾方用它 [awaitPump]。
      *
-     * **为什么必须能拿到并等它**：泵是子进程 stdout 的唯一读者。任务结束或
+     * **为什么必须能拿到并等它**：泵是子进程诊断流的唯一读者。任务结束或
      * Gradle daemon 退出时若读端先消失，而子进程还活着，子进程写满管道缓冲区后
      * 会**永久阻塞**——既不退也不报错，只能靠下一轮台账清理。
      */
@@ -138,32 +138,43 @@ object BotLauncher {
         lifetimeMs: Long?,
         logger: (String) -> Unit = {},
     ): BotProcessHandle {
+        val builder = ProcessBuilder(nodeCommand(), context.botScript.absolutePath)
+        builder.directory(context.botDir)
+        builder.redirectErrorStream(true)
+        builder.environment().putAll(environment)
+        return launchManaged(builder, context.resultsDir, action, budget, lifetimeMs, logger)
+    }
+
+    /** 两种运行时复用进程台账和诊断预算。IPC 的标准输出只能由协议客户端读取。 */
+    internal fun launchManaged(
+        processBuilder: ProcessBuilder,
+        resultsDir: File,
+        action: String,
+        budget: OutputBudget,
+        lifetimeMs: Long?,
+        logger: (String) -> Unit,
+    ): BotProcessHandle {
+        val merged = processBuilder.redirectErrorStream()
         budget.checkHealthy()
         require(action.matches(Regex("[A-Za-z0-9_.-]{1,100}"))) {
             "机器人日志 key 只能由字母、数字、下划线、点和连字符组成（1 到 100 个字符），实际为「$action」"
         }
-        val logFile = botLogFile(context.resultsDir, action)
-        val pidFile = botPidFile(context.resultsDir, action)
+        val logFile = botLogFile(resultsDir, action)
+        val pidFile = botPidFile(resultsDir, action)
         logFile.parentFile?.mkdirs()
         // 清理上轮残留日志 / pid，避免读到旧场景结果
         if (logFile.exists()) logFile.delete()
         if (pidFile.exists()) pidFile.delete()
 
-        val processBuilder = ProcessBuilder(nodeCommand(), context.botScript.absolutePath)
-        processBuilder.directory(context.botDir)
-        // 合并 stderr 到 stdout：崩溃栈不丢。**不重定向到文件**——改由泵读管道并计限额。
-        processBuilder.redirectErrorStream(true)
-        processBuilder.environment().putAll(environment)
-
         val process = processBuilder.start()
         try {
             // 带身份写入 pid（pid + 启动时刻），供排查与任何按 pid 的收尾路径核对
             McTestkitPidFile.write(pidFile, process.pid())
-            ProcessLedger.record(context.resultsDir, "$LEDGER_KEY_BOT/$action", process.pid(), 0)
+            ProcessLedger.record(resultsDir, "$LEDGER_KEY_BOT/$action", process.pid(), 0)
 
             val pump = BoundedProcessOutputPump(
                 label = action,
-                input = process.inputStream,
+                input = if (merged) process.inputStream else process.errorStream,
                 logFile = logFile,
                 budget = budget,
                 onTruncated = { logger("[OUTPUT_LIMIT] action=$action $it") },
@@ -186,7 +197,7 @@ object BotLauncher {
             }
 
             logger(
-                "已启动 mineflayer 机器人：action=$action pid=${process.pid()} " +
+                "已启动 ${if (merged) "mineflayer" else "mcbot"} 机器人：action=$action pid=${process.pid()} " +
                     "log=${logFile.absolutePath} 单输出上限=${budget.perSinkLimit} " +
                     "run 已用=${budget.usedBytes()}/${budget.runLimit}",
             )

@@ -328,18 +328,29 @@ object ServerLauncher {
     }
 
     /**
-     * `-jar` / `-cp` 参数里的路径：能相对运行目录表达时一律用相对路径。
+     * `-jar` / `-cp` 参数里的路径优先相对运行目录表达。
      *
      * Windows 下 Java 向子进程传参会把**非 ASCII 字符换成 `?`**（实测：子进程收到 `-Dprobe.prop=空格 中文`
      * 变成 `?? ??`，于是带中文的绝对 `-cp` / `-jar` 直接找不到 jar、报「找不到主类」）。而项目目录、用户
      * 目录带中文在国内是常态，故不能把绝对路径塞进命令行。
      *
      * 相对路径正好绕开这点：jar 与运行目录同源时（都在项目目录下）相对形式天然不含中文，而子进程的 cwd
-     * 就是运行目录（见 [launch]），解析结果与绝对路径等价。跨盘符等无法相对化时才退回绝对路径
+     * 就是运行目录（见 [launch]），解析结果与绝对路径等价。跨盘符等无法相对化时退回绝对路径
      * （此时若路径含非 ASCII 字符，是平台限制，非本类可解）。
      */
-    private fun launchArgument(runDirectory: File, target: File): String =
-        relativeClasspath(runDirectory, target)?.replace('/', File.separatorChar) ?: target.absolutePath
+    private fun launchArgument(runDirectory: File, target: File): String {
+        val relative = relativeClasspath(runDirectory, target)?.replace('/', File.separatorChar)
+            ?: return target.absolutePath
+        // Windows 的 Java 17 启动器在消解 .. 前就可能拒绝超过 MAX_PATH 的路径。
+        // 深层工作树的缓存和测试目录分属不同子树时，仅在短绝对路径无编码风险时改用它。
+        if (isWindows && runDirectory.absolutePath.length + 1 + relative.length >= WINDOWS_PATH_LIMIT) {
+            val absolute = target.absoluteFile.normalize().path
+            if (absolute.length < WINDOWS_PATH_LIMIT && absolute.all { it.code < 128 }) return absolute
+        }
+        return relative
+    }
+
+    private const val WINDOWS_PATH_LIMIT = 260
 
     private fun paperclipLaunchArgument(runDirectory: File, jar: File, key: String): String {
         val staged = provisionStagedServerJar(runDirectory, key)

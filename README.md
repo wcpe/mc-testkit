@@ -10,7 +10,7 @@
 
 **面向 Minecraft 插件的全平台端到端测试编排 Gradle 插件。**
 
-用声明式 DSL 把真实服务端 / 代理拉起并连成测试拓扑，用 mineflayer 机器人驱动端到端场景，按结果文件判定并干净收尾——把各插件五花八门的 E2E 做法收敛成一套可复用工具。
+用声明式 DSL 把真实服务端 / 代理拉起并连成测试拓扑，用 Mineflayer 或 mcbot 驱动端到端场景，按结果文件判定并干净收尾——把各插件五花八门的 E2E 做法收敛成一套可复用工具。
 
 ```kotlin
 mcTestkit {
@@ -42,7 +42,7 @@ mcTestkit {
 - 持久手测 `serve`：同一拓扑挂起供真人客户端连入，Ctrl+C / `stop<Key>Serve` 三重收尾；挂住期间**可直接在终端敲服务端控制台命令**（`stop` / `say` / `op`，集群经代理 `end` / `send`）
 
 **机器人与判定**
-- mineflayer 机器人驱动场景；结果文件为唯一权威（PASS/FAIL）
+- 机器人默认使用 Mineflayer。直连单 Bot 可选 [Kotlin 控制 mcbot](docs/specs/fr-37-native-bot.md)，默认使用 `v0.35.0`，支持 `waitReady()` 和 `waitMessage()`，由服务端结果文件判定 PASS/FAIL
 - 固化环境契约：`server.properties`、代理 YAML 深合并、经代理固定 bot 协议版本
 - 每后端身份注入（`MC_TESTKIT_E2E_BACKEND_NAME`），便于 per-backend 派生 `server-id`
 
@@ -58,7 +58,7 @@ mcTestkit {
 |---|---|---|
 | 后端 | Paper / Folia / Spigot | Paper/Folia 覆盖 1.7.10–1.21.1 代表版本 |
 | 代理 | Velocity / Waterfall / BungeeCord | 含 Velocity modern forwarding；压测不支持 Velocity（单端口） |
-| 机器人 | mineflayer（Node.js ≥ 18） | 1.7.10 不支持 bot（仅验服务端拉起） |
+| 机器人 | Mineflayer（Node.js ≥ 18）或 mcbot（原生程序） | mcbot 首批验证 1.20.1、1.21.1 直连。1.7.10 仅验服务端拉起 |
 
 不在范围内：Bukkit / Sponge。
 
@@ -69,7 +69,7 @@ mcTestkit {
 | 组件 | 要求 |
 |---|---|
 | JDK | 8+（运行服务端需匹配对应 MC 版本；模板 harness 字节码为 Java 8） |
-| Node.js | ≥ 18（mineflayer 机器人） |
+| Node.js | Mineflayer 需要 18 或更高版本。纯 mcbot 路径无需 Node.js、npm 或 Go 工具链 |
 | 网络 | 首次运行需下载服务端/代理 jar（可缓存或用 `MC_TESTKIT_E2E_*_JAR` 覆盖） |
 | Gradle | 8.x / 9.x（兼容配置缓存与构建缓存） |
 
@@ -134,7 +134,7 @@ mcTestkit {
 
 1. **Gradle 编排插件**（本仓库）——拓扑 DSL、任务装配、下载运行、环境契约、结果判定
 2. **服务端桩插件**（随消费方项目）——装备玩家、驱动场景、写结果文件
-3. **mineflayer 机器人**（随消费方项目）——模拟真实玩家入服驱动业务
+3. **机器人**。旧工程继续使用 Mineflayer 脚本，直连单 Bot 可通过 Kotlin 声明 mcbot 动作。
 
 `template/` 是纯拷贝脚手架，不被插件运行期依赖、不进发布产物。
 

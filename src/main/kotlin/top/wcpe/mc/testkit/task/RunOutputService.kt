@@ -26,6 +26,19 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     val budget: OutputBudget by lazy { OutputBudget.fromConfig() }
     private val runId = UUID.randomUUID().toString()
 
+    // 配置缓存会给不同任务反序列化出不同上下文。用本次构建共享的服务交接进程。
+    private val sessions = java.util.concurrent.ConcurrentHashMap<File, BotSession>()
+
+    internal fun registerBot(key: File, session: BotSession) {
+        check(sessions.putIfAbsent(key, session) == null) { "mcbot 会话已存在" }
+    }
+
+    internal fun botSession(key: File): BotSession = checkNotNull(sessions[key]) { "mcbot 会话尚未启动" }
+
+    internal fun releaseBot(key: File) {
+        sessions.remove(key)?.close()
+    }
+
     /**
      * 本次构建的 console 命令通道令牌（SecureRandom 24 字节 hex），惰性生成一次。
      *
@@ -150,6 +163,10 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     }
 
     override fun close() {
+        // 若只执行了启动任务或后端任务被跳过，仍应先走 IPC 正常收尾。
+        sessions.keys.toList().forEach { key ->
+            runCatching { releaseBot(key) }.onFailure { budget.fail("RUN_FAIL mcbot-cleanup") }
+        }
         heartbeatThreads.values.forEach { it.interrupt() }
         heartbeatThreads.values.forEach { it.join(2000) }
         heartbeatThreads.clear()

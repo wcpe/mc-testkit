@@ -1,0 +1,87 @@
+import top.wcpe.mc.testkit.dsl.McTestkitExtension
+
+// 用当前检出的插件和 Harness 做独立消费验证，无需发布到任何仓库。
+buildscript {
+    val metadata = java.util.Properties()
+    val file = file("../../../../build/pluginUnderTestMetadata/plugin-under-test-metadata.properties")
+    check(file.isFile) { "请先在根工程执行 pluginUnderTestMetadata" }
+    file.inputStream().use { metadata.load(it) }
+    dependencies {
+        classpath(files(metadata.getProperty("implementation-classpath").split(File.pathSeparator)))
+    }
+}
+
+plugins {
+    java
+}
+
+apply(plugin = "top.wcpe.mc-testkit")
+
+sourceSets.main {
+    java.srcDir("../../../../harness-core/src/main/java")
+}
+
+repositories {
+    mavenCentral()
+    maven("https://repo.papermc.io/repository/maven-public/")
+}
+
+dependencies {
+    val localApi = providers.environmentVariable("NATIVE_PROBE_API_DIR").orNull
+    if (localApi != null) {
+        compileOnly(fileTree(localApi) { include("**/*.jar") })
+    } else {
+        compileOnly("dev.folia:folia-api:1.20.1-R0.1-SNAPSHOT")
+        compileOnly("net.kyori:adventure-text-serializer-plain:4.14.0")
+    }
+}
+
+tasks.compileJava {
+    options.encoding = "UTF-8"
+    options.release.set(17)
+    options.compilerArgs.add("-proc:none")
+}
+
+val target = providers.gradleProperty("target").orElse("paper").get()
+val mode = providers.gradleProperty("mode").orElse("normal").get()
+require(target in setOf("paper", "folia")) { "target 仅支持 paper 或 folia" }
+require(mode in setOf("normal", "missing", "wrong", "silent", "delayed", "no-ready", "stale", "basic")) { "验收模式无效" }
+val testPort = providers.gradleProperty("testPort").orNull?.toInt()
+val localBinary = providers.environmentVariable("NATIVE_PROBE_BIN").orNull?.let { file(it) }
+val fixedVersion = providers.gradleProperty("mcbotVersion").orNull
+val messages = mode != "basic"
+val localTemplate = providers.environmentVariable("NATIVE_PROBE_TEMPLATE").orNull
+val probe = tasks.jar
+
+configure<McTestkitExtension> {
+    backend("server") {
+        platform = if (target == "folia") folia else paper
+        version = if (target == "folia") "1.20.1" else "1.21.1"
+        javaVersion = if (target == "folia") 17 else 21
+        port = testPort
+        env("NATIVE_PROBE_MODE", mode)
+        jvmArg("-XX:ActiveProcessorCount=2")
+        if (localTemplate != null) templateDirectory(localTemplate)
+    }
+    scenario("native-probe") {
+        backend = "server"
+        resultTimeoutSeconds = 80
+        bot {
+            username = if (mode == "wrong") "WrongBot" else "NativeBot"
+            mcbot {
+                if (fixedVersion != null) version = fixedVersion
+                executable = localBinary
+                waitSpawn()
+                if (messages) waitReady(timeoutMs = if (mode == "no-ready") 2500L else 10_000L)
+                if (mode != "missing") switchItem(5)
+                if (mode != "silent") command("nativecheck")
+                if (messages && mode !in setOf("missing", "silent")) {
+                    waitMessage("NATIVE_SLOT:5", timeoutMs = 3000L)
+                    switchItem(6)
+                }
+                disconnectAfterMs = 2200L
+            }
+        }
+    }
+    dependencies { pluginUnderTest(from = probe) }
+}

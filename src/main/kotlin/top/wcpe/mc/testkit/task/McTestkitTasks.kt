@@ -245,6 +245,7 @@ object McTestkitTasks {
         // 但 role 不同的两 bot 展开后仍可能撞 key（如 bot("w"){count=2} 与 bot("w-1")），故在此用
         // BotProcessPlanner 展开真源查重，杜绝 pid 互相覆盖致收尾漏杀残留。
         extension.declaredScenarios.forEach { scenario ->
+            BotRuntime.validateTopology(scenario)
             BotProcessPlanner.firstConflict(scenario.name, scenario.botSpecs)?.let { conflict ->
                 throw GradleException(
                     "mcTestkit 场景「${scenario.name}」多 bot 展开后$conflict；" +
@@ -254,6 +255,7 @@ object McTestkitTasks {
         }
         // serve 的可选 bot（serve 人机混场）同样查展开后 key/username 唯一，杜绝 pid 互相覆盖致收尾漏杀残留
         extension.declaredServes.forEach { serve ->
+            require(serve.botSpecs.none { it.nativeBot != null }) { "serve 暂不支持 mcbot，请使用直连场景" }
             BotProcessPlanner.firstConflict(serve.name, serve.botSpecs)?.let { conflict ->
                 throw GradleException(
                     "mcTestkit serve「${serve.name}」多 bot 展开后$conflict；" +
@@ -775,6 +777,8 @@ object McTestkitTasks {
         // e2e（直连后端）：prepare → 前台起后端（自停 waitFor）→ 读结果文件判定
         // bot 必须先于后端跑完连上，故先注册 launch（若有），再在 verify 注册块里 mustRunAfter，避免回头 configure。
         val hasBots = scenario.botSpecs.isNotEmpty()
+        val runtime = BotRuntime.select(scenario, backend.version, project.gradle.startParameter.isOffline)
+        val native = runtime as? NativeRuntime
         // 钩子任务已在场景分发处统一注册（registerScenarioHookTasks），此处只接线
         val beforeHooks = hookTasks.before
 
@@ -819,18 +823,13 @@ object McTestkitTasks {
         val launch: TaskProvider<DefaultTask>? = if (hasBots) {
             registerTask(project, McTestkitTaskNames.launchBot(scenario.name)) { task ->
                 task.group = TASK_GROUP
-                task.description = "启动场景 ${scenario.name} 的 mineflayer 机器人（声明多 bot 时起多个进程）"
-                task.dependsOn(prepare, McTestkitTaskNames.NPM_INSTALL_BOT)
+                task.description = "启动场景 ${scenario.name} 的机器人控制端"
+                task.dependsOn(prepare)
+                if (runtime.requiresNpm) task.dependsOn(McTestkitTaskNames.NPM_INSTALL_BOT)
                 beforeHooks?.let { task.dependsOn(it) }
                 task.doLast {
                     // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
-                    launchScenarioBots(
-                        ctx,
-                        scenario,
-                        backendVersion = backend.version,
-                        backendPort = backend.port,
-                        protocolVersion = null,
-                    )
+                    runtime.launch(ctx, scenario, backend)
                 }
             }
         } else {
@@ -843,7 +842,7 @@ object McTestkitTasks {
             task.dependsOn(prepare)
             // 有 bot / driver 时 verify 须在对应 launch 之后（驱动先起跑，后端跑完才有结果）
             if (launch != null) {
-                task.mustRunAfter(launch)
+                if (native == null) task.mustRunAfter(launch) else task.dependsOn(launch)
             }
             if (launchDriver != null) {
                 task.mustRunAfter(launchDriver)
@@ -903,17 +902,21 @@ object McTestkitTasks {
                         } else {
                             emptyMap()
                         },
-                        onBackendReady = if (hasPostReadyDrivers) {
+                        onBackendReady = if (hasPostReadyDrivers || native != null) {
                             {
-                                ctx.info("后端端口已就绪，拉起 launchAfterReady 分阶段 driver")
-                                launchScenarioDrivers(
-                                    ctx,
-                                    scenario,
-                                    host = "127.0.0.1",
-                                    port = backend.port,
-                                    backendName = backend.name,
-                                    staged = true,
-                                )
+                                if (hasPostReadyDrivers) {
+                                    ctx.info("后端端口已就绪，拉起 launchAfterReady 分阶段 driver")
+                                    launchScenarioDrivers(
+                                        ctx,
+                                        scenario,
+                                        host = "127.0.0.1",
+                                        port = backend.port,
+                                        backendName = backend.name,
+                                        staged = true,
+                                    )
+                                }
+                                native?.connect(ctx, backend.port, scenario.resultTimeoutSeconds)
+                                Unit
                             }
                         } else {
                             null
@@ -924,8 +927,11 @@ object McTestkitTasks {
                 } finally {
                     try {
                         // 成功 / 失败都收尾全部 bot 与 driver（防残留；已自停为安全 no-op；杀不净由监管判不可信）
-                        if (hasBots) stopScenarioBots(ctx, scenario)
-                        if (hasDrivers) stopScenarioDrivers(ctx, scenario)
+                        try {
+                            if (native != null) native.stop(ctx) else if (hasBots) stopScenarioBots(ctx, scenario)
+                        } finally {
+                            if (hasDrivers) stopScenarioDrivers(ctx, scenario)
+                        }
                     } finally {
                         // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行）
                         runAfterHooks(ctx, scenario.afterHooks, directHookCtx)
@@ -1478,6 +1484,7 @@ object McTestkitTasks {
             }
             // V4：每个成员至少声明一个 bot——rearm 只能由 bot 发；无 bot 场景在批量里无法推进
             //     （驱动 / 触发都依赖 bot）。无 bot 批量支持是后续项
+            require(scenario.botSpecs.none { it.nativeBot != null }) { "常驻批量暂不支持 mcbot，请使用直连场景" }
             if (scenario.botSpecs.isEmpty()) {
                 throw GradleException(
                     "mcTestkit 常驻批量「${batch.name}」的成员场景「${scenario.name}」没有声明任何 bot；" +
@@ -3529,7 +3536,7 @@ object McTestkitTasks {
      *
      * @return 全部已起进程（供调用方按需收尾；各自写了 `bot-<key>.pid` 并登记进程台账）。
      */
-    private fun launchScenarioBots(
+    internal fun launchScenarioBots(
         ctx: TaskExecutionContext,
         scenario: ScenarioSpec,
         backendVersion: String,

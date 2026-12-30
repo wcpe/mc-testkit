@@ -97,7 +97,7 @@ mcTestkit {
 2. **机器人**：在 `bot/src/scenarios/` 加驱动文件（参照 `exampleBot.js`）→ 在 `connectAndWait.js` 的 `scenarioRunner()` 分发表加一个 `case`。
 3. **编排**：在 `mcTestkit { }` 加一个 `scenario("...") { ... }`。
 
-> 判 PASS/FAIL 始终是**桩**的职责（写结果文件）；机器人只负责「像玩家一样操作」。`exampleBot.js` 里那段无条件 PASS 仅作演示，真实场景应改为由业务事件 / 控制消息回报触发 `passScenario`，并删掉示例占位。
+> 判 PASS/FAIL 始终是**桩**的职责（写结果文件）；机器人只负责「像玩家一样操作」。单人示例检查当前玩家发送的指定聊天，多人示例检查本轮名单与在线情况，压测示例额外检查每人的汇总。真实场景还应由桩核对业务状态。受控重连依赖共享内核 0.4.0。
 
 ### 4. 跑
 

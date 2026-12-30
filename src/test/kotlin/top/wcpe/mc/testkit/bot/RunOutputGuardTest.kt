@@ -42,7 +42,7 @@ class RunOutputGuardTest {
         assertEquals(0, alive, "用例正常收尾后不得留下存活的子进程")
     }
 
-    private fun child(mode: String, bytes: Int = 0): Process {
+    private fun child(mode: String, bytes: Int = 0, marker: File? = null): Process {
         require(bytes in 0..131072)
         val p = ProcessBuilder(
             javaCommand(),
@@ -51,8 +51,9 @@ class RunOutputGuardTest {
             GuardChild::class.java.name,
             mode,
             bytes.toString(),
-        )
-            .redirectErrorStream(true).start()
+        ).apply {
+            if (marker != null) command().add(marker.absolutePath)
+        }.redirectErrorStream(true).start()
         owned += p
         return p
     }
@@ -153,7 +154,6 @@ class RunOutputGuardTest {
     }
 
     @Test
-    @Timeout(2)
     @DisplayName("正常跑完的进程退出期限监控，同一份监管仍继续管下一个进程")
     fun completedChildDoesNotExpireAndOwnerStillSupervisesNextChild() {
         val begin = System.nanoTime()
@@ -168,7 +168,7 @@ class RunOutputGuardTest {
             assertEquals(1024, h.logFile.length(), "未超限的输出应当完整落盘")
             val used = b.usedBytes()
             // 越过期限之前，真实退出与真实管道读完都已确立。
-            val beyondDeadline = begin + TimeUnit.MILLISECONDS.toNanos(800)
+            val beyondDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(800)
             while (System.nanoTime() < beyondDeadline) Thread.sleep(10)
             assertNull(b.failureReason(), "完整跑完的子进程必须退出期限监控")
             assertEquals(used, b.usedBytes(), "退出监控不得退还已用额度")
@@ -183,21 +183,52 @@ class RunOutputGuardTest {
         }
     }
 
+    /**
+     * 先等夹具起好真正持有管道的子孙，再启动受测的进程期限。只有监管器也登记了它，
+     * 才能允许根进程退出。测试线程自己看见进程并不代表监管快照已完成。
+     */
+    private fun observedTree(
+        budget: OutputBudget,
+        log: String,
+        descendants: MutableList<ProcessHandle>,
+        lifetimeMs: Long = 3000,
+    ): BotProcessHandle {
+        val marker = File(dir, "descendant.pid")
+        val root = child("descendant", marker = marker)
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        try {
+            // Windows 还可能出现控制台辅助进程，不能靠子孙总数判断目标 JVM 已登记。
+            while (!marker.isFile && root.isAlive && System.nanoTime() < until) Thread.sleep(10)
+            val pid = marker.readText().trim().toLong()
+            val target = root.descendants().use { stream -> stream.filter { it.pid() == pid }.findFirst().orElseThrow() }
+            descendants += target
+            val handle = start(root, File(dir, log), budget, lifetimeMs)
+            while (!budget.supervisor.observes(root, target) && root.isAlive && System.nanoTime() < until) {
+                Thread.sleep(10)
+            }
+            assertTrue(budget.supervisor.observes(root, target), budget.supervisor.diagnosticOf(root))
+            assertTrue(root.isAlive && target.isAlive, "放行前父子进程均须存活")
+            return handle
+        } catch (failure: Throwable) {
+            destroyDescendantsQuietly(root)
+            root.destroyForcibly()
+            throw failure
+        }
+    }
+
+    private fun releaseRoot(handle: BotProcessHandle) {
+        handle.process.outputStream.use { it.write(1) }
+    }
+
     @Test
-    @Timeout(2)
     @DisplayName("根进程已退出但观察到的子孙进程还活着：不退出监管，判失败并收掉子孙进程")
     fun exitedRootWithObservedLiveDescendantIsNotRetired() {
         val begin = System.nanoTime()
         val b = OutputBudget(8192, 32768)
-        val h = start(child("short-descendant"), File(dir, "held-pipe.log"), b, 700)
         val descendants = mutableListOf<ProcessHandle>()
         try {
-            val seenDeadline = begin + TimeUnit.MILLISECONDS.toNanos(600)
-            while (descendants.isEmpty() && System.nanoTime() < seenDeadline) {
-                h.process.descendants().use { it.forEach { p -> descendants += p } }
-                Thread.sleep(10)
-            }
-            assertTrue(descendants.isNotEmpty(), "必须观察到一个真实的子孙进程")
+            val h = observedTree(b, "held-pipe.log", descendants, 700)
+            releaseRoot(h)
             assertTrue(h.process.waitFor(2, TimeUnit.SECONDS), "根进程应当自己退出")
             assertEquals(0, h.process.exitValue(), "根进程应当正常退出")
             h.pumpThread!!.join(2000)
@@ -335,15 +366,9 @@ class RunOutputGuardTest {
     @DisplayName("构建结束时仍握着继承管道的子孙进程会被收掉，收尾确认无存活")
     fun inheritedPipeDescendantIsReapedOnClose() {
         val b = OutputBudget(64 * 1024, 96 * 1024)
-        val h = start(child("descendant"), File(dir, "descendant.log"), b)
         val descendants = mutableListOf<ProcessHandle>()
         try {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            while (descendants.isEmpty() && System.nanoTime() < deadline) {
-                h.process.descendants().use { s -> s.forEach { descendants += it } }
-                Thread.sleep(20)
-            }
-            assertTrue(descendants.isNotEmpty(), "必须观察到夹具起的子孙进程")
+            val h = observedTree(b, "descendant.log", descendants)
             b.supervisor.close()
             assertFalse(h.process.isAlive, "收尾后根进程必须已结束")
             assertTrue(descendants.none { it.isAlive }, "收尾后子孙进程必须已结束")
@@ -361,15 +386,15 @@ class RunOutputGuardTest {
     @DisplayName("根进程退出后子孙进程还握着管道：判失败并收掉子孙进程，泵不会一直卡着")
     fun exitedRootCannotLeaveAnInheritedPipeBlocked() {
         val b = OutputBudget(64 * 1024, 96 * 1024)
-        val h = start(child("descendant"), File(dir, "orphan-pipe.log"), b)
         val seen = mutableListOf<ProcessHandle>()
         try {
-            val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(800)
-            while (seen.isEmpty() && System.nanoTime() < until) {
-                h.process.descendants().use { s -> s.forEach { seen += it } }
-                Thread.sleep(20)
-            }
-            assertTrue(seen.isNotEmpty(), "必须观察到夹具起的子孙进程")
+            val h = observedTree(b, "orphan-pipe.log", seen)
+            // 保持另一棵树活跃，强制监管器在根退出后继续刷新全局快照。
+            val sibling = start(child("long-sleep"), File(dir, "sibling.log"), b, 8000)
+            releaseRoot(h)
+            assertTrue(h.process.waitFor(2, TimeUnit.SECONDS), "根进程应当自己退出")
+            assertEquals(0, h.process.exitValue())
+            b.supervisor.stop(sibling.process)
             waitDone(h)
             assertTrue(b.failureReason()!!.contains("inherited-pipe"), "必须判管道被继承，实际：${b.failureReason()}")
             b.supervisor.close()
@@ -382,6 +407,7 @@ class RunOutputGuardTest {
     }
 
     @Test
+    @Timeout(60) // 140 次顺序创建进程共用外层期限，每个进程的寿命、退出和排空时限不变。
     @DisplayName("一次构建登记数百个进程不触发数量上限，收尾确认全部结束")
     fun hundredsOfOwnedProcessesHaveNoCountLimit() {
         val b = OutputBudget(64 * 1024, 1024 * 1024)
@@ -679,18 +705,6 @@ object GuardChild {
             }
 
             "short-wait" -> Thread.sleep(1500)
-            "short-descendant" -> {
-                ProcessBuilder(
-                    javaCommand(),
-                    "-cp",
-                    fixtureClasspath(),
-                    GuardChild::class.java.name,
-                    "short-wait",
-                    "0",
-                ).inheritIO().start()
-                Thread.sleep(300)
-                kotlin.system.exitProcess(0)
-            }
             "sleep" -> Thread.sleep(5000)
             // 短促但可被扫描可靠观察的小睡：远大于 100ms 扫描间隔，保证监管线程一定看得到，
             // 又会自行退出——churn 守护件的孙进程用它，避免「太短命扫描漏看、负向用例变空转」。
@@ -707,6 +721,11 @@ object GuardChild {
             "churn-nap" -> Thread.sleep(
                 if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) 1500 else 400,
             )
+            "ready-sleeper" -> {
+                System.out.write("GUARD_READY\n".toByteArray())
+                System.out.flush()
+                Thread.sleep(60000)
+            }
             "long-sleep" -> Thread.sleep(60000)
             "tree" -> {
                 ProcessBuilder(javaCommand(), "-cp", fixtureClasspath(), GuardChild::class.java.name, "long-sleep")
@@ -716,17 +735,20 @@ object GuardChild {
             }
             "fail" -> kotlin.system.exitProcess(7)
             "descendant" -> {
-                ProcessBuilder(
+                val child = ProcessBuilder(
                     javaCommand(),
                     "-cp",
                     fixtureClasspath(),
                     GuardChild::class.java.name,
-                    "sleep",
+                    "long-sleep",
                     "0",
                 ).inheritIO().start()
-                Thread.sleep(1000)
-                // 子孙进程还握着继承来的 stdout 管道时退出。
-                kotlin.system.exitProcess(0)
+                val marker = File(args[2])
+                val staging = File(marker.parentFile, "starting.pid")
+                staging.writeText(child.pid().toString())
+                check(staging.renameTo(marker))
+                // 保留继承的写端直到监管器主动收尾，禁止靠孙进程自然退出伪造 EOF。
+                check(System.`in`.read() == 1) { "等待放行时输入已关闭" }
             }
             // fork 密集但良性的守护看守件：按「小批量并发」循环 fork 短命孙进程——每批同时起 2 个（并发恒定 2，
             // 远低于顶桩 4），两个都跑完再下一批，自身始终长寿命。孙进程存活约 400ms（mini-nap）确保被 100ms 扫描

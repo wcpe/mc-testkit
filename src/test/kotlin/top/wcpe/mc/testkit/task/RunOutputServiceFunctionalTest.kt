@@ -24,30 +24,28 @@ class RunOutputServiceFunctionalTest {
     @TempDir
     lateinit var dir: File
     private fun quoted(s: String) = "'" + s.replace("\\", "/").replace("'", "\\'") + "'"
-    private fun consumer(bytes: Int) {
+    private fun consumer(bytes: Int, detached: Boolean = false) {
         File(dir, "settings.gradle").writeText("rootProject.name='guard-consumer'\n")
+        val ready = if (detached) "GUARD_READY" else ""
         val cmd = listOf(
             javaCommand(),
             "-cp",
             fixtureClasspath(),
             GuardChild::class.java.name,
-            "burst",
+            if (detached) "ready-sleeper" else "burst",
             bytes.toString(),
         ).joinToString(",") { quoted(it) }
         File(dir, "build.gradle").writeText(
             """
             import top.wcpe.mc.testkit.dsl.ExecHook
-            import top.wcpe.mc.testkit.dsl.SleepHook
             plugins { id 'top.wcpe.mc-testkit' }
             mcTestkit {
               backend('s1') { s -> s.port=25571 }; backend('s2') { s -> s.port=25572 }
               proxy('wf') { p -> p.port=25577; p.routesTo('s1','s2') }
               scenario('full') { s ->
                 s.backends('s1','s2'); s.via='wf'
-                s.beforeScenario(new ExecHook([$cmd], [:], null, 'before.log', 'before.pid', 0, '', 2000L))
-                s.beforeScenario(new SleepHook(700L,''))
-                s.afterScenario(new ExecHook([$cmd], [:], null, 'after.log', 'after.pid', 0, '', 2000L))
-                s.afterScenario(new SleepHook(700L,''))
+                s.beforeScenario(new ExecHook([$cmd], [:], null, 'before.log', 'before.pid', 0, '$ready', 10000L))
+                s.afterScenario(new ExecHook([$cmd], [:], null, 'after.log', 'after.pid', 0, '$ready', 10000L))
               }
             }
             def directorResult = layout.projectDirectory.file('director.properties').asFile
@@ -56,7 +54,18 @@ class RunOutputServiceFunctionalTest {
               doLast { directorResult.text='status=PASS' }
             }
             tasks.configureEach { t -> if (t.name == 'afterFullScenario') t.dependsOn('directorPass') }
-            tasks.register('guardFinal') { dependsOn('afterFullScenario') }
+            def results = layout.buildDirectory.dir('mc-testkit/results').get().asFile
+            tasks.register('guardFinal') {
+              dependsOn('afterFullScenario')
+              // 等有限输出的钩子真实退出。专测遗留进程的用例仍直接交给服务收尾。
+              if (!$detached) doLast {
+                for (String name : ['before.pid', 'after.pid']) {
+                  long pid = new File(results, name).readLines('UTF-8').first().toLong()
+                  def child = ProcessHandle.of(pid).orElse(null)
+                  if (child != null) child.onExit().get(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+              }
+            }
             """.trimIndent(),
         )
     }
@@ -120,9 +129,7 @@ class RunOutputServiceFunctionalTest {
     @Test
     @DisplayName("构建结束时仍有没停的钩子进程：收尾杀掉并判失败，状态记下无残留")
     fun startOnlyBuildFailsFromServiceCloseAndDoesNotLeaveChild() {
-        consumer(0)
-        val script = File(dir, "build.gradle")
-        script.writeText(script.readText().replace("'burst'", "'sleep'").replace("700L", "100L"))
+        consumer(0, detached = true)
         val result = runner().buildAndFail()
         assertTrue(result.output.contains("detached-child-at-build-end"), result.output.takeLast(2000))
         val state = File(dir, "build/mc-testkit/results/output-run.state").readText()

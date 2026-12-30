@@ -99,6 +99,9 @@ tasks.withType<Test>().configureEach {
         environment.keys.removeAll { key -> key.equals(name, ignoreCase = true) }
     }
 
+    // 非交互式宿主可能设置 TERM=dumb。让伪终端冒烟测试中的 JLine 根据实际终端自行探测。
+    environment.entries.removeAll { (key, value) -> key.equals("TERM", ignoreCase = true) && value == "dumb" }
+
     // TestKit 默认的 Gradle 用户主目录会在 build/tmp/test/work/.gradle-test-kit 下再造一份
     // 约 206M 的 Gradle 缓存（与 test-kit-home 内容相同）。把默认目录也指到共享位置，
     // 使「未显式设 withTestKitDir 的测试」与「显式设的测试」复用同一份缓存。

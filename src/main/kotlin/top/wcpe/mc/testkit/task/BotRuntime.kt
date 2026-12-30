@@ -38,6 +38,9 @@ internal sealed interface BotRuntime : Serializable {
 
         fun select(scenario: ScenarioSpec, version: String, offline: Boolean): BotRuntime {
             val bots = scenario.botSpecs
+            require(bots.none { it.explicitlyMineflayer && it.nativeBot != null }) {
+                "场景 \${scenario.name} 的 bot 不能同时选择 Mineflayer 和 mcbot"
+            }
             val bot = bots.firstOrNull { it.nativeBot != null } ?: return MineflayerRuntime
             val native = requireNotNull(bot.nativeBot)
             validateTopology(scenario)
@@ -175,6 +178,9 @@ internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> = steps.m
         is McbotStep.Wait -> WAIT_MESSAGE
         is McbotStep.SwitchItem -> "switch_item"
         is McbotStep.Command -> "command"
+        is McbotStep.Chat -> "chat"
+        is McbotStep.MoveTo -> "move_to"
+        is McbotStep.Look -> "look"
     }
 }
 

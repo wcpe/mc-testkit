@@ -50,6 +50,38 @@ class McbotClientTest {
     }
 
     @Test
+    @DisplayName("chat、look 和 move_to 使用正确字段并按动作回执完成")
+    fun dispatchesBasicPlayerActions() = McbotPeer().use { peer ->
+        peer.negotiate()
+        peer.spawn(required = listOf("chat", "look", "move_to"))
+
+        val chat = peer.start { peer.client.chat("b", "你好 世界", WAIT) }
+        val chatFrame = peer.request("chat")
+        assertEquals("你好 世界", chatFrame["message"])
+        peer.action(chatFrame["request_id"], "chat", "accepted")
+        peer.action(chatFrame["request_id"], "chat", "completed")
+        chat.awaitSuccess()
+
+        val look = peer.start { peer.client.look("b", 90.0, -15.0, WAIT) }
+        val lookFrame = peer.request("look")
+        assertEquals(90.0, lookFrame["yaw"])
+        assertEquals(-15.0, lookFrame["pitch"])
+        peer.action(lookFrame["request_id"], "look", "accepted")
+        peer.action(lookFrame["request_id"], "look", "completed")
+        look.awaitSuccess()
+
+        val move = peer.start { peer.client.moveTo("b", 1.5, 64.0, -2.5, 0.8, WAIT) }
+        val moveFrame = peer.request("move_to")
+        assertEquals(1.5, moveFrame["x"])
+        assertEquals(64.0, moveFrame["y"])
+        assertEquals(-2.5, moveFrame["z"])
+        assertEquals(0.8, moveFrame["radius"])
+        peer.action(moveFrame["request_id"], "move_to", "accepted")
+        peer.action(moveFrame["request_id"], "move_to", "completed")
+        move.awaitSuccess()
+    }
+
+    @Test
     @DisplayName("登录、连接、旧代次出生和重生均不能代替本次首次出生")
     fun waitsForFirstSpawnOfCurrentGeneration() = McbotPeer().use { peer ->
         peer.negotiate()

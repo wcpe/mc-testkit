@@ -74,6 +74,27 @@ class McbotSpec : Serializable {
                 val slot = argument?.toIntOrNull() ?: invalid(action, "快捷栏槽位必须为整数")
                 switchItem(slot, timeoutMs ?: ACTION_TIMEOUT_MS)
             }
+            "chat" -> chat(argument.orEmpty(), timeoutMs ?: ACTION_TIMEOUT_MS)
+            "look" -> {
+                val parts = argument?.split(',')?.map { it.trim() }.orEmpty()
+                if (parts.size != 2) invalid(action, "look 需要 yaw,pitch")
+                look(
+                    parts[0].toDoubleOrNull() ?: invalid(action, "yaw 必须是数字"),
+                    parts[1].toDoubleOrNull() ?: invalid(action, "pitch 必须是数字"),
+                    timeoutMs ?: ACTION_TIMEOUT_MS,
+                )
+            }
+            "moveTo" -> {
+                val parts = argument?.split(',')?.map { it.trim() }.orEmpty()
+                if (parts.size !in 3..4) invalid(action, "moveTo 需要 x,y,z[,radius]")
+                moveTo(
+                    parts[0].toDoubleOrNull() ?: invalid(action, "x 必须是数字"),
+                    parts[1].toDoubleOrNull() ?: invalid(action, "y 必须是数字"),
+                    parts[2].toDoubleOrNull() ?: invalid(action, "z 必须是数字"),
+                    parts.getOrNull(3)?.toDoubleOrNull() ?: 0.6,
+                    timeoutMs ?: ACTION_TIMEOUT_MS,
+                )
+            }
             else -> invalid("step", "未知动作")
         }
     }
@@ -119,6 +140,34 @@ class McbotSpec : Serializable {
         steps.add(McbotStep.Command(command, checkedTimeout("command", timeoutMs)))
     }
 
+    /** 发送玩家聊天消息，服务端仍按玩家身份和聊天策略判定。 */
+    fun chat(text: String) = chat(text, ACTION_TIMEOUT_MS)
+
+    fun chat(text: String, timeoutMs: Long) {
+        if (text.isEmpty() || text.toByteArray().size > 256 ||
+            text.any { it == '\r' || it == '\n' || it == '\u0000' }
+        ) {
+            invalid("chat", "聊天内容必须是非空单行文本且不超过 256 个 UTF-8 字节")
+        }
+        steps.add(McbotStep.Chat(text, checkedTimeout("chat", timeoutMs)))
+    }
+
+    /** 让玩家移动到目标位置。最终位置必须由服务端桩确认。 */
+    fun moveTo(x: Double, y: Double, z: Double, radius: Double = 0.6, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        if (!listOf(x, y, z, radius).all(Double::isFinite) || radius !in 0.0..16.0) {
+            invalid("moveTo", "位置或半径超出有效范围")
+        }
+        steps.add(McbotStep.MoveTo(x, y, z, radius, checkedTimeout("moveTo", timeoutMs)))
+    }
+
+    /** 设置玩家视角。 */
+    fun look(yaw: Double, pitch: Double, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        if (!yaw.isFinite() || !pitch.isFinite() || pitch !in -90.0..90.0) {
+            invalid("look", "视角参数超出有效范围")
+        }
+        steps.add(McbotStep.Look(yaw, pitch, checkedTimeout("look", timeoutMs)))
+    }
+
     private fun checkedTimeout(action: String, value: Long): Long {
         if (value !in 1L..86_400_000L) invalid(action, "时限须为 1 至 86400000 毫秒")
         return value
@@ -139,6 +188,9 @@ internal sealed interface McbotStep : Serializable {
             is WaitMessage -> "waitMessage"
             is SwitchItem -> "switchItem"
             is Command -> "command"
+            is Chat -> "chat"
+            is MoveTo -> "moveTo"
+            is Look -> "look"
         }
 
     sealed class Wait(override val timeoutMs: Long) : McbotStep
@@ -146,4 +198,13 @@ internal sealed interface McbotStep : Serializable {
     class WaitMessage(val text: String, val kind: McbotMessageKind, val contains: Boolean, timeoutMs: Long) : Wait(timeoutMs)
     class SwitchItem(val slot: Int, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
     class Command(val text: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class Chat(val text: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class MoveTo(
+        val x: Double,
+        val y: Double,
+        val z: Double,
+        val radius: Double,
+        override val timeoutMs: Long = ACTION_TIMEOUT_MS,
+    ) : McbotStep
+    class Look(val yaw: Double, val pitch: Double, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
 }

@@ -216,6 +216,8 @@ class BotSpec(val role: String? = null) : java.io.Serializable {
 
     private var explicitScript = false
 
+    internal val explicitlyMineflayer: Boolean get() = explicitScript
+
     /** 显式选择默认脚本路径，继续使用当前的 action、身份和环境声明。 */
     fun mineflayer() {
         require(nativeBot == null && !explicitScript) { "每个 bot 只能选择一次运行时" }

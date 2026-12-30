@@ -108,9 +108,13 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
         send("""{"event":"capabilities","ipc_version":1,"game_protocol":$protocol,"request_id":"${query["request_id"]}",$identity"capabilities":$caps}""")
     }
 
-    fun join(generation: Long = 1, messages: Boolean = false): Pair<FutureTask<Unit>, String> {
-        val call = start { spawn("b", "DemoBot", "example.com:25565", 763, WAIT, messages) }
-        capabilities(messages = messages)
+    fun join(
+        generation: Long = 1,
+        messages: Boolean = false,
+        required: List<String> = actions(messages),
+    ): Pair<FutureTask<Unit>, String> {
+        val call = start { spawn("b", "DemoBot", "example.com:25565", 763, WAIT, messages, required.toSet()) }
+        capabilities(messages = messages, required = required)
         val spawn = request("spawn")
         assertEquals(true, spawn["lifecycle_events"])
         assertEquals("b", spawn["id"])
@@ -124,10 +128,14 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
         return call to key
     }
 
-    fun spawn(generation: Long = 1, messages: Boolean = false): String {
-        val (call, key) = join(generation, messages)
+    fun spawn(
+        generation: Long = 1,
+        messages: Boolean = false,
+        required: List<String> = actions(messages),
+    ): String {
+        val (call, key) = join(generation, messages, required)
         send("""{"event":"spawned","id":"b","generation":$generation,"game_protocol":763,"spawn_round":1,"sequence":3}""")
-        connection(generation, required = actions(messages))
+        connection(generation, required = required)
         call.awaitSuccess()
         return key
     }
@@ -145,7 +153,13 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
         const val WAIT = 5_000L
         const val VERSION = """"transport":"stdio-json","application_version":"v0.35.0","supported_ipc_versions":[1]"""
         const val READY = """{"event":"ready",$VERSION}"""
-        fun actions(messages: Boolean) = if (messages) listOf("switch_item", "command", "wait_message") else listOf("switch_item", "command")
+        fun actions(messages: Boolean): List<String> {
+            return if (messages) {
+                listOf("switch_item", "command", "chat", "look", "move_to", "wait_message")
+            } else {
+                listOf("switch_item", "command")
+            }
+        }
 
         val CAPABILITIES = """{
             "scope":"offline","transport":"stdio-json","application_version":"v0.35.0",
@@ -153,6 +167,9 @@ internal class McbotPeer(private val version: String = "v0.35.0") : Process(), A
             "ipc_version":1,"game_protocol":763,"protocol_supported":true,
             "actions":[{"name":"switch_item","supports_async":true,"protocol_supported":true,"available":false},
                        {"name":"command","supports_async":true,"protocol_supported":true,"available":false},
+                       {"name":"chat","supports_async":true,"protocol_supported":true,"available":false},
+                       {"name":"move_to","supports_async":true,"protocol_supported":true,"available":false},
+                       {"name":"look","supports_async":true,"protocol_supported":true,"available":false},
                        {"name":"wait_message","supports_async":true,"protocol_supported":true,"available":false}],
             "event_stream":{"categories":["message"]},"message_history":{"max_messages":128},
             "events":["login","connected","spawned","respawned","disconnected","action","message","subscribed","unsubscribed"]

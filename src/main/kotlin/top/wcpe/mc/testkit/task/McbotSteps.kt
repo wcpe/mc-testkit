@@ -57,6 +57,9 @@ internal class McbotSteps(
                     when (step) {
                         is McbotStep.SwitchItem -> client.switchItem(id, step.slot, timeout(limit), stream, session)
                         is McbotStep.Command -> client.command(id, step.text, timeout(limit), stream, session)
+                        is McbotStep.Chat -> client.chat(id, step.text, timeout(limit), stream, session)
+                        is McbotStep.MoveTo -> client.moveTo(id, step.x, step.y, step.z, step.radius, timeout(limit), stream, session)
+                        is McbotStep.Look -> client.look(id, step.yaw, step.pitch, timeout(limit), stream, session)
                         is McbotStep.Wait -> {
                             val match = when (step) {
                                 is McbotStep.WaitReady -> McbotMatch("${McTestkitControlProtocol.READY}:$scenario")

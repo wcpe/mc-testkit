@@ -182,6 +182,49 @@ internal class McbotClient(process: Process) : AutoCloseable {
         request(Deadline(timeoutMs), "command", mapOf("text" to text), id, stream = stream, owner = owner)
     }
 
+    fun chat(id: String, text: String, timeoutMs: Long, stream: McbotMessages? = null, owner: McbotSession? = null) {
+        require(text.isNotEmpty()) { "mcbot 聊天内容不能为空" }
+        request(Deadline(timeoutMs), "chat", mapOf("message" to text), id, stream = stream, owner = owner)
+    }
+
+    fun moveTo(
+        id: String,
+        x: Double,
+        y: Double,
+        z: Double,
+        radius: Double,
+        timeoutMs: Long,
+        stream: McbotMessages? = null,
+        owner: McbotSession? = null,
+    ) {
+        request(
+            Deadline(timeoutMs),
+            "move_to",
+            mapOf("x" to x, "y" to y, "z" to z, "radius" to radius),
+            id,
+            stream = stream,
+            owner = owner,
+        )
+    }
+
+    fun look(
+        id: String,
+        yaw: Double,
+        pitch: Double,
+        timeoutMs: Long,
+        stream: McbotMessages? = null,
+        owner: McbotSession? = null,
+    ) {
+        request(
+            Deadline(timeoutMs),
+            "look",
+            mapOf("yaw" to yaw, "pitch" to pitch),
+            id,
+            stream = stream,
+            owner = owner,
+        )
+    }
+
     /** 等待对应的退出回执，读线程继续排空管道直到文件尾或显式关闭。 */
     fun quit(timeoutMs: Long) {
         request(Deadline(timeoutMs), "quit", emptyMap())

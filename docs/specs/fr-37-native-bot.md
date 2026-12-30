@@ -97,6 +97,14 @@ mcTestkit {
 
 ## 在本仓库运行真服验收
 
+### chat、look、moveTo 真服 Harness
+
+仓库提供独立的 mcbot-actions 夹具，位于 src/test/fixtures/mcbot-actions。它由服务端 Harness 观察聊天、视角、位移和离场后写结果文件。控制端直接启动 mcbot IPC，客户端回执只用于推进步骤，不能代替服务端判定。
+
+执行前准备环境变量 MC_TESTKIT_JAVA_HOME_17、MC_TESTKIT_JAVA_HOME_21、MC_TESTKIT_E2E_FOLIA_JAR、MC_TESTKIT_E2E_PAPER_JAR、MC_TESTKIT_ACTION_API_DIR_FOLIA、MC_TESTKIT_ACTION_API_DIR_PAPER 和 MCBOT_ACTION_BIN。
+
+PowerShell 运行命令为 ./src/test/fixtures/mcbot-actions/verify-actions.ps1。脚本会移除 Node.js、npm、npx 和 Go 的执行路径，分别启动 Folia 1.20.1 和 Paper 1.21.1。两端都必须看到结果文件 status=PASS，并核对 chat=true、look=true、moved=true、quit=true。服务端桩会等待登录传送完成后再发送 E2E_READY，避免传送确认覆盖后续动作。
+
 [独立消费工程](../../src/test/fixtures/mcbot/build.gradle.kts)直接加载当前工作树编译的插件，并将 harness-core 源码编入测试桩，无需发布插件。使用 JDK 17 启动 Gradle，指定 `MC_TESTKIT_JAVA_HOME_17` 和 `MC_TESTKIT_JAVA_HOME_21`，分别供 Folia 和 Paper 使用。只在已接受相应使用条款的受控测试环境运行。
 
 ```sh

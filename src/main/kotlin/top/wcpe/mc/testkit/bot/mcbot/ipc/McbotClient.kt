@@ -319,7 +319,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 "subscription_id" to request.stream?.subscription,
                 "generation" to request.generation,
             )
-            in requiredActions -> mapOf("cmd" to "cancel", "target_request_id" to request.key)
+            in messageActions -> mapOf("cmd" to "cancel", "target_request_id" to request.key)
             else -> return
         }
         val bytes = encodeCommand(fields + mapOf("request_id" to nextKey(), "id" to request.id, "ipc_version" to IPC_VERSION))
@@ -562,11 +562,11 @@ internal class McbotClient(process: Process) : AutoCloseable {
         stdout.close()
     }
 
-    private companion object {
+    companion object {
         const val MAX_PENDING = 32
-        const val MAX_ACTION_MS = 86_400_000L
-        val STREAM_WITH_GENERATION = setOf("subscribe", "unsubscribe", WAIT_MESSAGE)
-        val STREAM_REPLIES = setOf("subscribed", "unsubscribed", "capabilities")
-        val ERRORS = setOf("protocol_error", "action_error")
+        private const val MAX_ACTION_MS = 86_400_000L
+        private val STREAM_WITH_GENERATION = setOf("subscribe", "unsubscribe", WAIT_MESSAGE)
+        private val STREAM_REPLIES = setOf("subscribed", "unsubscribed", "capabilities")
+        private val ERRORS = setOf("protocol_error", "action_error")
     }
 }

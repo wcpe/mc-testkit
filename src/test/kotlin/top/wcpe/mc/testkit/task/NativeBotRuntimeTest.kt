@@ -20,12 +20,12 @@ class NativeBotRuntimeTest {
     lateinit var dir: File
 
     @Test
-    @DisplayName("未选原生运行时保留旧脚本，选择后只接受已验证协议和单人直连")
+    @DisplayName("未选原生运行时保留旧脚本，原生运行时支持已验证协议和多角色直连")
     fun selectsRuntimeWithoutSilentFallback() {
         val old = ScenarioSpec("old").apply { bot { action = "example-bot" } }
         assertTrue(BotRuntime.select(old, "1.12.2", false).requiresNpm)
         val native = ScenarioSpec("probe").apply {
-            bot {
+            bot("first") {
                 username = "Player"
                 mcbot {
                     switchItem(5)
@@ -40,8 +40,11 @@ class NativeBotRuntimeTest {
         native.via = "proxy"
         assertFailsWith<IllegalArgumentException> { BotRuntime.select(native, "1.20.1", false) }
         native.via = null
-        native.bot { username = "Second" }
-        assertFailsWith<IllegalArgumentException> { BotRuntime.select(native, "1.20.1", false) }
+        native.bot("second") {
+            username = "Second"
+            mcbot { command("second") }
+        }
+        assertFalse(BotRuntime.select(native, "1.20.1", false).requiresNpm)
     }
 
     @Test
@@ -182,9 +185,98 @@ class NativeBotRuntimeTest {
         spec.look(90.0, -15.0)
         spec.moveTo(1.5, 64.0, -2.5, 0.8)
         assertEquals(listOf("chat", "look", "move_to"), requiredMcbotActions(spec.actions).toList())
+        spec.awaitBarrier("ready")
+        assertEquals(listOf("chat", "look", "move_to"), requiredMcbotActions(spec.actions).toList())
         assertFailsWith<IllegalArgumentException> { McbotSpec().apply { chat("a\nb") } }
         assertFailsWith<IllegalArgumentException> { McbotSpec().apply { look(0.0, 91.0) } }
         assertFailsWith<IllegalArgumentException> { McbotSpec().apply { moveTo(0.0, 64.0, 0.0, -1.0) } }
+    }
+
+    @Test
+    @DisplayName("多角色 mcbot 应共享一个 IPC 进程并保留各自的屏障动作")
+    fun selectsNativeRuntimeForMultipleRolesWithBarrierSteps() {
+        val scenario = ScenarioSpec("party").apply {
+            backend = "server"
+            bot("admin") {
+                username = "Admin"
+                mcbot {
+                    waitReady()
+                    awaitBarrier("ready")
+                    chat("admin")
+                }
+            }
+            bot("target") {
+                username = "Target"
+                mcbot {
+                    waitReady()
+                    awaitBarrier("ready")
+                    chat("target")
+                }
+            }
+            barrier("ready") { participants("admin", "target") }
+        }
+        assertFalse(BotRuntime.select(scenario, "1.21.1", true).requiresNpm)
+        assertEquals(2, scenario.botSpecs.size)
+        val steps = checkNotNull(scenario.botSpec?.nativeBot).actions
+        assertEquals(listOf("wait_message", "chat"), requiredMcbotActions(steps).toList())
+    }
+
+    @Test
+    @DisplayName("多角色声明拒绝混合运行时、程序不一致、身份冲突和超出 IPC 并发容量")
+    fun rejectsIncompatibleRoles() {
+        fun reject(configure: BotSpec.() -> Unit) {
+            val scenario = ScenarioSpec("pair").apply {
+                bot("first") {
+                    username = "Player"
+                    mcbot {}
+                }
+                bot("second", configure)
+            }
+            assertFailsWith<IllegalArgumentException> { BotRuntime.select(scenario, "1.20.1", true) }
+        }
+        reject { mineflayer() }
+        reject { mcbot { version = "v0.34.0" } }
+        reject { mcbot { executable = File("other") } }
+        reject {
+            username = "player"
+            mcbot {}
+        }
+        reject {
+            count = Int.MAX_VALUE
+            mcbot {}
+        }
+    }
+
+    @Test
+    @DisplayName("配置阶段拒绝脚本屏障、未声明的屏障、参与者不匹配和副本轮数不同")
+    fun validatesBarrierParticipationAndRounds() {
+        fun reject(configure: ScenarioSpec.() -> Unit) {
+            val scenario = ScenarioSpec("pair").apply(configure)
+            val error = assertFailsWith<IllegalArgumentException> { BotRuntime.select(scenario, "1.20.1", true) }
+            assertTrue("屏障" in error.message.orEmpty())
+        }
+        reject {
+            bot("a") {}
+            bot("b") {}
+            barrier("meet") { participants("a", "b") }
+        }
+        reject { bot("a") { mcbot { awaitBarrier("unknown") } } }
+        reject {
+            bot("a") { mcbot { awaitBarrier("meet") } }
+            bot("b") {
+                count = 2
+                mcbot { awaitBarrier("meet") }
+            }
+            barrier("meet") { participants("a", "b-1") }
+        }
+        reject {
+            bot("a") { mcbot { repeat(2) { awaitBarrier("meet") } } }
+            bot("b") {
+                count = 2
+                mcbot { step("awaitBarrier", "meet") }
+            }
+            barrier("meet") { participants("a", "b-1", "b-2") }
+        }
     }
 
     @Test
@@ -213,6 +305,15 @@ class NativeBotRuntimeTest {
                         mcbot { probe(5) }
                     }
                 }
+                scenario("team") {
+                    backend = "first"
+                    barrier("meet") { participants("admin", "worker-1", "worker-2", "worker-3") }
+                    bot("admin") { mcbot { awaitBarrier("meet") } }
+                    bot("worker") {
+                        count = 3
+                        mcbot { awaitBarrier("meet") }
+                    }
+                }
                 scenario("legacy") {
                     backend = "first"
                     bot {
@@ -235,6 +336,10 @@ class NativeBotRuntimeTest {
         assertFalse(native.contains("npmInstallE2eBot"), native)
         val reused = graph("e2eProbeWithBot")
         assertTrue(reused.contains("Configuration cache entry reused"), reused)
+        val team = graph("e2eTeamWithBot")
+        assertTrue(":launchTeamBot" in team && ":e2eTeam " in team, team)
+        assertFalse("npmInstallE2eBot" in team)
+        assertTrue("Configuration cache entry reused" in graph("e2eTeamWithBot"))
         assertTrue(graph("e2eLegacyWithBot").contains("npmInstallE2eBot"))
         assertFalse(File(dir, "node_modules").exists())
     }

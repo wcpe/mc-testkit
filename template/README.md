@@ -1,12 +1,12 @@
 # mc-testkit 脚手架模板（`template/`）
 
-这是 [mc-testkit](../README.md) 提供的**照抄脚手架**：把它整个拷进你的插件仓库，改几处场景代码，就有了一套「服务端桩插件 + mineflayer 机器人」的 E2E 骨架，配合 mc-testkit 的 `mcTestkit { }` 编排即可在真实「代理 + 后端」上跑端到端测试。
+这是 [mc-testkit](../README.md) 提供的**照抄脚手架**：把它整个拷进你的插件仓库，改几处场景代码，就有了一套「服务端桩插件 + Mineflayer 机器人」的 E2E 骨架，配合 mc-testkit 的 `mcTestkit { }` 编排即可在真实「代理 + 后端」上跑端到端测试。纯 JVM 消费方也可以保留同一份 harness，改用 `bot { mcbot { ... } }` 走原生 Kotlin IPC。
 
 > **它是拷贝物，不是依赖。** 模板不会被 mc-testkit 插件在运行期依赖、不进插件构建产物、也不会被加进 mc-testkit 的 `settings.gradle.kts`（架构不变量）。你把它拷走后，它就完全归你的项目所有，按需自由分叉。
 >
 > **协议胶水来自共享构件（共享胶水构件，ADR-0014 取代 ADR-0002）**：桩侧依赖 `harness-core`（`top.wcpe.mc:harness-core:0.5.0`，Maven / maven.wcpe.top——`build.gradle.kts` 已配好该仓库；**Java 8 字节码**，`plugin.yml` 不写 `api-version`，兼容 Paper 1.7.10–1.21），机器人侧依赖 `@wcpe/mc-testkit-bot`（npm，maven.wcpe.top/npm/npm-release/）。你只需写业务场景，协议层随构件升级。
 >
-> **机器人依赖需要先声明私有源作用域**，否则 `npm install` 会去公共 registry 找并报 404。在消费方项目根（或本机 `~/.npmrc`）加一行：
+> **仅 Mineflayer 路径需要先声明 npm 源作用域**，否则 `npm install` 会去公共 registry 找并报 404。在消费方项目根（或本机 `~/.npmrc`）加一行：
 >
 > ```
 > @wcpe:registry=https://maven.wcpe.top/repository/npm-release/
@@ -42,6 +42,25 @@ template/
       scenarios/quitReconnect.js # 受控重连示例：quit → 离场 ≥30s → 同身份重进（桩侧三态观测判定）
   README.md       # 本文件
 ```
+
+### Kotlin 原生 example-bot
+
+同一服务端 harness 可以用 Kotlin 控制 mcbot 执行 example-bot。它复用场景 id、玩家身份、`E2E_READY` 和服务端结果文件，消费方不需要安装 Node.js。
+
+```kotlin
+scenario("example-bot") {
+    backend = "s1"
+    bot {
+        username = "ExampleBot"
+        mcbot {
+            waitReady(timeoutMs = 8_000L)
+            chat("mc-testkit example bot says hello")
+        }
+    }
+}
+```
+
+`template/bot` 仍然是 Mineflayer 的兼容基线。迁移时先用同一 Harness 对照两种运行时，再按消费方场景逐项替换。完整正负例和 Paper/Folia 真服入口见 [example-bot 双运行时对照](../docs/specs/fr-37-example-bot-comparison.md)。
 
 ---
 
@@ -108,7 +127,7 @@ mcTestkit {
 ./gradlew e2eExampleBotWithBot   # 启动机器人 + 验证
 ```
 
-机器人依赖由编排的 `npmInstallE2eBot` 任务自动 `npm install`。本地单独调试机器人：
+只有 Mineflayer 需要 `npmInstallE2eBot` 自动安装脚本依赖。本地单独调试机器人：
 
 ```bash
 cd bot

@@ -7,6 +7,7 @@ import java.util.concurrent.CancellationException
 
 private const val SPAWN_TIMEOUT_MS = 60_000L
 private const val ACTION_TIMEOUT_MS = 10_000L
+private const val MAX_TIMEOUT_MS = 86_400_000L
 private val readyTimeoutMs = BotConnectionDefaults.READY_TIMEOUT_MS.toLong()
 
 /** 消息来源须明确，动作栏的同文提示不能当作系统通知。 */
@@ -95,6 +96,7 @@ class McbotSpec : Serializable {
                     timeoutMs ?: ACTION_TIMEOUT_MS,
                 )
             }
+            "barrier", "awaitBarrier" -> awaitBarrier(argument.orEmpty(), timeoutMs ?: MAX_TIMEOUT_MS)
             else -> invalid("step", "未知动作")
         }
     }
@@ -168,8 +170,17 @@ class McbotSpec : Serializable {
         steps.add(McbotStep.Look(yaw, pitch, checkedTimeout("look", timeoutMs)))
     }
 
+    /** 等待场景级屏障。参与者身份由编排器使用展开后的 Bot key 绑定。 */
+    fun awaitBarrier(name: String, timeoutMs: Long = MAX_TIMEOUT_MS) {
+        if (name.isBlank() || name.length > 128 || !name.all { it.isLetterOrDigit() || it in "._-" }) {
+            invalid("barrier", "屏障名称无效")
+        }
+        val round = steps.count { it is McbotStep.Barrier && it.name == name } + 1L
+        steps.add(McbotStep.Barrier(name, round, checkedTimeout("awaitBarrier", timeoutMs)))
+    }
+
     private fun checkedTimeout(action: String, value: Long): Long {
-        if (value !in 1L..86_400_000L) invalid(action, "时限须为 1 至 86400000 毫秒")
+        if (value !in 1L..MAX_TIMEOUT_MS) invalid(action, "时限须为 1 至 86400000 毫秒")
         return value
     }
 
@@ -191,6 +202,7 @@ internal sealed interface McbotStep : Serializable {
             is Chat -> "chat"
             is MoveTo -> "moveTo"
             is Look -> "look"
+            is Barrier -> "awaitBarrier"
         }
 
     sealed class Wait(override val timeoutMs: Long) : McbotStep
@@ -207,4 +219,5 @@ internal sealed interface McbotStep : Serializable {
         override val timeoutMs: Long = ACTION_TIMEOUT_MS,
     ) : McbotStep
     class Look(val yaw: Double, val pitch: Double, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class Barrier(val name: String, val round: Long, override val timeoutMs: Long) : McbotStep
 }

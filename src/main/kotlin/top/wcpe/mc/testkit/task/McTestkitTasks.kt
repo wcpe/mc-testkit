@@ -252,6 +252,12 @@ object McTestkitTasks {
                         "请改用唯一的角色名 / 用户名 / count 组合（注意 count>1 会派生「<角色>-<序号>」，勿与其它角色撞名）。",
                 )
             }
+            BotProcessPlanner.firstBarrierConflict(scenario.name, scenario.botSpecs, scenario.barriers)?.let { conflict ->
+                throw GradleException(
+                    "mcTestkit 场景「${scenario.name}」$conflict；" +
+                        "屏障参与者须使用 BotProcessPlanner 展开的 key，复制 bot 请使用「角色-序号」。",
+                )
+            }
         }
         // serve 的可选 bot（serve 人机混场）同样查展开后 key/username 唯一，杜绝 pid 互相覆盖致收尾漏杀残留
         extension.declaredServes.forEach { serve ->
@@ -915,7 +921,7 @@ object McTestkitTasks {
                                         staged = true,
                                     )
                                 }
-                                native?.connect(ctx, backend.port, scenario.resultTimeoutSeconds)
+                                native?.connect(ctx, backend.port, scenario.resultTimeoutSeconds, scenario.barriers)
                                 Unit
                             }
                         } else {

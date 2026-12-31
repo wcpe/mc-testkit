@@ -42,7 +42,7 @@ mcTestkit {
 - 持久手测 `serve`：同一拓扑挂起供真人客户端连入，Ctrl+C / `stop<Key>Serve` 三重收尾；挂住期间**可直接在终端敲服务端控制台命令**（`stop` / `say` / `op`，集群经代理 `end` / `send`）
 
 **机器人与判定**
-- 机器人默认使用 Mineflayer。直连单 Bot 可选 [Kotlin 控制 mcbot](docs/specs/fr-37-native-bot.md)，默认使用 `v0.35.0`，支持 `waitReady()` 和 `waitMessage()`，由服务端结果文件判定 PASS/FAIL
+- 机器人默认使用 Mineflayer。直连单后端场景可选 [Kotlin 控制 mcbot](docs/specs/fr-37-native-bot.md)，默认使用 `v0.35.0`，支持 `waitReady()` 和 `waitMessage()`，由服务端结果文件判定 PASS/FAIL
 - 固化环境契约：`server.properties`、代理 YAML 深合并、经代理固定 bot 协议版本
 - 每后端身份注入（`MC_TESTKIT_E2E_BACKEND_NAME`），便于 per-backend 派生 `server-id`
 
@@ -134,7 +134,7 @@ mcTestkit {
 
 1. **Gradle 编排插件**（本仓库）——拓扑 DSL、任务装配、下载运行、环境契约、结果判定
 2. **服务端桩插件**（随消费方项目）——装备玩家、驱动场景、写结果文件
-3. **机器人**。旧工程继续使用 Mineflayer 脚本，也可显式声明 `mineflayer()`。原生单 Bot 可在 `mcbot { … }` 中用 `include` 复用[带参数的角色步骤](docs/specs/fr-37-native-bot.md#在-kotlin-中复用场景和角色步骤)。登录前和出生后均按实际动作检查能力。
+3. **机器人**。旧工程继续使用 Mineflayer 脚本，也可显式声明 `mineflayer()`。原生 Bot 可通过[并行角色与屏障](docs/specs/fr-37-parallel-barriers.md)同步推进，也可在 `mcbot { … }` 中用 `include` 复用[带参数的角色步骤](docs/specs/fr-37-native-bot.md#在-kotlin-中复用场景和角色步骤)。登录前和出生后均按实际动作检查能力。
 
 `template/` 是纯拷贝脚手架，不被插件运行期依赖、不进发布产物。
 

@@ -93,7 +93,6 @@ class DirectE2eResultVerdictFunctionalTest {
                 backend("s1") {
                     port = $port
                     env("PROBE_PORTS", "$port")
-                    env("PROBE_EXIT_MILLIS", "15000")
                     env("PROBE_RESULT_STATUS", "$probeStatus")
                     env("PROBE_RESULT_MESSAGE", "$probeMessage")
                 }
@@ -150,7 +149,8 @@ object VerdictProbeMain {
             .map { ServerSocket(it) }
         try {
             writeResultFile()
-            Thread.sleep(System.getenv("PROBE_EXIT_MILLIS")?.toLongOrNull() ?: 500L)
+            // 直连判定只依赖关闭后的结果文件。其它复用探针的用例可以显式延长存活时间。
+            System.getenv("PROBE_EXIT_MILLIS")?.toLongOrNull()?.let(Thread::sleep)
         } finally {
             sockets.forEach(ServerSocket::close)
         }

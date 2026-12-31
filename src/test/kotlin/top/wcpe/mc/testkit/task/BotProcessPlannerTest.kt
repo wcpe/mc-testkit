@@ -318,6 +318,23 @@ class BotProcessPlannerTest {
         )
     }
 
+    @Test
+    @DisplayName("屏障参与者应匹配实际展开的角色和副本 key")
+    fun barrierParticipantsMatchExpandedPlans() {
+        val bots = listOf(
+            bot("admin") { username = "Admin" },
+            bot("worker") { count = 3 },
+        )
+        val scenario = top.wcpe.mc.testkit.dsl.ScenarioSpec("raid").apply {
+            barrier("ready") { participants("admin", "worker-1", "worker-2", "worker-3") }
+        }
+        assertNull(BotProcessPlanner.firstBarrierConflict("raid", bots, scenario.barriers))
+        val missing = top.wcpe.mc.testkit.dsl.ScenarioSpec("raid").apply {
+            barrier("ready") { participants("admin", "worker-4") }
+        }
+        assertTrue(BotProcessPlanner.firstBarrierConflict("raid", bots, missing.barriers)?.contains("worker-4") == true)
+    }
+
     // ── opUsernames：bot 原版 OP 提权的用户名派生（ADR-0027）──
 
     @Test

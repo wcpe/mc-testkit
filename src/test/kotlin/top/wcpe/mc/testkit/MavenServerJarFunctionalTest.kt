@@ -94,7 +94,7 @@ class MavenServerJarFunctionalTest {
     /**
      * 造一个「假服务端」探针 jar：`Main-Class` 指向 [MavenServerProbeMain]。
      *
-     * 该探针写框架结果文件为 PASS 后短暂存活，故 `e2e<Key>` 能判定通过——无需真实 Paper 服务端。
+     * 该探针写框架结果文件为 PASS 后自停，故 `e2e<Key>` 能判定通过——无需真实 Paper 服务端。
      */
     private fun createProbeServerJar(marker: String = ""): ByteArray {
         val classPath = listOf(codeSourceFile(MavenServerProbeMain::class.java), codeSourceFile(Unit::class.java))
@@ -351,7 +351,6 @@ class MavenServerJarFunctionalTest {
                     port = $port
                     mavenServer("$coordinate")
                     env("PROBE_PORTS", "$port")
-                    env("PROBE_EXIT_MILLIS", "15000")
                     $extraBackendLines
                 }
                 scenario("smoke") { backend = "s1" }
@@ -375,7 +374,7 @@ class MavenServerJarFunctionalTest {
 }
 
 /**
- * 测试用「假服务端」：监听哨兵端口、写框架结果文件为 PASS、短暂存活后自停。
+ * 测试用「假服务端」：监听哨兵端口、写框架结果文件为 PASS 后自停。
  *
  * 与 [NodeRuntimeProbeMain] 同思路，但**独立一份**以让本测试自足（不依赖那个测试类的私有脚手架）。
  */
@@ -388,7 +387,8 @@ object MavenServerProbeMain {
             .map { ServerSocket(it) }
         try {
             writeResultFile()
-            Thread.sleep(System.getenv("PROBE_EXIT_MILLIS")?.toLongOrNull() ?: 500L)
+            // 直连判定只依赖关闭后的结果文件。其它复用探针的用例可以显式延长存活时间。
+            System.getenv("PROBE_EXIT_MILLIS")?.toLongOrNull()?.let(Thread::sleep)
         } finally {
             sockets.forEach(ServerSocket::close)
         }

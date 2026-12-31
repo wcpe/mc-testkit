@@ -6,7 +6,7 @@ import java.util.UUID
  * 名单来自编排下发的本轮机器人用户名。入服可能在不同区域线程，压测聊天又是异步事件，
  * 在同一把锁内核对身份、记录上报和保留首个错误，写结果和调度均在锁外。
  */
-internal class BotRoster(private val planned: List<String>, private val stress: Boolean) {
+internal class BotRoster(private val planned: List<String>) {
     private var expected = emptySet<String>()
     private val joined = mutableMapOf<String, UUID>()
     private val reports = mutableMapOf<String, String>()
@@ -18,14 +18,9 @@ internal class BotRoster(private val planned: List<String>, private val stress: 
             if (planned.isEmpty() || planned.any { it.isBlank() } || planned.distinctBy { it.lowercase() }.size != planned.size) {
                 return reject("本轮机器人名单缺失或重复")
             }
-            if (!stress && planned.size < 2) return reject("多角色场景至少需要两个不同的机器人")
             // 各后端收到全服名单。以本服首个已登记玩家的 _s<服序号>_<序号> 确定组，后端声明名可以任意。
-            expected = if (stress) {
-                val group = stressGroup(name) ?: return reject("压测玩家名不含服序号")
-                planned.filter { stressGroup(it) == group }.toSet()
-            } else {
-                planned.toSet()
-            }
+            val group = stressGroup(name) ?: return reject("压测玩家名不含服序号")
+            expected = planned.filter { stressGroup(it) == group }.toSet()
         }
         if (name !in expected) return reject("玩家 $name 不在本服本轮名单中")
         if (name in joined || uuid in joined.values) return reject("玩家 $name 重复入服或身份重复")
@@ -50,12 +45,9 @@ internal class BotRoster(private val planned: List<String>, private val stress: 
         failure != null -> failure
         expected.isEmpty() || joined.keys != expected -> "本轮机器人未到齐，缺少 ${expected - joined.keys}"
         !online.containsAll(joined.values) -> "本轮机器人已提前离场"
-        stress && reports.keys != expected -> "压测汇总缺报，缺少 ${expected - reports.keys}"
+        reports.keys != expected -> "压测汇总缺报，缺少 ${expected - reports.keys}"
         else -> null
     }
-
-    @Synchronized
-    fun names() = joined.keys.toSortedSet()
 
     @Synchronized
     fun summaries() = reports.toSortedMap()

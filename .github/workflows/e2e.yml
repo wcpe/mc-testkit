@@ -330,10 +330,13 @@ jobs:
           ./gradlew -p "$CONSUMER" e2eMultiBotWithBot -PmcTestkit.botDir="$GITHUB_WORKSPACE/template/bot" --no-daemon --stacktrace
           RESULT="$CONSUMER/build/mc-testkit/results/multi-bot.properties"
           echo "结果文件内容："; cat "$RESULT"
-          for u in P1 P2 P3; do
-            grep -q "$u" "$RESULT" || { echo "::error::单场景多 bot 缺少唯一 username $u（FR-16 多进程身份注入未生效）"; exit 1; }
+          for key in expectedBots joinedBots departedBots; do
+            grep -Fxq "$key=P1,P2,P3" "$RESULT"
           done
-          echo "单场景多 bot 唯一 username P1/P2/P3 均入服 ✓"
+          grep -Fxq 'status=PASS' "$RESULT"
+          grep -Fxq 'actions=P1\:1,P2\:1,P3\:1' "$RESULT"
+          test "$(sed -n 's/^onlineMs=//p' "$RESULT")" -ge 15000
+          test "$(sort "${RESULT%.properties}.departures" | paste -sd, -)" = P1,P2,P3
 
       - name: E2E · 集群跨服（e2eCrossServerCluster）
         if: ${{ matrix.suite == 'waterfall-full' }}

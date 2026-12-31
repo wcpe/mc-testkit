@@ -1,6 +1,8 @@
 package com.example.e2e
 
 import org.bukkit.Bukkit
+import org.bukkit.command.Command
+import org.bukkit.command.CommandSender
 import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
@@ -10,6 +12,8 @@ import org.bukkit.permissions.PermissionAttachment
 import top.wcpe.mc.testkit.harness.McTestkitEnv
 import top.wcpe.mc.testkit.harness.McTestkitHarnessPlugin
 import top.wcpe.mc.testkit.harness.McTestkitProtocol
+import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -57,14 +61,15 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
     /** 编排按实际启动的机器人下发名单，修订示例时不要改用“已到场人数”推测期望人数。 */
     private val plannedBots by lazy { McTestkitEnv.envOrNull(McTestkitEnv.CMD_SENDERS)?.split(',').orEmpty() }
-    private val roster by lazy { BotRoster(plannedBots, scenario == ScenarioName.CONTINUOUS_STRESS) }
+    private val roster by lazy { BotRoster(plannedBots) }
 
     /** 单人示例只接受本轮收到就绪信号的玩家发出的指定聊天。 */
     @Volatile private var examplePlayerId: UUID? = null
 
-    /** 压测及多角色场景从首个玩家入服起计时。 */
+    /** 压测场景从首个玩家入服起计时。 */
     private val stressClockStarted = AtomicBoolean(false)
-    private val multiBotClockStarted = AtomicBoolean(false)
+    private lateinit var multi: MultiBotWindow
+    private lateinit var departures: File
 
     // ── 受控重连场景（quit → 离场 ≥N 秒 → 同身份重进）三态观测状态机 ──
     // 状态机迁移：FIRST_JOIN（首进采样）→ QUIT_SEEN（quit 瞬间采样 + 挂中段采样）→
@@ -109,6 +114,20 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         // 先解析场景：id 对不上时立刻判 FAIL，而不是让它在调度器 lambda 里静默吞掉
         val resolved = resolveScenarioOrFail() ?: return
         resolvedScenario = resolved
+        if (resolved == ScenarioName.MULTI_BOT) {
+            try {
+                multi = MultiBotWindow(plannedBots, System.getenv("MULTI_BOT_SLOTS"))
+                departures = File(resultFile.parentFile, "${resultFile.nameWithoutExtension}.departures")
+                departures.parentFile?.mkdirs()
+                departures.writeText("")
+            } catch (e: IllegalArgumentException) {
+                fail(e.message ?: "多角色配置非法")
+                return
+            } catch (e: IOException) {
+                fail("无法初始化多角色离场记录")
+                return
+            }
+        }
         // 延迟少量 tick 再 bootstrap，给被测插件留出 onEnable 完成的时间
         runLater(BOOTSTRAP_DELAY_TICKS) { bootstrapScenario() }
     }
@@ -161,12 +180,8 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
                 }
             }
             ScenarioName.MULTI_BOT -> {
-                // settle 计时在「首个 bot 加入」时启动（见 onPlayerJoin）；此处只挂「迟迟无 bot」失败兜底
-                logger.info("[E2E] 单场景多 bot，等待各 bot 入服后 settle 聚合")
                 runLater(harnessConfig.waitForPlayerSeconds * TICKS_PER_SECOND) {
-                    if (!multiBotClockStarted.get() && !isFinished()) {
-                        fail("单场景多 bot 等待首个 bot 加入超时，场景=${scenario.id}")
-                    }
+                    if (!started.get() && !isFinished()) multiDeadline()
                 }
             }
             ScenarioName.QUIT_RECONNECT -> {
@@ -207,7 +222,21 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     @EventHandler
     fun onPlayerJoin(event: PlayerJoinEvent) {
         if (isFinished()) return
-        if (scenario == ScenarioName.CONTINUOUS_STRESS || scenario == ScenarioName.MULTI_BOT) {
+        if (scenario == ScenarioName.MULTI_BOT) {
+            val player = event.player
+            if (!multi.join(player.name, player.uniqueId)) {
+                checkMultiFailure()
+                return
+            }
+            if (started.compareAndSet(false, true)) {
+                runLater(40L * TICKS_PER_SECOND) { multiDeadline() }
+            }
+            prepareTestPlayer(player)
+            sendReady(player)
+            sendControlMessage(player, "MULTI_READY:${player.name}")
+            return
+        }
+        if (scenario == ScenarioName.CONTINUOUS_STRESS) {
             val player = event.player
             roster.join(player.name, player.uniqueId)?.let { reason ->
                 fail(reason)
@@ -215,18 +244,14 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             }
             prepareTestPlayer(player)
             sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
-            if (scenario == ScenarioName.CONTINUOUS_STRESS) {
-                if (stressClockStarted.compareAndSet(false, true)) {
-                    // 桩侧可能没有施压时长环境变量。给晚加入的玩家留出上报时间，收齐后可提前判定。
-                    val seconds = if (McTestkitEnv.envOrNull(McTestkitEnv.STRESS_DURATION_SECONDS) == null) {
-                        maxOf(harnessConfig.stressDurationSeconds, harnessConfig.scenarioTimeoutSeconds)
-                    } else {
-                        harnessConfig.stressDurationSeconds
-                    }
-                    runLater((seconds + REPORT_GRACE_SECONDS) * TICKS_PER_SECOND) { finalizeContinuousStress() }
+            if (stressClockStarted.compareAndSet(false, true)) {
+                // 桩侧可能没有施压时长环境变量。给晚加入的玩家留出上报时间，收齐后可提前判定。
+                val seconds = if (McTestkitEnv.envOrNull(McTestkitEnv.STRESS_DURATION_SECONDS) == null) {
+                    maxOf(harnessConfig.stressDurationSeconds, harnessConfig.scenarioTimeoutSeconds)
+                } else {
+                    harnessConfig.stressDurationSeconds
                 }
-            } else if (multiBotClockStarted.compareAndSet(false, true)) {
-                runLater(MULTI_BOT_SETTLE_SECONDS * TICKS_PER_SECOND) { finalizeMultiBot() }
+                runLater((seconds + REPORT_GRACE_SECONDS) * TICKS_PER_SECOND) { finalizeContinuousStress() }
             }
             return
         }
@@ -474,19 +499,58 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         pass("持续压测示例统计校验通过，名单齐全且分桶与错误数一致", details)
     }
 
-    /** 由桩核对本轮计划名单和服务端实际身份，结果明细保留原有字段供外部复核。 */
-    private fun finalizeMultiBot() {
+    override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
+        if (command.name != "kitcheckin" || sender !is Player || scenario != ScenarioName.MULTI_BOT || isFinished()) {
+            return false
+        }
+        val start = multi.checkIn(sender.name, sender.uniqueId, sender.inventory.heldItemSlot)
+        if (checkMultiFailure()) return true
+        if (start) {
+            // 到齐才逐个确认，客户端可以区分本人的入场许可与共同在线阶段。
+            Bukkit.getOnlinePlayers().forEach { player ->
+                sendControlMessage(player, "MULTI_CHECKED:${player.name}")
+            }
+            runLater(MultiBotWindow.WINDOW_MS / 50L) { releaseMultiBot() }
+        }
+        return true
+    }
+
+    private fun releaseMultiBot() {
         if (isFinished()) return
-        val online = Bukkit.getOnlinePlayers().mapTo(mutableSetOf()) { it.uniqueId }
-        roster.problem(online)?.let { reason ->
-            fail(reason)
+        val players = Bukkit.getOnlinePlayers().associateBy { it.uniqueId }
+        val released = multi.release(players.keys)
+        if (checkMultiFailure()) return
+        if (released.isEmpty()) {
+            runLater(1L) { releaseMultiBot() }
             return
         }
-        val joined = roster.names()
-        pass(
-            "多角色玩家均已按计划入服且身份唯一",
-            mapOf("count" to joined.size.toString(), "joinedBots" to joined.joinToString(",")),
-        )
+        released.forEach { (name, id) -> sendControlMessage(players.getValue(id), "MULTI_EXIT:$name") }
+    }
+
+    private fun multiDeadline() {
+        if (isFinished()) return
+        multi.deadline()
+        checkMultiFailure()
+    }
+
+    private fun checkMultiFailure(): Boolean {
+        val reason = multi.failure() ?: return false
+        fail(reason, multi.details())
+        return true
+    }
+
+    /** 同步记录真实离场，最后一人退出后才允许落 PASS。失败后的收尾退出也保留独立记录。 */
+    @Synchronized
+    private fun onMultiQuit(player: Player) {
+        val complete = multi.quit(player.name, player.uniqueId)
+        try {
+            departures.appendText("${player.name}\n")
+        } catch (e: IOException) {
+            if (!isFinished()) fail("多角色离场记录写入失败", multi.details())
+            return
+        }
+        if (isFinished() || checkMultiFailure()) return
+        if (complete) pass("多角色均完成报到、共同在线和离场", multi.details())
     }
 
     /** 只发就绪信号和挂失败超时，成功必须由本轮玩家的实际聊天事件触发。 */
@@ -513,6 +577,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
     @EventHandler
     fun onPlayerQuit(event: PlayerQuitEvent) {
+        if (scenario == ScenarioName.MULTI_BOT && ::departures.isInitialized) onMultiQuit(event.player)
         permissionAttachments.remove(event.player.uniqueId)?.remove()
         if (scenario == ScenarioName.QUIT_RECONNECT && !isFinished()) {
             handleQuitReconnectQuit(event.player)
@@ -653,9 +718,6 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
         /** onEnable 后到 bootstrap 的延迟，给被测插件留启动时间。 */
         const val BOOTSTRAP_DELAY_TICKS = 40L
-
-        /** 单场景多 bot settle 窗口（秒，单场景多 bot）：首个 bot 加入后等这么久收集其余 bot 再聚合判定。 */
-        const val MULTI_BOT_SETTLE_SECONDS = 15L
 
         /** 对齐示例驱动 exampleBot.js 发出的实际聊天动作。 */
         const val EXAMPLE_CHAT = "mc-testkit example bot says hello"

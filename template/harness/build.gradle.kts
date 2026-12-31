@@ -15,8 +15,11 @@ group = "com.example.e2e"
 version = "1.0.0-SNAPSHOT"
 
 repositories {
-    mavenLocal() // 本地验证期优先 mavenLocal（harness-core 未发远端时）；消费方可视需要保留或删除
-    maven("https://maven.wcpe.top/repository/maven-releases/") // mc-testkit 系构件（harness-core，共享胶水构件）
+    // 仅独立构建桩时允许仓库 CI 验证本地 harness-core；完整消费模板使用固定发布版。
+    if (project == rootProject) mavenLocal { content { includeGroup("top.wcpe.mc") } }
+    maven("https://maven.wcpe.top/repository/maven-releases/") {
+        content { includeGroup("top.wcpe.mc") }
+    }
     mavenCentral()
     // PaperMC 官方仓库：提供 paper-api（桩编译期所需的 Bukkit/Paper API）
     maven("https://repo.papermc.io/repository/maven-public/")
@@ -29,6 +32,15 @@ dependencies {
     // 会打进插件 jar（harness-core 的 paper-api 是 compileOnly、不在 runtimeClasspath，不会带进去）。
     implementation("top.wcpe.mc:harness-core:0.5.0")
     implementation(kotlin("stdlib"))
+    // 对齐编译期 API 与运行期引擎，离线复跑只需预热同一套 JUnit。
+    testImplementation(platform("org.junit:junit-bom:5.10.2"))
+    testImplementation(kotlin("test-junit5"))
+    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine")
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    useJUnitPlatform()
 }
 
 kotlin {

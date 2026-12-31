@@ -192,7 +192,7 @@ internal class NativeRuntime(
     fun connect(ctx: TaskExecutionContext, port: Int, timeoutSeconds: Long, barriers: List<BarrierSpec>) {
         val process = ctx.outputService.get().botProcess(botLogFile(ctx.layout.resultsDir, processKey))
         try {
-            process.execute(scenarioName, roles, port, protocol, barriers, timeoutSeconds, ctx::info)
+            process.execute(scenarioName, roles, port, protocol, barriers, timeoutSeconds, ctx.commandChannelToken(), ctx::info)
         } catch (failure: Throwable) {
             // 先让玩家离场，服务端仍能记录本轮失败。清理异常不得替换首个角色错误。
             val interrupted = Thread.interrupted() || failure is InterruptedException
@@ -212,17 +212,25 @@ internal class NativeRuntime(
 }
 
 /** 只请求当前计划用到的动作，保留首次出现的顺序以便按下标定位拒绝原因。 */
-internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> = steps.mapNotNullTo(linkedSetOf()) {
-    when (it) {
-        is McbotStep.Wait -> WAIT_MESSAGE
-        is McbotStep.SwitchItem -> "switch_item"
-        is McbotStep.Command -> "command"
-        is McbotStep.Chat -> "chat"
-        is McbotStep.MoveTo -> "move_to"
-        is McbotStep.Look -> "look"
-        is McbotStep.Barrier -> null // 本地同步，无需向进程申请动作能力。
+internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> =
+    steps.flatMapTo(linkedSetOf()) {
+        when (it) {
+            is McbotStep.Wait -> listOf(WAIT_MESSAGE)
+            is McbotStep.SwitchItem -> listOf("switch_item")
+            is McbotStep.Command -> listOf("command")
+            is McbotStep.Chat -> listOf("chat")
+            is McbotStep.MoveTo -> listOf("move_to")
+            is McbotStep.Look -> listOf("look")
+            is McbotStep.RegisterChannel -> listOf("register_channel")
+            is McbotStep.UnregisterChannel -> listOf("unregister_channel")
+            is McbotStep.SendPayload -> listOf("send_payload")
+            is McbotStep.WaitPayload -> listOf("register_channel")
+            is McbotStep.ExecCommand -> listOf("register_channel", "send_payload", "unregister_channel")
+            is McbotStep.WaitPositionCorrection -> listOf("telemetry:position_correction")
+            is McbotStep.WaitStateAt -> listOf("state")
+            is McbotStep.Barrier -> emptyList() // 本地同步，无需向进程申请动作能力。
+        }
     }
-}
 
 /** 场景退出、任务失败和构建服务关闭都可能发起收尾，只有首个调用者拥有退出权。 */
 internal class McbotProcess(
@@ -243,9 +251,10 @@ internal class McbotProcess(
         protocol: Int,
         barriers: List<BarrierSpec>,
         timeoutSeconds: Long,
+        commandToken: String,
         info: (String) -> Unit,
     ) {
-        McbotRoles(client, scenario, port, protocol, barriers, timeoutSeconds, info).run(roles)
+        McbotRoles(client, scenario, port, protocol, barriers, timeoutSeconds, commandToken, info).run(roles)
     }
 
     override fun close() {

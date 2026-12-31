@@ -1,6 +1,7 @@
 package com.example.e2e
 
 import org.bukkit.Bukkit
+import org.bukkit.GameRule
 import org.bukkit.command.Command
 import org.bukkit.command.CommandSender
 import org.bukkit.entity.Player
@@ -9,6 +10,7 @@ import org.bukkit.event.Listener
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.permissions.PermissionAttachment
+import org.bukkit.plugin.messaging.PluginMessageListener
 import top.wcpe.mc.testkit.harness.McTestkitEnv
 import top.wcpe.mc.testkit.harness.McTestkitHarnessPlugin
 import top.wcpe.mc.testkit.harness.McTestkitProtocol
@@ -31,7 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 扩展自己的场景：在 [ScenarioName] 加 id → 在 [dispatchScenario] 加分支 → 写驱动 / 判定逻辑。
  */
-class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
+class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMessageListener {
 
     /** 业务配置（超时窗口；协议部分由基类处理）。 */
     private lateinit var harnessConfig: HarnessConfig
@@ -70,6 +72,10 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     private val stressClockStarted = AtomicBoolean(false)
     private lateinit var multi: MultiBotWindow
     private lateinit var departures: File
+    @Volatile private var payloadPlayerId: UUID? = null
+    @Volatile private var payloadRoundTrip = false
+    @Volatile private var execCommandPlayerId: UUID? = null
+    @Volatile private var botCommandPlayerId: UUID? = null
 
     // ── 受控重连场景（quit → 离场 ≥N 秒 → 同身份重进）三态观测状态机 ──
     // 状态机迁移：FIRST_JOIN（首进采样）→ QUIT_SEEN（quit 瞬间采样 + 挂中段采样）→
@@ -114,6 +120,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         // 先解析场景：id 对不上时立刻判 FAIL，而不是让它在调度器 lambda 里静默吞掉
         val resolved = resolveScenarioOrFail() ?: return
         resolvedScenario = resolved
+        if (resolved == ScenarioName.PLUGIN_PAYLOAD) registerPayloadChannel()
         if (resolved == ScenarioName.MULTI_BOT) {
             try {
                 multi = MultiBotWindow(plannedBots, System.getenv("MULTI_BOT_SLOTS"))
@@ -182,6 +189,11 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             ScenarioName.MULTI_BOT -> {
                 runLater(harnessConfig.waitForPlayerSeconds * TICKS_PER_SECOND) {
                     if (!started.get() && !isFinished()) multiDeadline()
+                }
+            }
+            ScenarioName.PLUGIN_PAYLOAD -> {
+                runLater(harnessConfig.waitForPlayerSeconds * TICKS_PER_SECOND) {
+                    if (payloadPlayerId == null && !isFinished()) fail("插件消息场景等待玩家加入超时")
                 }
             }
             ScenarioName.QUIT_RECONNECT -> {
@@ -255,6 +267,14 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             }
             return
         }
+        if (scenario == ScenarioName.PLUGIN_PAYLOAD) {
+            if (started.compareAndSet(false, true)) preparePluginPayloadScenario(event.player)
+            return
+        }
+        if (scenario == ScenarioName.EXEC_COMMAND_DEMO) {
+            if (started.compareAndSet(false, true)) prepareExecCommandScenario(event.player)
+            return
+        }
         // 受控重连允许同一身份两次入服，独立按三态观测判定。
         if (scenario == ScenarioName.QUIT_RECONNECT) {
             handleQuitReconnectJoin(event.player)
@@ -272,6 +292,8 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
     private fun dispatchScenario(player: Player) {
         when (scenario) {
             ScenarioName.EXAMPLE_BOT -> prepareExampleBotScenario(player)
+            ScenarioName.PLUGIN_PAYLOAD -> preparePluginPayloadScenario(player)
+            ScenarioName.EXEC_COMMAND_DEMO -> prepareExecCommandScenario(player)
             ScenarioName.CROSS_SERVER -> prepareCrossServerScenario(player)
             ScenarioName.CRASH_TAKEOVER -> prepareCrashTakeoverScenario(player)
             ScenarioName.BOT_COMMAND -> prepareBotCommandScenario(player)
@@ -292,15 +314,13 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
      *
      * 机器人会用 `execCommand` 以 console 身份执行若干命令，并用 `bot.chat` 以玩家身份执行需要 OP
      * 的命令。桩侧在这里只做一件事：装备玩家（**但不给 OP**，OP 由框架写 `ops.json` 保证）并发就绪
-     * 信号，然后等机器人把两段验完，最后按结果文件判定。
-     *
-     * 判定不在这里做——机器人侧把结论经聊天标记回传（[BOT_COMMAND_PASS_MARKER] /
-     * [BOT_COMMAND_FAIL_MARKER]），桩收到即落结论。这样「命令是否真的执行成功、输出是否真的拿到」
-     * 由**发起方**判定，而不是由服务端自证。
+     * 信号，然后等机器人完成动作并离场。最终判定在 PlayerQuitEvent 读取服务端世界规则和玩家游戏模式，
+     * 不接受客户端聊天标记作为结论。
      */
     private fun prepareBotCommandScenario(player: Player) {
         // 只清背包，不给权限附件：本场景验的就是「OP 由框架的 ops.json 提供」而非桩内授权
         player.inventory.clear()
+        botCommandPlayerId = player.uniqueId
         sendReadySignal(player)
         armScenarioTimeout()
     }
@@ -565,6 +585,41 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         armScenarioTimeout()
     }
 
+    private fun preparePluginPayloadScenario(player: Player) {
+        prepareTestPlayer(player)
+        payloadPlayerId = player.uniqueId
+        sendReady(player)
+        armScenarioTimeout()
+    }
+
+    private fun prepareExecCommandScenario(player: Player) {
+        prepareTestPlayer(player)
+        execCommandPlayerId = player.uniqueId
+        sendReady(player)
+        armScenarioTimeout()
+    }
+
+    private fun registerPayloadChannel() {
+        server.messenger.registerIncomingPluginChannel(this, PAYLOAD_CHANNEL, this)
+        server.messenger.registerOutgoingPluginChannel(this, PAYLOAD_CHANNEL)
+    }
+
+    override fun onPluginMessageReceived(channel: String, player: Player, message: ByteArray) {
+        if (scenario != ScenarioName.PLUGIN_PAYLOAD || channel != PAYLOAD_CHANNEL || isFinished()) return
+        if (player.uniqueId != payloadPlayerId) {
+            fail("插件消息来源身份与本轮玩家不符")
+            return
+        }
+        if (!message.contentEquals(PAYLOAD_REQUEST)) {
+            fail("插件消息请求字节不符合本轮固定样本")
+            return
+        }
+        runOnMainThread {
+            player.sendPluginMessage(this, PAYLOAD_CHANNEL, PAYLOAD_RESPONSE)
+            payloadRoundTrip = true
+        }
+    }
+
     /** 装备入服玩家：清背包 + 给一个示例授权位（演示 PermissionAttachment 用法）。 */
     private fun prepareTestPlayer(player: Player) {
         player.inventory.clear()
@@ -577,6 +632,35 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
     @EventHandler
     fun onPlayerQuit(event: PlayerQuitEvent) {
+        if (scenario == ScenarioName.BOT_COMMAND && event.player.uniqueId == botCommandPlayerId && !isFinished()) {
+            val worldChanged = event.player.world.getGameRuleValue(GameRule.DO_DAYLIGHT_CYCLE) == false
+            val playerAuthorized = event.player.gameMode == org.bukkit.GameMode.CREATIVE
+            val details = mapOf(
+                "player" to event.player.name,
+                "consoleState" to worldChanged.toString(),
+                "playerState" to playerAuthorized.toString(),
+            )
+            if (worldChanged && playerAuthorized) {
+                pass("服务端确认 console 与玩家权限命令均实际生效", details)
+            } else {
+                fail("服务端未观察到 console 或玩家权限命令的真实效果", details)
+            }
+        }
+        if (scenario == ScenarioName.EXEC_COMMAND_DEMO && event.player.uniqueId == execCommandPlayerId && !isFinished()) {
+            val changed = event.player.world.getGameRuleValue(GameRule.DO_DAYLIGHT_CYCLE) == false
+            if (changed) {
+                pass("服务端确认 console 命令实际改变世界状态", mapOf("player" to event.player.name, "stateChanged" to "true"))
+            } else {
+                fail("未观察到 console 命令造成的世界状态变化", mapOf("player" to event.player.name, "stateChanged" to "false"))
+            }
+        }
+        if (scenario == ScenarioName.PLUGIN_PAYLOAD && event.player.uniqueId == payloadPlayerId && !isFinished()) {
+            if (payloadRoundTrip) {
+                pass("服务端收到并回发插件消息原始字节", mapOf("player" to event.player.name, "bytes" to "3"))
+            } else {
+                fail("玩家离场前未完成插件消息往返")
+            }
+        }
         if (scenario == ScenarioName.MULTI_BOT && ::departures.isInitialized) onMultiQuit(event.player)
         permissionAttachments.remove(event.player.uniqueId)?.remove()
         if (scenario == ScenarioName.QUIT_RECONNECT && !isFinished()) {
@@ -618,9 +702,8 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
             return
         }
         val message = event.message.trim()
-        // bot 命令通道自检：机器人验完两段后经标记回传结论，桩据此落判定
+        // bot 命令场景不接受客户端聊天标记作为结论，最终判定在 PlayerQuitEvent 读取服务端状态。
         if (scenario == ScenarioName.BOT_COMMAND) {
-            handleBotCommandVerdict(event.player.name, message)
             return
         }
         // 受控重连：重进确认标记到达，三态样本齐备，落最终判定
@@ -652,33 +735,6 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
                     "backendName" to harnessBackendName(),
                 ),
             )
-        }
-    }
-
-    /**
-     * 处理 bot 命令通道自检的结论标记。
-     *
-     * 机器人把两段验证（console 通道拿输出、玩家 OP 发命令）的结果拼成
-     * `E2E_BOT_COMMAND_PASS:<明细>` 或 `E2E_BOT_COMMAND_FAIL:<原因>` 回传，桩据此落结论。
-     */
-    private fun handleBotCommandVerdict(playerName: String, message: String) {
-        val passed = message.startsWith(BOT_COMMAND_PASS_MARKER)
-        val failed = message.startsWith(BOT_COMMAND_FAIL_MARKER)
-        if (!passed && !failed) {
-            return
-        }
-        val detail = message.substring(
-            if (passed) BOT_COMMAND_PASS_MARKER.length else BOT_COMMAND_FAIL_MARKER.length,
-        ).trim()
-        runOnMainThread {
-            if (passed) {
-                pass(
-                    "bot 命令通道实机验证通过：console 通道拿到真实输出 + 玩家 OP 生效",
-                    mapOf("player" to playerName, "detail" to detail),
-                )
-            } else {
-                fail("bot 命令通道实机验证失败：$detail")
-            }
         }
     }
 
@@ -722,6 +778,10 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
         /** 对齐示例驱动 exampleBot.js 发出的实际聊天动作。 */
         const val EXAMPLE_CHAT = "mc-testkit example bot says hello"
 
+        const val PAYLOAD_CHANNEL = "mc-testkit:payload"
+        val PAYLOAD_REQUEST = byteArrayOf(0, 1, 2)
+        val PAYLOAD_RESPONSE = byteArrayOf(3, 4, 5)
+
         /** 压测首个玩家开始计时，给其他玩家登录和最后一轮汇总留出宽限。 */
         const val REPORT_GRACE_SECONDS = 15L
 
@@ -733,12 +793,6 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener {
 
         /** 崩溃接管：机器人发给默认后端的「立即崩溃」触发标记（聊天）；桩收到即 halt 模拟宕机（template 约定，非冻结契约）。 */
         const val TRIGGER_CRASH_MARKER = "E2E_TRIGGER_CRASH"
-
-        /** bot 命令通道自检通过标记（聊天）；桩收到即判 PASS（template 约定，非冻结契约）。 */
-        const val BOT_COMMAND_PASS_MARKER = "E2E_BOT_COMMAND_PASS:"
-
-        /** bot 命令通道自检失败标记（聊天）；桩收到即判 FAIL 并带原因。 */
-        const val BOT_COMMAND_FAIL_MARKER = "E2E_BOT_COMMAND_FAIL:"
 
         /** 模拟崩溃的 JVM 退出码（`Runtime.halt`）。 */
         const val CRASH_EXIT_CODE = 70

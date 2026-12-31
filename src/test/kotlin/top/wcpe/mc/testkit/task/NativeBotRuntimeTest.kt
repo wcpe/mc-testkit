@@ -193,6 +193,25 @@ class NativeBotRuntimeTest {
     }
 
     @Test
+    @DisplayName("插件消息声明校验频道和载荷边界，并按首次出现顺序申请能力")
+    fun validatesPluginPayloadActions() {
+        val spec = McbotSpec().apply {
+            registerChannel("demo:req")
+            sendPayload("demo:req", byteArrayOf(0, 1, 2))
+            waitPayload("demo:req", byteArrayOf(3, 4))
+            unregisterChannel("demo:req")
+        }
+        assertEquals(
+            listOf("register_channel", "send_payload", "unregister_channel"),
+            requiredMcbotActions(spec.actions).toList(),
+        )
+        assertFailsWith<IllegalArgumentException> { McbotSpec().apply { registerChannel("invalid") } }
+        assertFailsWith<IllegalArgumentException> {
+            McbotSpec().apply { sendPayload("demo:req", ByteArray(32768)) }
+        }
+    }
+
+    @Test
     @DisplayName("多角色 mcbot 应共享一个 IPC 进程并保留各自的屏障动作")
     fun selectsNativeRuntimeForMultipleRolesWithBarrierSteps() {
         val scenario = ScenarioSpec("party").apply {

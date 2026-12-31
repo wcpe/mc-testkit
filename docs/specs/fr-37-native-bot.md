@@ -89,6 +89,9 @@ mcTestkit {
 - `waitReady()` 默认最多等 120 秒，精确匹配当前场景的字面系统消息 `E2E_READY:<场景名>`。在服务端调用 `sendReady(player)` 即可。进程 `ready`、动作栏和玩家聊天不能替代该通知。
 - `waitMessage(text, timeoutMs = 10_000L, kind = McbotMessageKind.SYSTEM, contains = false)` 默认等字面系统消息全文，可选 `CHAT` 或 `ACTION_BAR`。子串匹配需显式设置 `contains = true`。匹配串应为 1 到 1024 个 UTF-8 字节的非空白文本。等待时限单位是毫秒，范围 1 到 86400000，实际时限还受场景剩余动作预算限制。
 - 声明消息等待后，插件会在登录前检查消息能力，在出生后订阅当前连接。实时推送只统计收到与丢弃数量，不保存原始组件或记录正文。实际匹配通过 [mcbot 的 wait_message](https://mcbot.wcpe.top/ipc/messages) 完成，按角色、连接代次和出生轮次隔离。第一次等待从游标 0 回看，连续等待从上次命中之后查找。跟在动作之后的 `waitMessage`（中间可有屏障） 从动作前取得的连接游标开始，用于排除旧响应。
+- 插件消息步骤使用独立的 `payload` 订阅。先调用 `registerChannel`，再由编排建立本连接、频道和代次绑定的订阅，之后才能 `sendPayload` 或 `waitPayload`。原始数据按 Base64 进入 IPC，发送入队只表示客户端动作完成，服务端仍需独立确认业务结果。`unregisterChannel` 会结束该频道的本地订阅，重注册后必须重新等待本轮响应。单次数据上限为 32767 字节，日志和异常不回显原始载荷。
+- `execCommand` 复用 `mc-testkit:cmd` 的 E2E_CMD v2 双闸协议。令牌由本次构建服务持有，命令帧和令牌不进入 DSL、命令行或日志。服务端回执只表示 console 接受结果，业务场景仍需由 Harness 观察真实世界状态。`execCommands` 按声明顺序执行，任一条拒绝会停止后续命令。
+- `bot-command` 场景同时验证 console 路径和玩家权限路径。客户端诊断不再发送结论聊天，Harness 在真实玩家离场时核对世界规则和玩家游戏模式，伪造 `E2E_BOT_COMMAND_PASS` 不能写入 PASS。
 - 断线、等待中重生、取消、超时或历史淘汰会中止后续步骤。若收到 `MESSAGE_CURSOR_EXPIRED`，请减少消息洪峰或缩短回看距离。旧版仅可使用其具备的动作，缺失消息能力会在登录前报错。
 
 ## 安装与回退

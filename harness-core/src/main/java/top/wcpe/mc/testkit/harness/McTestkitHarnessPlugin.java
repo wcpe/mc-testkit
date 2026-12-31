@@ -602,6 +602,24 @@ public abstract class McTestkitHarnessPlugin extends JavaPlugin implements Liste
                 } else {
                     output = String.join(" | ", captured);
                 }
+            } catch (UnsupportedOperationException e) {
+                // Folia 1.20.1 可能能创建 FeedbackForwardingSender，但在 dispatch 期拒绝该 sender。
+                // 只对这个已知宿主能力失败降级，避免对命令执行体的普通异常重复执行有副作用的命令。
+                if (sender != getServer().getConsoleSender()
+                    && e.getMessage() != null && e.getMessage().contains("FeedbackForwardingSender")) {
+                    try {
+                        captured.clear();
+                        passed = getServer().dispatchCommand(getServer().getConsoleSender(), command);
+                        output = passed ? "命令已被服务端接受并执行（输出捕获降级）"
+                            : "命令未被服务端接受（未知命令或无控制台权限）";
+                    } catch (RuntimeException fallback) {
+                        passed = false;
+                        output = "命令执行时抛出 " + fallback.getClass().getSimpleName() + "：" + fallback.getMessage();
+                    }
+                } else {
+                    passed = false;
+                    output = "命令执行时抛出 " + e.getClass().getSimpleName() + "：" + e.getMessage();
+                }
             } catch (RuntimeException e) {
                 // 命令执行体自己抛出的异常：必须带上类型与消息，否则「失败」二字对排查毫无帮助
                 passed = false;

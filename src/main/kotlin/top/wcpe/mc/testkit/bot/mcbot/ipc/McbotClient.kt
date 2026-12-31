@@ -21,7 +21,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         val cmd: String,
         val id: String?,
         val protocol: Long?,
-        val stream: McbotMessages?,
+        val stream: McbotStream?,
         val required: Set<String>,
     ) {
         val done = CompletableFuture<McbotFrame>()
@@ -42,6 +42,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
         }
 
         fun remaining(): Long = budget - (System.nanoTime() - start)
+
+        fun remainingMs(): Long = TimeUnit.NANOSECONDS.toMillis(remaining()).coerceAtLeast(1L)
 
         fun <T> await(operation: String, done: CompletableFuture<T>): T {
             try {
@@ -71,7 +73,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
     private val lock = Any()
     private val pending = mutableMapOf<String, Request>()
     private val spawned = mutableMapOf<String, Request>()
-    private val subscriptions = mutableMapOf<String, McbotMessages>()
+    private val subscriptions = mutableMapOf<String, McbotStream>()
     private lateinit var applicationVersion: String
     private var negotiated = false
     private var quitting = false
@@ -103,11 +105,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
         val deadline = Deadline(timeoutMs)
         require(id.isNotBlank() && username.isNotBlank() && address.isNotBlank() && protocol > 0) { "mcbot 连接参数无效" }
         val actions = required.toSet()
-        require(actions.all { it in messageActions }) { "mcbot 场景声明了不受支持的动作" }
+        require(actions.all { it in ipcActions }) { "mcbot 场景声明了不受支持的动作" }
+        val peerActions = actions.filterNot { it in telemetryRequirements }.toSet()
         request(
             deadline,
             "capabilities",
-            mapOf("required_actions" to actions),
+            mapOf("required_actions" to peerActions),
             protocol = protocol.toLong(),
             required = actions,
         )
@@ -154,9 +157,65 @@ internal class McbotClient(process: Process) : AutoCloseable {
         return stream
     }
 
+    fun subscribePayload(id: String, channel: String, timeoutMs: Long, owner: McbotSession? = null): McbotPayloads {
+        val stream = synchronized(lock) {
+            val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+            McbotPayloads(id, checkNotNull(active.generation), active.round, nextKey())
+        }
+        val fields = mapOf("category" to "payload", "channel" to channel, "subscription_id" to stream.subscription)
+        request(Deadline(timeoutMs), "subscribe", fields, id, stream = stream, owner = owner)
+        return stream
+    }
+
+    fun subscribeTelemetry(
+        id: String,
+        category: String,
+        timeoutMs: Long,
+        owner: McbotSession? = null,
+    ): McbotTelemetry {
+        require(category == "position_correction" || category == "block_change") { "mcbot 遥测类别不受支持" }
+        val stream = synchronized(lock) {
+            val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+            McbotTelemetry(id, checkNotNull(active.generation), active.round, nextKey(), category)
+        }
+        val fields = mapOf("category" to category, "subscription_id" to stream.subscription)
+        request(Deadline(timeoutMs), "subscribe", fields, id, stream = stream, owner = owner)
+        return stream
+    }
+
     fun unsubscribeMessages(stream: McbotMessages, timeoutMs: Long) {
+        unsubscribe(stream, timeoutMs)
+    }
+
+    fun unsubscribe(stream: McbotStream, timeoutMs: Long) {
         val fields = mapOf("subscription_id" to stream.subscription)
         request(Deadline(timeoutMs), "unsubscribe", fields, stream.id, stream = stream)
+    }
+
+    fun registerChannel(id: String, channel: String, timeoutMs: Long, owner: McbotSession? = null) {
+        request(Deadline(timeoutMs), "register_channel", mapOf("channel" to channel, "generation" to generation(id)), id, owner = owner)
+    }
+
+    fun unregisterChannel(id: String, channel: String, timeoutMs: Long, owner: McbotSession? = null) {
+        request(Deadline(timeoutMs), "unregister_channel", mapOf("channel" to channel, "generation" to generation(id)), id, owner = owner)
+    }
+
+    fun sendPayload(id: String, channel: String, data: ByteArray, timeoutMs: Long, owner: McbotSession? = null) {
+        request(
+            Deadline(timeoutMs),
+            "send_payload",
+            mapOf(
+                "channel" to channel,
+                "generation" to generation(id),
+                "data_base64" to java.util.Base64.getEncoder().encodeToString(data),
+            ),
+            id,
+            owner = owner,
+        )
+    }
+
+    private fun generation(id: String): Long = synchronized(lock) {
+        spawned[id]?.generation ?: error("mcbot 角色尚未出生或连接已结束")
     }
 
     /** 在发起动作前取得连接的接收进度。实时队列可能丢样本，不能用最后一个推送代替。 */
@@ -170,6 +229,42 @@ internal class McbotClient(process: Process) : AutoCloseable {
         val fields = match.fields(stream.round, afterCursor)
         val event = request(Deadline(timeoutMs), WAIT_MESSAGE, fields, stream.id, stream = stream)
         return match.matchedCursor(event.frame, stream.round, afterCursor)
+    }
+
+    /** 轮询服务端权威状态快照，避免只依赖可能早于订阅到达的增量校正事件。 */
+    fun waitStateAt(
+        id: String,
+        x: Double,
+        y: Double,
+        z: Double,
+        radius: Double,
+        timeoutMs: Long,
+        owner: McbotSession? = null,
+    ) {
+        require(listOf(x, y, z, radius).all(Double::isFinite) && radius >= 0.0) { "mcbot 状态目标无效" }
+        val deadline = Deadline(timeoutMs)
+        while (true) {
+            val frame = request(
+                deadline,
+                "state",
+                mapOf("generation" to generation(id)),
+                id,
+                owner = owner,
+            ).frame
+            val snapshot = frame["state"] as? Map<*, *> ?: error("mcbot 状态快照缺少 state")
+            val position = snapshot["position"] as? Map<*, *>
+            val ready = snapshot["status"] == "ready" && snapshot["ready"] == true
+            val px = position?.get("x") as? Double
+            val py = position?.get("y") as? Double
+            val pz = position?.get("z") as? Double
+            if (ready && px != null && py != null && pz != null) {
+                val dx = px - x
+                val dy = py - y
+                val dz = pz - z
+                if (dx * dx + dy * dy + dz * dz <= radius * radius) return
+            }
+            Thread.sleep(minOf(100L, deadline.remainingMs()))
+        }
     }
 
     fun switchItem(id: String, slot: Int, timeoutMs: Long, stream: McbotMessages? = null, owner: McbotSession? = null) {
@@ -194,7 +289,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         z: Double,
         radius: Double,
         timeoutMs: Long,
-        stream: McbotMessages? = null,
+        stream: McbotStream? = null,
         owner: McbotSession? = null,
     ) {
         request(
@@ -212,7 +307,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         yaw: Double,
         pitch: Double,
         timeoutMs: Long,
-        stream: McbotMessages? = null,
+        stream: McbotStream? = null,
         owner: McbotSession? = null,
     ) {
         request(
@@ -236,7 +331,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         fields: McbotFrame,
         id: String? = null,
         protocol: Long? = null,
-        stream: McbotMessages? = null,
+        stream: McbotStream? = null,
         required: Set<String> = emptySet(),
         owner: McbotSession? = null,
     ): Reply {
@@ -249,7 +344,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             if (id != null) put("id", id)
             if (protocol != null) put("game_protocol", protocol)
             if (stream != null && cmd in STREAM_WITH_GENERATION) put("generation", stream.generation)
-            if (cmd in messageActions) {
+            if (cmd in ipcActions) {
                 put("timeout_ms", TimeUnit.NANOSECONDS.toMillis(deadline.remaining()).coerceIn(1L, MAX_ACTION_MS))
             }
         }
@@ -274,10 +369,20 @@ internal class McbotClient(process: Process) : AutoCloseable {
             }
             // 动作帧没有代次字段，必须在入队的同一临界区挡住旧会话。
             check(owner == null || spawned[id]?.session === owner) { "mcbot 角色会话已失效" }
-            if (cmd in messageActions || cmd == "subscribe") {
+            if (cmd in ipcActions || cmd == "subscribe") {
                 val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
-                val action = if (cmd == "subscribe") WAIT_MESSAGE else cmd
-                check(action in active.required) { "mcbot 动作 $action 未通过本次场景预检" }
+                val action = if (cmd == "subscribe") {
+                    when (fields["category"]) {
+                        "payload" -> payloadActions.first()
+                        "message" -> WAIT_MESSAGE
+                        else -> null
+                    }
+                } else {
+                    cmd
+                }
+                if (action != null) {
+                    check(action in active.required) { "mcbot 动作 $action 未通过本次场景预检" }
+                }
                 request.generation = active.generation
             }
             if (stream != null) {
@@ -286,9 +391,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
                     "mcbot 消息连接代次或出生轮次已失效"
                 }
                 if (cmd == "subscribe") {
-                    check(id !in subscriptions && pending.values.none { it.cmd == cmd && it.id == id }) { "mcbot 消息订阅已存在" }
+                    check(
+                        subscriptions.values.none { it.id == id && it.category == stream.category } &&
+                            pending.values.none { it.cmd == cmd && it.id == id && it.stream?.category == stream.category },
+                    ) { "mcbot ${stream.category} 订阅已存在" }
                 } else {
-                    check(subscriptions[id] === stream) { "mcbot 消息订阅已结束" }
+                    check(subscriptions[stream.subscription] === stream) { "mcbot ${stream.category} 订阅已结束" }
                 }
                 request.generation = stream.generation
             }
@@ -319,7 +427,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 "subscription_id" to request.stream?.subscription,
                 "generation" to request.generation,
             )
-            in messageActions -> mapOf("cmd" to "cancel", "target_request_id" to request.key)
+            in ipcActions -> mapOf("cmd" to "cancel", "target_request_id" to request.key)
             else -> return
         }
         val bytes = encodeCommand(fields + mapOf("request_id" to nextKey(), "id" to request.id, "ipc_version" to IPC_VERSION))
@@ -341,8 +449,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
         val key = event["request_id"] as? String
         val id = event["id"] as? String
         val generation = event["generation"] as? Long
-        if (type == "message") {
-            subscriptions[id]?.receive(event)
+        if (type == "message" || type == "payload") {
+            subscriptions.values.firstOrNull { it.matches(event) }?.receive(event)
             return true
         }
         if (type == "respawned") {
@@ -366,7 +474,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             val active = spawned[id]
             if (active != null && active.generation == generation && (key == null || key == active.key)) {
                 spawned.remove(id)
-                subscriptions.remove(id)
+                subscriptions.entries.removeIf { it.value.id == id }
                 active.session?.finish()
                 pending.values.filter { it.id == id && it.generation == generation }.forEach {
                     finish(it, event.failure("disconnected"))
@@ -423,8 +531,10 @@ internal class McbotClient(process: Process) : AutoCloseable {
                     checkConnection(request)
                 }
             }
-            type == "action" && request.cmd in messageActions && event["action"] == request.cmd &&
+            type == "action" && request.cmd in ipcActions && event["action"] == request.cmd &&
                 id == request.id && generation == request.generation -> receiveAction(request, event)
+            type == "state" && request.cmd == "state" && id == request.id && generation == request.generation ->
+                finish(request, reply = event)
             type == "exiting" && request.cmd == "quit" -> {
                 check(event["reason"] == "quit") { "mcbot 退出原因不符" }
                 finish(request)
@@ -443,7 +553,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             "ipc_version" to IPC_VERSION,
             "id" to request.id,
             "game_protocol" to request.protocol,
-            "required_actions" to request.required,
+            "required_actions" to request.required.filterNot { it in telemetryRequirements },
         )
         check(writes.offer(Write(encodeCommand(fields), request))) { "mcbot 写入队列已满" }
         request.connectionCheck = key
@@ -466,17 +576,17 @@ internal class McbotClient(process: Process) : AutoCloseable {
         }
     }
 
-    private fun receiveStreamReply(request: Request, stream: McbotMessages, event: McbotFrame) {
+    private fun receiveStreamReply(request: Request, stream: McbotStream, event: McbotFrame) {
         if (request.cmd == "capabilities" && event["event"] == "capabilities") {
             finish(request, reply = event)
             return
         }
         if (!stream.matches(event)) return
         when {
-            request.cmd == "subscribe" && event["event"] == "subscribed" -> subscriptions[stream.id] = stream
+            request.cmd == "subscribe" && event["event"] == "subscribed" -> subscriptions[stream.subscription] = stream
             request.cmd == "unsubscribe" && event["event"] == "unsubscribed" -> {
-                stream.recordDrops(event)
-                subscriptions.remove(stream.id)
+                if (stream is McbotMessages) stream.recordDrops(event)
+                subscriptions.remove(stream.subscription)
             }
             else -> return
         }

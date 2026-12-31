@@ -24,23 +24,24 @@ internal class McbotInbox {
 
 /** 订阅与某一次出生绑定。未请求实时正文时只保留统计，历史和原子匹配由 mcbot 维护。 */
 internal class McbotMessages(
-    val id: String,
-    val generation: Long,
-    val round: Long,
-    val subscription: String,
+    override val id: String,
+    override val generation: Long,
+    override val round: Long,
+    override val subscription: String,
     val inbox: McbotInbox?,
-) {
+) : McbotStream {
+    override val category: String = "message"
     private var lastCursor = 0L
     var delivered = 0L
         private set
     var dropped = 0L
         private set
 
-    fun matches(event: McbotFrame): Boolean =
+    override fun matches(event: McbotFrame): Boolean =
         event["id"] == id && event["generation"] == generation &&
             event["subscription_id"] == subscription && event["category"] == "message"
 
-    fun receive(event: McbotFrame) {
+    override fun receive(event: McbotFrame) {
         if (!matches(event)) return
         recordDrops(event)
         val message = event["message"] as? Map<*, *> ?: error("mcbot 订阅消息缺少内容")

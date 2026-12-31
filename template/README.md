@@ -54,6 +54,10 @@ mcbot {
 }
 ```
 
+插件消息场景使用 `registerChannel`、`sendPayload`、`waitPayload` 和 `unregisterChannel`。这组 API 需要包含 IPC payload 能力的 mc-testkit 与 mcbot 正式版本，仓库内的 `src/test/fixtures/mcbot-payload` 提供 Paper/Folia 服务端验收夹具。旧版模板固定的 mcbot `v0.35.0` 会在能力预检阶段明确拒绝该场景。
+
+console 命令场景使用 `execCommand` 或按顺序使用 `execCommands`。命令令牌由 mc-testkit 运行时注入，消费方不需要也不应该读取令牌。仓库内的 `src/test/fixtures/mcbot-command` 在 Paper/Folia 上用服务端世界规则变化判定命令确实生效。旧版模板固定的 `v0.27.0` 需要升级到包含该 DSL 的正式 mc-testkit 版本后才能直接使用 Kotlin 命令步骤。
+
 ## 固定版本、安装与离线复跑
 
 - [插件版本](build.gradle.kts)固定为 `0.27.0`，[桩依赖](harness/build.gradle.kts)固定为 `top.wcpe.mc:harness-core:0.5.0`。模板自带 [插件仓库配置](settings.gradle.kts)。消费工程无需发布任何本地构件。

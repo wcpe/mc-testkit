@@ -154,9 +154,11 @@ mcTestkit {
 
 **机器人运行时选择**。省略实现声明或在 `bot` 内调用 `mineflayer()` 均沿用脚本路径。一个 `bot` 只能显式选择一次运行时。原生和脚本运行时不能在同一场景混用。
 
-**直连原生机器人（FR-37）**。在单个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.35.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后按声明顺序执行 `waitReady()`、`switchItem(slot: Int)`、`command(text: String)` 和 `waitMessage(text, timeoutMs, kind, contains)`。声明消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem` 与 `command` 支持可选的 `timeoutMs`。`step` 只分派内置动作。旧的单参数方法继续可用。
+**直连原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.35.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem` 与 `command` 支持可选的 `timeoutMs`。`step` 只分派内置动作。旧的单参数方法继续可用。
 
 控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令或消息能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
+
+**并行角色与屏障**。直连单后端的 mcbot 场景可并行执行多个角色。场景内用 `barrier("name")` 声明参与者与时限，在每个参与角色的 `mcbot` 块中调用 `awaitBarrier("name")`。参与者使用展开后的标识，如 `worker-1`、`worker-2`、`worker-3`。同名屏障可分轮复用。详见[多角色声明、取消及真服验收](specs/fr-37-parallel-barriers.md)。
 
 **bot 原版 OP 提权（`bot { op = true }`，FR-29，[ADR-0027](adr/0027-bot-command-channels.md)）**：`BotSpec` 新增显式开关 `op`，默认 `false`。开启后框架在**起服前**按该 bot 的用户名写后端运行目录的 `ops.json`，机器人就能以**普通玩家身份**执行需要权限的命令，且完整走一遍服务端的玩家权限检查路径（`PlayerCommandPreprocessEvent`、权限节点校验、指令拦截都会真的被过一遍）：
 

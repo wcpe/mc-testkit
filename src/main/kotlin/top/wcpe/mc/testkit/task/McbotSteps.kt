@@ -17,6 +17,7 @@ internal class McbotSteps(
     private val client: McbotClient,
     private val scenario: String,
     private val actions: List<McbotStep>,
+    private val barriers: ScenarioBarrierRegistry = ScenarioBarrierRegistry(emptyList()),
     private val remaining: () -> Long,
 ) {
     private val firstWait = actions.indexOfFirst { it is McbotStep.Wait }
@@ -26,6 +27,13 @@ internal class McbotSteps(
         val budget = minOf(remaining(), limit)
         if (budget <= 0) throw TimeoutException("mcbot 动作已超时")
         return budget
+    }
+
+    // 屏障只协调本地线程，回复可能在同伴尚未到齐时到达。游标必须取自动作之前。
+    private fun followedByMessage(index: Int): Boolean {
+        var next = index + 1
+        while (actions.getOrNull(next) is McbotStep.Barrier) next++
+        return actions.getOrNull(next) is McbotStep.WaitMessage
     }
 
     private inline fun <T> atStep(id: String, index: Int, block: () -> T): T {
@@ -49,7 +57,7 @@ internal class McbotSteps(
                 atStep(id, index) {
                     // 取游标与随后发出的动作共用一个步骤时限，不能复用动作前的旧回复。
                     var limit = step.timeoutMs
-                    if (stream != null && step !is McbotStep.Wait && actions.getOrNull(index + 1) is McbotStep.WaitMessage) {
+                    if (stream != null && step !is McbotStep.Wait && step !is McbotStep.Barrier && followedByMessage(index)) {
                         val start = System.nanoTime()
                         cursor = maxOf(cursor, client.messageCursor(stream, timeout(minOf(limit, CONTROL_TIMEOUT_MS))))
                         limit -= TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
@@ -60,6 +68,10 @@ internal class McbotSteps(
                         is McbotStep.Chat -> client.chat(id, step.text, timeout(limit), stream, session)
                         is McbotStep.MoveTo -> client.moveTo(id, step.x, step.y, step.z, step.radius, timeout(limit), stream, session)
                         is McbotStep.Look -> client.look(id, step.yaw, step.pitch, timeout(limit), stream, session)
+                        is McbotStep.Barrier -> {
+                            check(client.session(id) === session) { "屏障连接已失效" }
+                            barriers.await(step.name, id, session.generation, step.round, timeout(limit))
+                        }
                         is McbotStep.Wait -> {
                             val match = when (step) {
                                 is McbotStep.WaitReady -> McbotMatch("${McTestkitControlProtocol.READY}:$scenario")
@@ -77,7 +89,7 @@ internal class McbotSteps(
             if (stream != null && !Thread.currentThread().isInterrupted) {
                 try {
                     client.unsubscribeMessages(stream, timeout())
-                    info("mcbot 消息订阅已结束，收到 ${stream.delivered} 条，丢弃 ${stream.dropped} 条")
+                    info("mcbot 角色 $id 消息订阅已结束，收到 ${stream.delivered} 条，丢弃 ${stream.dropped} 条")
                 } catch (e: Exception) {
                     if (failure == null) throw e
                     failure.addSuppressed(e)

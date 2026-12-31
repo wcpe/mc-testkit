@@ -419,6 +419,19 @@ class ScenarioSpec(val name: String) : java.io.Serializable {
 
     private val mutableBots = mutableListOf<BotSpec>()
 
+    private val mutableBarriers = linkedMapOf<String, BarrierSpec>()
+
+    /** 场景级并行屏障声明。屏障只保存声明数据，执行期由编排层按需创建 ScenarioBarrier。 */
+    fun barrier(name: String, configure: BarrierSpec.() -> Unit) {
+        require(name.isNotBlank() && name.length <= 128 && name.all { it.isLetterOrDigit() || it in "._-" }) {
+            "屏障名称无效"
+        }
+        require(name !in mutableBarriers) { "屏障 $name 重复声明" }
+        mutableBarriers[name] = BarrierSpec(name).apply(configure).also { it.validate() }
+    }
+
+    val barriers: List<BarrierSpec> get() = mutableBarriers.values.toList()
+
     /** 该场景声明的全部机器人驱动（按声明顺序；空表示无机器人，仅 prepare + verify，单场景多 bot）。 */
     val botSpecs: List<BotSpec> get() = mutableBots.toList()
 

@@ -1,6 +1,7 @@
 package top.wcpe.mc.testkit.task
 
 import top.wcpe.mc.testkit.contract.McTestkitEnv
+import top.wcpe.mc.testkit.dsl.BarrierSpec
 import top.wcpe.mc.testkit.dsl.BotSpec
 
 /**
@@ -73,6 +74,26 @@ object BotProcessPlanner {
         val plans = expand(scenarioName, bots)
         firstDuplicate(plans.map { it.key })?.let { return "bot 日志/pid 标识「$it」重复" }
         firstDuplicate(plans.map { it.username })?.let { return "bot 用户名「$it」重复" }
+        return null
+    }
+
+    /**
+     * 校验屏障参与者是否来自同一场景的实际展开计划。
+     *
+     * 屏障按展开的身份计数。这样 `count = 3` 会明确展开成
+     * `worker-1`、`worker-2`、`worker-3`，并且屏障不会因为角色名相同而把三个连接合并成一个参与者。
+     */
+    internal fun firstBarrierConflict(
+        scenarioName: String,
+        bots: List<BotSpec>,
+        barriers: List<BarrierSpec>,
+    ): String? {
+        if (barriers.isEmpty()) return null
+        val planned = expand(scenarioName, bots).map { it.key }.toSet()
+        barriers.forEach { barrier ->
+            val missing = barrier.participantNames.firstOrNull { it !in planned }
+            if (missing != null) return "屏障「${barrier.name}」引用了不存在的 bot 参与者「$missing」"
+        }
         return null
     }
 

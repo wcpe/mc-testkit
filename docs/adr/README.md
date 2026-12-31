@@ -35,6 +35,8 @@
 
 [ADR-0032](0032-kotlin-mcbot-runtime.md) 直连 Bot 可选 Kotlin 控制的 mcbot（已接受）
 
+[ADR-0033](0033-mcbot-multiple-roles.md) 直连场景共享 mcbot 进程
+
 > 模板：状态 / 背景 / 决策 / 理由 / 后果 / 备选方案。
 
 > **别慌通读**：ADR 有意稀少（只为重大决策写），理解现状看 [`../ARCHITECTURE.md`](../ARCHITECTURE.md)，ADR 只按需查"为什么"；被取代的归档不打扰，当前架构 = 未取代的活跃集。增长过快是滥写信号——日常变更归 PRD 状态列 + CHANGELOG。

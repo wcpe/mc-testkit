@@ -1,0 +1,8 @@
+name: MultiRoleProbe
+version: 1.0.0
+main: probe.MultiRoleProbe
+api-version: '1.20'
+folia-supported: true
+commands:
+  rolecheck:
+    description: 记录当前玩家的实际槽位和所在轮次

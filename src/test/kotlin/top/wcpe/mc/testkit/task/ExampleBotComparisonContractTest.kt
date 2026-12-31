@@ -16,6 +16,9 @@ class ExampleBotComparisonContractTest {
     @Test
     @DisplayName("同一示例任务按运行时选择依赖，纯原生路径无需准备脚本或安装依赖")
     fun checksBothRuntimeGraphs() {
+        // Windows 的系统临时目录可能使用短路径。将锁文件放在工程内的规范路径，
+        // 同时隔离两个运行时的项目缓存，避免让 Gradle 在 API 输入目录内清理自己的锁。
+        val cacheRoot = File("build/test-project-cache/example-bot-comparison").canonicalFile
         fun graph(driver: String) = GradleRunner.create()
             .withProjectDir(File("src/test/fixtures/example-bot-comparison"))
             .withEnvironment(System.getenv() + ("NATIVE_PROBE_API_DIR" to temp.absolutePath))
@@ -26,7 +29,7 @@ class ExampleBotComparisonContractTest {
                 "--offline",
                 "--max-workers=1",
                 "--project-cache-dir",
-                temp.resolve("cache").absolutePath,
+                cacheRoot.resolve(driver).absolutePath,
                 "--dry-run",
             ).build().output
 

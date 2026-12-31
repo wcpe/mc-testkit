@@ -1,6 +1,8 @@
 # Kotlin 直连 mcbot
 
-使用支持 FR-37 的本地插件，在既有 `scenario` 中声明以下 Bot。若工程使用发布版，请先确认已包含此 DSL。消费工程仍需提供自己的服务端桩。
+首次接入可直接复制[独立 Kotlin 消费模板](../../template/README.md)，使用已发布的插件 0.27.0 和 mcbot v0.35.0。模板提供单人聊天和[多角色对照](fr-37-multi-bot-comparison.md)，包含安装、离线预置、能力诊断和切回 Mineflayer 的步骤。模板显式选择 mcbot，不改变插件在旧工程中的默认行为。
+
+也可在已有工程中声明以下自定义场景，消费方需提供对应的服务端桩。
 
 ```kotlin
 mcTestkit {

@@ -158,7 +158,9 @@ mcTestkit {
 
 控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令或消息能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
 
-**并行角色与屏障**。直连单后端的 mcbot 场景可并行执行多个角色。场景内用 `barrier("name")` 声明参与者与时限，在每个参与角色的 `mcbot` 块中调用 `awaitBarrier("name")`。参与者使用展开后的标识，如 `worker-1`、`worker-2`、`worker-3`。同名屏障可分轮复用。详见[多角色声明、取消及真服验收](specs/fr-37-parallel-barriers.md)。
+[独立消费模板](../template/README.md)提供单人和多角色任务。`-Ptarget`、`-Pruntime`、`-Pprofile`、`-PmcbotVersion`、`-PmcbotBin`、`-PserverFiles`、`-PtestPort` 由示例构建脚本读取，仅在这个模板中生效。其他工程可在 `mcbot { }` 中设置 `version` 和 `executable`。
+
+**并行角色与屏障**。直连单后端的 mcbot 场景可并行执行多个角色。场景内用 `barrier("name")` 声明参与者与时限，在每个参与角色的 `mcbot` 块中调用 `awaitBarrier("name")`。参与者使用展开后的标识，如 `worker-1`、`worker-2`、`worker-3`。同名屏障可分轮复用。详见[多角色声明、取消及真服验收](specs/fr-37-parallel-barriers.md)。[multi-bot 对照模板](specs/fr-37-multi-bot-comparison.md)另由服务端检查全员在线时长和真实退出，屏障完成本身不能判定成功。
 
 **bot 原版 OP 提权（`bot { op = true }`，FR-29，[ADR-0027](adr/0027-bot-command-channels.md)）**：`BotSpec` 新增显式开关 `op`，默认 `false`。开启后框架在**起服前**按该 bot 的用户名写后端运行目录的 `ops.json`，机器人就能以**普通玩家身份**执行需要权限的命令，且完整走一遍服务端的玩家权限检查路径（`PlayerCommandPreprocessEvent`、权限节点校验、指令拦截都会真的被过一遍）：
 

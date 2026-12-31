@@ -31,7 +31,7 @@ enum class ScenarioName(val id: String) {
     /** 持续压测示例场景（压测编排）：核对本服名单与每人的分桶汇总，不推断业务不变量。 */
     CONTINUOUS_STRESS("continuous-stress"),
 
-    /** 单场景多 bot 示例场景（单场景多 bot）：窗口末核对本轮计划名单、入服身份和在线状态。 */
+    /** 按本轮身份核对入服、实际槽位、共同在线窗口与逐人离场。 */
     MULTI_BOT("multi-bot"),
 
     /** 崩溃接管 fallback 示例场景（崩溃接管）：默认后端收崩溃触发即模拟宕机；bot 经代理回退到存活后端、确认到达即 PASS（薄示例）。 */

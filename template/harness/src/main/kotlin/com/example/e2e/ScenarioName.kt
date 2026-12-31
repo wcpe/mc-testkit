@@ -25,6 +25,12 @@ enum class ScenarioName(val id: String) {
     /** 机器人驱动示例场景：桩发就绪信号，核对同一玩家的指定聊天。 */
     EXAMPLE_BOT("example-bot"),
 
+    /** 原始插件消息双向往返示例。 */
+    PLUGIN_PAYLOAD("plugin-payload"),
+
+    /** console 命令回执示例，最终由服务端世界状态判定。 */
+    EXEC_COMMAND_DEMO("exec-command-demo"),
+
     /** 跨服集群示例场景（集群编排）：桩对称——入服发就绪信号、收到机器人切换确认标记即 PASS。 */
     CROSS_SERVER("cross-server"),
 

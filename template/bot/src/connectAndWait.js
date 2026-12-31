@@ -6,6 +6,7 @@
 
 const { runBot } = require('@wcpe/mc-testkit-bot')
 const runExampleBot = require('./scenarios/exampleBot')
+const runPluginPayload = require('./scenarios/pluginPayload')
 const runCrossServer = require('./scenarios/crossServerBot')
 const runContinuousStress = require('./scenarios/continuousStress')
 const runMultiBot = require('./scenarios/multiBot')
@@ -18,6 +19,7 @@ const runQuitReconnect = require('./scenarios/quitReconnect')
 runBot({
   scenarios: {
     'example-bot': runExampleBot,
+    'plugin-payload': runPluginPayload,
     'cross-server': runCrossServer,
     'continuous-stress': runContinuousStress,
     'multi-bot': runMultiBot,

@@ -33,7 +33,7 @@ module.exports = async function runExecCommandDemo(context) {
     `E2E_READY:${config.action}`
   )
 
-  const result = await execCommand(bot, 'time set day')
+  const result = await execCommand(bot, 'gamerule doDaylightCycle false')
   if (!result.ok) {
     // 失败不抛：脚本里直接判 ok 即可。真实场景应在这里打日志并由桩侧判 FAIL。
     log(`命令执行失败: ${result.output}`)

@@ -43,7 +43,7 @@ mcTestkit {
 
 **机器人与判定**
 - [直接运行消费模板](template/README.md)。复制 `template/` 后在副本根目录用 `sh harness/gradlew e2eExampleBotWithBot` 或 `sh harness/gradlew e2eMultiBotWithBot` 启动。Windows 使用 `.\harness\gradlew.bat`。模板显式选择 mcbot，无需 Node.js 和 Go。
-- 机器人默认使用 Mineflayer。直连单后端场景可选 [Kotlin 控制 mcbot](docs/specs/fr-37-native-bot.md)，默认使用 `v0.35.0`，支持 `waitReady()` 和 `waitMessage()`，由服务端结果文件判定 PASS/FAIL
+- 机器人默认使用 Mineflayer。直连单后端场景可选 [Kotlin 控制 mcbot](docs/specs/fr-37-native-bot.md)，默认使用 `v0.35.0`，支持 `waitReady()`、`waitMessage()` 和能力预检。插件消息场景使用独立的二进制频道 API，并由服务端结果文件判定 PASS/FAIL
 - [多角色双运行时对照](docs/specs/fr-37-multi-bot-comparison.md)覆盖三人同质和不同槽位的角色组合，由 Harness 验证共同在线与逐人离场。
 - 固化环境契约：`server.properties`、代理 YAML 深合并、经代理固定 bot 协议版本
 - 每后端身份注入（`MC_TESTKIT_E2E_BACKEND_NAME`），便于 per-backend 派生 `server-id`

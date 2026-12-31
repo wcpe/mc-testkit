@@ -96,6 +96,8 @@ class McbotSpec : Serializable {
                     timeoutMs ?: ACTION_TIMEOUT_MS,
                 )
             }
+            "registerChannel" -> registerChannel(argument.orEmpty(), timeoutMs ?: ACTION_TIMEOUT_MS)
+            "unregisterChannel" -> unregisterChannel(argument.orEmpty(), timeoutMs ?: ACTION_TIMEOUT_MS)
             "barrier", "awaitBarrier" -> awaitBarrier(argument.orEmpty(), timeoutMs ?: MAX_TIMEOUT_MS)
             else -> invalid("step", "未知动作")
         }
@@ -121,6 +123,59 @@ class McbotSpec : Serializable {
     ) {
         if (text.isBlank() || text.toByteArray().size > 1024) invalid("waitMessage", "匹配文本须非空且不超过 1024 个 UTF-8 字节")
         steps.add(McbotStep.WaitMessage(text, kind, contains, checkedTimeout("waitMessage", timeoutMs)))
+    }
+
+    /** 声明服务端插件消息频道。频道只允许公开的 namespaced key，不记录原始业务内容。 */
+    fun registerChannel(channel: String, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        steps.add(McbotStep.RegisterChannel(validChannel(channel), checkedTimeout("registerChannel", timeoutMs)))
+    }
+
+    fun unregisterChannel(channel: String, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        steps.add(McbotStep.UnregisterChannel(validChannel(channel), checkedTimeout("unregisterChannel", timeoutMs)))
+    }
+
+    /** 发送原始插件消息。业务是否生效仍由服务端 Harness 判定。 */
+    fun sendPayload(channel: String, data: ByteArray, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        val value = data.copyOf()
+        require(value.size <= MAX_PAYLOAD_BYTES) { "sendPayload 数据不能超过 $MAX_PAYLOAD_BYTES 字节" }
+        steps.add(McbotStep.SendPayload(validChannel(channel), value, checkedTimeout("sendPayload", timeoutMs)))
+    }
+
+    /** 等待指定频道的原始字节。传入 expected 时按字节精确匹配。 */
+    fun waitPayload(channel: String, expected: ByteArray? = null, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        val value = expected?.copyOf()
+        require(value == null || value.size <= MAX_PAYLOAD_BYTES) {
+            "waitPayload 匹配数据不能超过 $MAX_PAYLOAD_BYTES 字节"
+        }
+        steps.add(McbotStep.WaitPayload(validChannel(channel), value, checkedTimeout("waitPayload", timeoutMs)))
+    }
+
+    /** 以服务端 console 身份执行一条命令，回执仍由服务端通道鉴权和判定。 */
+    fun execCommand(text: String, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        val command = text.removePrefix("/")
+        if (command.isBlank() || command.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+            invalid("execCommand", "命令必须是非空单行文本")
+        }
+        steps.add(McbotStep.ExecCommand(command, checkedTimeout("execCommand", timeoutMs)))
+    }
+
+    /** 按声明顺序执行多条 console 命令，任何一条失败都会停止后续命令。 */
+    fun execCommands(commands: List<String>, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        if (commands.isEmpty()) invalid("execCommands", "命令列表不能为空")
+        commands.forEach { execCommand(it, timeoutMs) }
+    }
+
+    /** 等待 mcbot 从服务端收到位置校正，不以本地预测位置代替权威状态。 */
+    fun waitPositionCorrection(timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        steps.add(McbotStep.WaitPositionCorrection(checkedTimeout("waitPositionCorrection", timeoutMs)))
+    }
+
+    /** 轮询 mcbot 的服务端权威状态快照，直到位置进入目标误差范围。 */
+    fun waitStateAt(x: Double, y: Double, z: Double, radius: Double = 0.6, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        if (!listOf(x, y, z, radius).all(Double::isFinite) || radius < 0.0) {
+            invalid("waitStateAt", "位置或半径无效")
+        }
+        steps.add(McbotStep.WaitStateAt(x, y, z, radius, checkedTimeout("waitStateAt", timeoutMs)))
     }
 
     /** 请求切换快捷栏，最终槽位由服务端确认。 */
@@ -184,6 +239,21 @@ class McbotSpec : Serializable {
         return value
     }
 
+    private fun validChannel(channel: String): String {
+        require(
+            channel.length in 3..MAX_CHANNEL_BYTES &&
+                channel.matches(Regex("[a-z0-9_.-]+:[a-z0-9_./-]+")),
+        ) {
+            "插件频道必须是合法的 namespaced key"
+        }
+        return channel
+    }
+
+    private companion object {
+        const val MAX_CHANNEL_BYTES = 128
+        const val MAX_PAYLOAD_BYTES = 32767
+    }
+
     internal fun invalid(action: String, reason: String): Nothing =
         throw InvalidDeclaration("${stepLocation(scenarioName, roleName, steps.size, action)} $reason")
 
@@ -202,6 +272,13 @@ internal sealed interface McbotStep : Serializable {
             is Chat -> "chat"
             is MoveTo -> "moveTo"
             is Look -> "look"
+            is RegisterChannel -> "registerChannel"
+            is UnregisterChannel -> "unregisterChannel"
+            is SendPayload -> "sendPayload"
+            is WaitPayload -> "waitPayload"
+            is ExecCommand -> "execCommand"
+            is WaitPositionCorrection -> "waitPositionCorrection"
+            is WaitStateAt -> "waitStateAt"
             is Barrier -> "awaitBarrier"
         }
 
@@ -219,5 +296,26 @@ internal sealed interface McbotStep : Serializable {
         override val timeoutMs: Long = ACTION_TIMEOUT_MS,
     ) : McbotStep
     class Look(val yaw: Double, val pitch: Double, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class RegisterChannel(val channel: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class UnregisterChannel(val channel: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class SendPayload(
+        val channel: String,
+        val data: ByteArray,
+        override val timeoutMs: Long = ACTION_TIMEOUT_MS,
+    ) : McbotStep
+    class WaitPayload(
+        val channel: String,
+        val expected: ByteArray?,
+        override val timeoutMs: Long = ACTION_TIMEOUT_MS,
+    ) : McbotStep
+    class ExecCommand(val text: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class WaitPositionCorrection(override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class WaitStateAt(
+        val x: Double,
+        val y: Double,
+        val z: Double,
+        val radius: Double,
+        override val timeoutMs: Long = ACTION_TIMEOUT_MS,
+    ) : McbotStep
     class Barrier(val name: String, val round: Long, override val timeoutMs: Long) : McbotStep
 }

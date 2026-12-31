@@ -3,9 +3,12 @@ package top.wcpe.mc.testkit.bot.mcbot.ipc
 internal const val IPC_VERSION = 1L
 internal val requiredActions = listOf("switch_item", "command")
 internal val playerActions = listOf("chat", "look", "move_to")
+internal val payloadActions = listOf("register_channel", "unregister_channel", "send_payload")
+internal val telemetryRequirements = listOf("telemetry:position_correction", "telemetry:block_change", "state")
 
 internal const val WAIT_MESSAGE = "wait_message"
 internal val messageActions = requiredActions + playerActions + WAIT_MESSAGE
+internal val ipcActions = messageActions + payloadActions + telemetryRequirements
 private val lifecycleEvents = listOf("login", "connected", "spawned", "respawned", "disconnected")
 private val messageEvents = listOf("message", "subscribed", "unsubscribed")
 
@@ -72,11 +75,23 @@ private fun Map<*, *>.checkEvents(stage: String, required: Set<String>) {
             "mcbot $stage 缺少消息订阅或历史能力，请使用 v0.35.0 或更高版本"
         }
     }
+    if (required.any { it in payloadActions }) {
+        requireEvent("payload")
+        val categories = (this["event_stream"] as? Map<*, *>)?.get("categories") as? List<*>
+        check(categories?.contains("payload") == true) { "mcbot 缺少插件消息订阅能力，请使用支持 IPC payload 的固定发行版" }
+    }
+    required.filter { it in telemetryRequirements }.forEach { requirement ->
+        requireEvent("telemetry")
+        val category = requirement.removePrefix("telemetry:")
+        val categories = (this["event_stream"] as? Map<*, *>)?.get("categories") as? List<*>
+        check(categories?.contains(category) == true) { "mcbot 缺少 $category 遥测能力，请使用支持状态订阅的固定发行版" }
+    }
 }
 
 private fun Map<*, *>.checkActions(stage: String, required: Set<String>, connected: Boolean) {
     val actions = (this["actions"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
     for (name in required) {
+        if (name in telemetryRequirements) continue
         val action = actions.singleOrNull { it["name"] == name }
         check(action != null && action["protocol_supported"] == true && action["supports_async"] == true) {
             "mcbot $stage 缺少 $name 异步动作能力 (ACTION_UNSUPPORTED)"

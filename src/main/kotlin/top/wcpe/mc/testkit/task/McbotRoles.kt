@@ -27,6 +27,7 @@ internal class McbotRoles(
     private val protocol: Int,
     specs: List<BarrierSpec>,
     timeoutSeconds: Long,
+    private val commandToken: String = "",
     private val info: (String) -> Unit,
 ) {
     private val barriers = ScenarioBarrierRegistry(specs)
@@ -83,7 +84,7 @@ internal class McbotRoles(
     private fun execute(role: NativeRole) {
         val spec = role.spec
         val actions = spec.actions
-        val steps = McbotSteps(client, scenario, actions, barriers) {
+        val steps = McbotSteps(client, scenario, actions, barriers, commandToken) {
             if (outcome.isDone) throw CancellationException("mcbot 场景已停止")
             remaining()
         }

@@ -1,6 +1,6 @@
 'use strict'
 
-const { waitForMessage, sendChatSafely } = require('@wcpe/mc-testkit-bot/lib/messages')
+const { waitForMessage } = require('@wcpe/mc-testkit-bot/lib/messages')
 const { execCommand, execCommands } = require('@wcpe/mc-testkit-bot/lib/exec')
 
 // bot 命令通道**实机自检**驱动（FR-29 / FR-30 / FR-31，ADR-0027）。
@@ -12,7 +12,7 @@ const { execCommand, execCommands } = require('@wcpe/mc-testkit-bot/lib/exec')
 //   ② `output` 到底拿不拿得到真实业务输出（这是本驱动存在的首要理由：不能靠推测）
 //   ③ `bot { op = true }` 写进 ops.json 的条目是否真的让玩家以 OP 身份执行了命令
 //
-// 两段验证都过才回 PASS 标记；任何一段失败都回 FAIL 并带具体原因，不静默。
+// 两段验证只提供客户端诊断，最终 PASS/FAIL 由服务端 Harness 根据真实状态判定。
 module.exports = async function runBotCommand(context) {
   const { bot, config, log } = context
 
@@ -80,18 +80,11 @@ module.exports = async function runBotCommand(context) {
     evidence.push(`玩家命令生效：${opProbe.output}`)
   }
 
-  // ── 回传结论 ──
-  // 结论经聊天帧回传，而原版 chat 单包上限 256 字符：超长的包会在服务端解码期被丢弃并断开玩家，
-  // 表现为「桩一直等到超时、日志里只有一条 mineflayer kicked」。故走 sendChatSafely 截断。
+  // 客户端只保留诊断，不能发送 PASS/FAIL 聊天标记。最终结论由服务端 PlayerQuitEvent
+  // 按世界规则和玩家游戏模式判定，防止伪造聊天直接写 PASS。
   const detail = failures.length === 0 ? evidence.join(' ; ') : failures.join(' ; ')
-
-  if (failures.length === 0) {
-    log(`命令通道自检全部通过：${detail}`)
-    sendChatSafely(bot, 'E2E_BOT_COMMAND_PASS:', detail)
-  } else {
-    log(`命令通道自检失败：${detail}`)
-    sendChatSafely(bot, 'E2E_BOT_COMMAND_FAIL:', detail)
-  }
+  log(`命令通道客户端诊断：${detail}`)
+  bot.quit()
 }
 
 /**

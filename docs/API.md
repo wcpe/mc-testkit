@@ -154,9 +154,9 @@ mcTestkit {
 
 **机器人运行时选择**。省略实现声明或在 `bot` 内调用 `mineflayer()` 均沿用脚本路径。一个 `bot` 只能显式选择一次运行时。原生和脚本运行时不能在同一场景混用。
 
-**直连原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.35.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem` 与 `command` 支持可选的 `timeoutMs`。`step` 只分派内置动作。旧的单参数方法继续可用。
+**直连原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.35.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`registerChannel(...)`、`unregisterChannel(...)`、`sendPayload(...)`、`waitPayload(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息或插件消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem`、`command` 和插件消息动作支持可选的 `timeoutMs`。`step` 只分派文本参数动作，二进制插件消息使用类型安全的方法。旧的单参数方法继续可用。
 
-控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令或消息能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
+控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令、消息、插件频道或 console 命令能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
 
 [独立消费模板](../template/README.md)提供单人和多角色任务。`-Ptarget`、`-Pruntime`、`-Pprofile`、`-PmcbotVersion`、`-PmcbotBin`、`-PserverFiles`、`-PtestPort` 由示例构建脚本读取，仅在这个模板中生效。其他工程可在 `mcbot { }` 中设置 `version` 和 `executable`。
 
@@ -432,6 +432,8 @@ dependencies {
 **旧服务端降级**：该 API 自 Paper 1.16 起提供；纯 Spigot / 更早的 Paper 上不存在，此时回退到真实 console 发送者，`<output>` 退化为**执行结果说明**（命令未被接受的原因 / 抛出的异常类型与消息），业务输出只留在服务端控制台日志。回退是降级而非失败：命令照常执行。桩用反射调用它，避免在缺该方法的服务端上抛 `NoSuchMethodError` 把降级变成崩溃。
 
 **机器人侧**：`@wcpe/mc-testkit-bot/lib/commands` 提供通信原语 `sendCommandPayload(bot, id, command)`（令牌默认读 `MC_TESTKIT_E2E_CMD_TOKEN`，也可显式传第 4 参） / `waitForCommandResult(bot, id, timeoutMs)`。它在首次发送前调用 mineflayer 的 `registerChannel(name, parser, custom=true)` 声明通道——**这一步不能省**：服务端把回执发给某个玩家前会检查该玩家是否声明过接收这个通道（已核对 Paper 1.20.1 / 1.20.4 的 `CraftPlayer.sendPluginMessage`；旧版服务端未逐一核对，但声明通道是协议标准动作，对旧版同样必需），未声明则**静默丢弃**，机器人侧只会看到超时。「发命令 → 拿到结构化结果」的高层封装见 §3.4.2，本层不做、也不替调用方重试。
+
+Kotlin 原生路径使用 `execCommand` / `execCommands`，不把令牌放入场景声明。客户端回执只用于推进步骤和报告诊断，PASS/FAIL 必须由服务端 Harness 根据实际世界状态、玩家权限和真实离场写出。
 
 **版本**：需要桩升级 `harness-core` 才有这条能力（旧桩照常工作，只是没有它）。通道对 1.8–1.21 的协议线形态一致（包名 `custom_payload`、字段 `channel` + `data`），无需按版本分支。
 

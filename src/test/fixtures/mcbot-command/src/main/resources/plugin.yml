@@ -1,0 +1,5 @@
+name: McbotCommandProbe
+version: 1.0.0
+main: probe.CommandProbe
+api-version: '1.20'
+folia-supported: true

@@ -11,13 +11,13 @@ module.exports = async function runExampleBot(context) {
   const { bot, config, log } = context
 
   // 等待桩的就绪信号（对齐 mc-testkit 冻结控制协议 E2E_READY，docs/API.md §3.4）
-  const readyMessage = await waitForMessage(
+  await waitForMessage(
     bot,
-    (text) => text.includes(`E2E_READY:${config.action}`),
+    (text) => text === `E2E_READY:${config.action}`,
     config.readyTimeoutMs,
     `E2E_READY:${config.action}`
   )
-  log(`收到就绪信号: ${readyMessage}`)
+  log('已收到本场景的就绪信号')
 
   // 示例「驱动动作」：发一条聊天。真实场景把这里换成实际玩家操作。
   bot.chat('mc-testkit example bot says hello')

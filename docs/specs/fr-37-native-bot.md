@@ -97,7 +97,7 @@ mcTestkit {
 
 ## 在本仓库运行真服验收
 
-[多角色屏障](fr-37-parallel-barriers.md)使用真实的 Gradle 任务。
+[单人模板对照](fr-37-example-bot-comparison.md)与[多角色屏障](fr-37-parallel-barriers.md)使用真实的 Gradle 任务。
 
 ### chat、look、moveTo 真服 Harness
 

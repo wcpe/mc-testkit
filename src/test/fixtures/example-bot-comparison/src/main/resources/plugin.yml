@@ -1,0 +1,5 @@
+name: ExampleBotProbe
+version: 1.0.0
+main: probe.ExampleBotProbe
+api-version: '1.20'
+folia-supported: true

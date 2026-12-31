@@ -4,7 +4,10 @@ import com.pty4j.PtyProcess
 import com.pty4j.PtyProcessBuilder
 import com.pty4j.WinSize
 import java.io.File
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
 
 /**
  * pty4j 伪终端底座，负责启动、探测和调整伪终端尺寸。
@@ -68,6 +71,7 @@ internal object PseudoTerminal {
                 ok
             }
             .getOrElse { ex ->
+                if (ex is InterruptedException) Thread.currentThread().interrupt()
                 logger("PTY 分配器不可用：${ex.message ?: ex.javaClass.simpleName}")
                 false
             }
@@ -87,12 +91,30 @@ internal object PseudoTerminal {
     /** 默认探测：真实起一个 PTY 进程、读输出、限时等待。 */
     private fun runProbe(command: List<String>): CommandResult {
         val process = start(command, directory = File(System.getProperty("java.io.tmpdir")), environment = System.getenv())
-        val output = process.inputStream.bufferedReader().use { it.readText() }
-        if (!process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            process.destroyForcibly()
-            return CommandResult(-1, "探测超时")
+        return collectProbe(process, TimeUnit.SECONDS.toMillis(COMMAND_TIMEOUT_SECONDS))
+    }
+
+    // Windows 的 PTY 读端可能晚于子进程收到 EOF。读管道和等退出共用同一时限，不能先无限读完再计时。
+    internal fun collectProbe(process: Process, timeoutMs: Long): CommandResult {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val input = process.inputStream
+        val read = FutureTask { input.bufferedReader().use { it.readText() } }
+        val reader = thread(name = "mc-testkit-pty-probe", isDaemon = true) { read.run() }
+        try {
+            if (!process.waitFor(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                return CommandResult(-1, "探测进程超时")
+            }
+            val output = read.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+            return CommandResult(process.exitValue(), output)
+        } catch (_: TimeoutException) {
+            return CommandResult(-1, "探测输出超时")
+        } finally {
+            if (process.isAlive) process.destroyForcibly().waitFor(1, TimeUnit.SECONDS)
+            read.cancel(true)
+            // 直接关闭底层流，避免等待 BufferedReader 在阻塞读取时持有的锁。
+            runCatching { input.close() }
+            reader.join(1000)
         }
-        return CommandResult(process.exitValue(), output)
     }
 
     private fun javaExecutable(): String {

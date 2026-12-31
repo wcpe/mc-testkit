@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Timeout
 import java.io.File
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -80,6 +82,47 @@ class PseudoTerminalTest {
         val messages = mutableListOf<String>()
         val available = PseudoTerminal.isAvailable(messages::add)
         assertTrue(available || messages.any { it.contains("pty4j") || it.contains("PTY") })
+    }
+
+    @Test
+    @Timeout(10)
+    @DisplayName("探测子进程已退出但管道迟迟没有文件尾时仍须按时返回并关闭读端")
+    fun boundsReadAfterProbeExit() {
+        PipedOutputStream().use { writer ->
+            val input = PipedInputStream(writer)
+            val process = object : Process() {
+                override fun getInputStream() = input
+                override fun getOutputStream() = error("无需标准输入")
+                override fun getErrorStream() = error("标准错误已合并")
+                override fun waitFor() = 0
+                override fun exitValue() = 0
+                override fun destroy() = error("不能重复停止已经退出的进程")
+            }
+            val result = PseudoTerminal.collectProbe(process, 200)
+            assertEquals(-1, result.exitCode)
+            assertTrue("输出超时" in result.output)
+            kotlin.test.assertFailsWith<java.io.IOException> { writer.write(1) }
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    @DisplayName("无输出且未退出的探测进程在时限后须被回收")
+    fun stopsSilentProbeOnTimeout() {
+        val process = ProcessBuilder(
+            javaExecutable(),
+            "-cp",
+            System.getProperty("java.class.path"),
+            PtySleepProbeMain::class.java.name,
+        ).start()
+        try {
+            val result = PseudoTerminal.collectProbe(process, 500)
+            assertEquals(-1, result.exitCode)
+            assertTrue("进程超时" in result.output)
+            assertFalse(process.isAlive)
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+        }
     }
 
     private fun startSleepProcess(): PtyProcess {

@@ -90,6 +90,17 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
 tasks.withType<Test>().configureEach {
     useJUnitPlatform()
 
+    // TestKit 在整批执行结束后才生成 XML。逐个记录消费工程测试，方便区分慢构建和停滞。
+    beforeTest(
+        closureOf<TestDescriptor> {
+            if (className?.endsWith("FunctionalTest") == true || className?.endsWith(".RunOutputGuardTest") == true) {
+                logger.lifecycle("正在测试 ${className?.substringAfterLast('.')}.$name")
+            }
+        },
+    )
+    // 只兜底尚未指定超时的用例，保留方法或类上显式的时限。
+    systemProperty("junit.jupiter.execution.timeout.test.method.default", "5 m")
+
     // 测试会派生 JVM 子进程并按字节断言其输出落盘量；宿主 JDK_* / JAVA_TOOL_OPTIONS
     // 一旦存在，子 JVM 会先打一行「Picked up ...」横幅注记，把日志字节数抬高导致断言
     // 失真。这类变量是给宿主 JVM 用的，测试 fork 与子进程都不应继承。

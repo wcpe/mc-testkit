@@ -22,7 +22,7 @@ private val isWindows: Boolean
  * 实测两个入口名：1.8.8–1.17.1 为 `io.papermc.paperclip.Paperclip`，1.18.2+ 为
  * `io.papermc.paperclip.Main`——按包前缀识别，paperclip 变体也留在安全侧。
  */
-private const val PAPERCLIP_MAIN_CLASS_PREFIX = "io.papermc.paperclip."
+internal const val PAPERCLIP_MAIN_CLASS_PREFIX = "io.papermc.paperclip."
 
 /**
  * 消费方注入运行库的目录名（thin jar 服务端把依赖拆到这里，由启动器接进 classpath）。

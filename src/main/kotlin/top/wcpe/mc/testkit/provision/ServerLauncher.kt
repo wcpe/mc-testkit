@@ -294,7 +294,7 @@ object ServerLauncher {
      * 读不出清单（非 zip / 损坏 / 无清单项）时返回 null，交由 `java -jar` 原路径让子进程自己去报错——
      * 编排器不该因为读不出清单就拒绝启动一个原本能启动的 jar。
      */
-    private fun readMainClass(jar: File): String? = try {
+    internal fun readMainClass(jar: File): String? = try {
         JarFile(jar).use { file ->
             file.manifest?.mainAttributes?.getValue(Attributes.Name.MAIN_CLASS)?.trim()?.takeIf { it.isNotEmpty() }
         }
@@ -354,7 +354,9 @@ object ServerLauncher {
 
     private fun paperclipLaunchArgument(runDirectory: File, jar: File, key: String): String {
         val staged = provisionStagedServerJar(runDirectory, key)
-        // 长度与修改时间都一致就认为内容没变：换构建才会触发真正的拷贝。
+        // 默认后端已在计算运行库身份时形成私有启动包，直接启动同一份字节。
+        if (jar == staged) return launchArgument(runDirectory, staged)
+        // 持久目录及单独调用 provision 的场景仍沿用原有复制策略。
         val needsCopy = !staged.isFile ||
             staged.length() != jar.length() ||
             staged.lastModified() != jar.lastModified()

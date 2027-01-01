@@ -80,7 +80,7 @@
   - 解析到实际启动包后，按项目清单、全局基础种子、冷启动依次选择，日志给出来源与恢复文件数。Paperclip 启动包的库和版本清单摘要必须与实际对象一致。若原版包没有由 Loom 提供且符合下载上下文，也可以进入种子。种子路径为 `<GRADLE_USER_HOME>/caches/mc-testkit-runtime/v1/seeds/`。项目级 purge 后仍可能命中种子。完全冷启动对照应使用新的 Gradle 用户目录和新工程目录，并单独控制 Loom。不要为了做对照而清空共享对象。
   - 启动前按清单校验并补齐运行库。启动期间各后端使用私有文件，支持写时复制的文件系统可减少实际复制。不同工程并发仍应使用各自的工作目录和端口。不要把两个任务指向同一个可写运行目录。
   - 终态任务自动触发 `syncE2eRuntimeCache`，成功写入清单后释放本轮已停机后端中与共享对象逐字节相同的文件，包括 JAR、校验文件和资源，并移除框架的 Paperclip 引导副本。即使场景失败也会尝试回写。单独同步只处理与当前配置匹配、已由新版准备的目录。自定义 `runDirectory`、代理及注入目录 `server-libraries` 不参加。
-  - 使用 WCPE Loom 时，Paper 或 Folia 的 Paperclip 若声明了原版包校验值，启动前可只读复用 `<GRADLE_USER_HOME>/caches/fabric-loom/<版本>/minecraft-server.jar`。已设置 `-Dfabric.loom.cache.dir=...` 时只查该目录。保留已有运行文件，只在缺失时复制到私有临时文件，按 Paperclip 的 `META-INF/download-context` 校验 SHA-256 后使用。未命中或校验失败时保留原有启动流程。
+  - 使用 WCPE Loom 时，Paper 或 Folia 的 Paperclip 若声明了原版包校验值，启动前可只读复用 `<GRADLE_USER_HOME>/caches/fabric-loom/<版本>/minecraft-server.jar`。已设置 `-Dfabric.loom.cache.dir=...` 时只查该目录。保留已有运行文件，只在缺失时复制到私有临时文件，同时计算实际复制字节的摘要，按 Paperclip 的 `META-INF/download-context` 校验 SHA-256 后使用。未命中或校验失败时保留原有启动流程。
   - 停服时，若 Loom 仍保存内容一致的原版包，mc-testkit 不再为它写入新对象。后续清理 Loom 可能需要 Paperclip 重新下载原版包，离线使用时请保留该文件。已有的 mc-testkit 对象仍按原策略回收。Loom 的解包、映射和补丁产物不参与，清理任务也不会写入 Loom。
   - `./gradlew e2eRuntimeCacheInfo` 查看共享库对象数、字节数、种子索引数（存在不代表全部引用有效），以及本项目所有清单的引用、不同内容及缺失对象数。
   - `./gradlew purgeE2eRuntimeCache` 清理当前子项目的新清单。要让默认后端冷启动，还需在停机后清理对应运行目录。旧版目录缺少版本标记，升级后首次运行按冷启动处理。确认无人使用后再清理旧版的四个子目录，保留新版 `.index` 文件。

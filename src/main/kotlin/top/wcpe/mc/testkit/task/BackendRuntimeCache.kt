@@ -1,6 +1,9 @@
 package top.wcpe.mc.testkit.task
 
+import top.wcpe.mc.testkit.provision.PAPERCLIP_MAIN_CLASS_PREFIX
 import top.wcpe.mc.testkit.provision.ProvisionPlatform
+import top.wcpe.mc.testkit.provision.ServerLauncher
+import top.wcpe.mc.testkit.provision.copyWithDigest
 import top.wcpe.mc.testkit.provision.provisionStagedServerJar
 import top.wcpe.mc.testkit.provision.sha256
 import top.wcpe.mc.testkit.topology.ResolvedBackend
@@ -26,15 +29,17 @@ internal class BackendRuntimeCache(
     private val platform = ProvisionPlatform.fromId(backend.platform.name)
     private val overrideJar = readEnv(platform.jarEnv)?.takeIf { it.isNotBlank() }?.let(::File)
     private val overrideDigest by lazy { overrideJar?.let { if (it.isFile) it.sha256() else it.absolutePath } }
-    private val declaration by lazy {
+    private val versionOverride = platform.versionEnv?.let(readEnv)
+    private val declaration by lazy { declarationFor(overrideDigest) }
+    private fun declarationFor(source: String?): String =
         listOf(
             run.absolutePath,
             backend.name,
             backend.runtimeIdentity(),
-            platform.versionEnv?.let(readEnv),
-            overrideDigest,
+            versionOverride,
+            source,
         ).joinToString("\u0000").runtimeDigest()
-    }
+
     private val marker = run.resolve(".mc-testkit-runtime")
     private val directory = layout.persistentBackendCacheDir(backend.name)
     private fun index(scope: String) = RuntimeIndex(directory.resolve("${layout.indexPrefix()}$scope.index"), scope)
@@ -75,9 +80,32 @@ internal class BackendRuntimeCache(
         return activate(declaration, null, null)
     }
 
+    /** 将 Paperclip 的拷贝和内容识别合为一次读取，实际启动的文件就是本次绑定的副本。 */
+    fun stageLauncher(source: File, java: String, logger: (String) -> Unit): File {
+        if (ServerLauncher.readMainClass(source)?.startsWith(PAPERCLIP_MAIN_CLASS_PREFIX) != true) {
+            prepareLaunch(source, java, logger)
+            return source
+        }
+        val staged = provisionStagedServerJar(run, backend.name)
+        val digest = atomicWrite(staged) { source.canonicalFile.copyWithDigest(it) }
+        val owner = if (source == overrideJar) declarationFor(digest) else declaration
+        restoreForLaunch(staged, java, digest, owner, logger)
+        return staged
+    }
+
     /** 此时模板、钩子和插件已就位，服务端构件也已解析。清单身份使用最终字节而非快照坐标。 */
     fun prepareLaunch(launcher: File, java: String, logger: (String) -> Unit = {}): Int {
         val jarHash = if (launcher == overrideJar) checkNotNull(overrideDigest) else launcher.sha256()
+        return restoreForLaunch(launcher, java, jarHash, declaration, logger)
+    }
+
+    private fun restoreForLaunch(
+        launcher: File,
+        java: String,
+        jarHash: String,
+        owner: String,
+        logger: (String) -> Unit,
+    ): Int {
         val seedKey = backend.seedKey(jarHash, java)
         val inputs = sortedMapOf<String, String>()
         visitRuntimeFiles { path, file -> inputs[path] = file.sha256() }
@@ -85,9 +113,9 @@ internal class BackendRuntimeCache(
             .filter { it.extension == "jar" && Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) }
             .forEach { inputs["plugins/${it.name}"] = it.sha256() }
         val snapshot = inputs.entries.joinToString("\n") { (path, hash) -> "$hash $path" }
-        val scope = "$declaration:$seedKey:$snapshot".runtimeDigest()
+        val scope = "$owner:$seedKey:$snapshot".runtimeDigest()
         val seed = RuntimeSeed.from(layout, backend, seedKey, launcher)
-        return activate(scope, seed, seedKey.takeIf { seed != null }, jarHash, logger)
+        return activate(scope, seed, seedKey.takeIf { seed != null }, jarHash, logger, owner)
     }
 
     private fun activate(
@@ -96,6 +124,7 @@ internal class BackendRuntimeCache(
         seedKey: String?,
         jarHash: String? = null,
         logger: (String) -> Unit = {},
+        owner: String = declaration,
     ): Int = store.locked {
         val project = index(scope).read()?.takeIf(::usable)
         val seed = if (project == null) candidate?.restore()?.takeIf(::usable) else null
@@ -114,7 +143,7 @@ internal class BackendRuntimeCache(
         }
         entries.values.toSet().forEach { store.touch(store.blob(it)) }
         // 只有完整恢复成功才允许收尾。无标记的中间态不能回写。
-        atomicWrite(marker) { it.writeText(listOf(declaration, scope, seedKey.orEmpty(), jarHash.orEmpty()).joinToString(":")) }
+        atomicWrite(marker) { it.writeText(listOf(owner, scope, seedKey.orEmpty(), jarHash.orEmpty()).joinToString(":")) }
         val source = when {
             project != null -> "项目清单"
             seed != null -> "全局基础种子"

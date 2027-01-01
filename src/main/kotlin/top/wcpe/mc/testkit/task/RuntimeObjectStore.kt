@@ -102,12 +102,13 @@ internal class RuntimeObjectStore(private val root: File) {
 }
 
 /** 临时文件和目标同目录。不能原子提交时保留原文件，由调用方报告失败。 */
-internal fun atomicWrite(target: File, write: (File) -> Unit) {
+internal fun <T> atomicWrite(target: File, write: (File) -> T): T {
     val dir = Files.createDirectories(target.toPath().parent)
     val tmp = Files.createTempFile(dir, ".mct-", ".part")
     try {
-        write(tmp.toFile())
+        val result = write(tmp.toFile())
         Files.move(tmp, target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        return result
     } finally {
         Files.deleteIfExists(tmp)
     }

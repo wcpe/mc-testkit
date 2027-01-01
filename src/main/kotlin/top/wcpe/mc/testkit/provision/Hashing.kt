@@ -1,6 +1,8 @@
 package top.wcpe.mc.testkit.provision
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.security.MessageDigest
 
 /**
@@ -14,7 +16,7 @@ import java.security.MessageDigest
 fun File.sha256(): String {
     val digest = MessageDigest.getInstance("SHA-256")
     inputStream().use { input ->
-        val buffer = ByteArray(8192)
+        val buffer = ByteArray(HASH_BUFFER_SIZE)
         while (true) {
             val read = input.read(buffer)
             if (read < 0) break
@@ -34,3 +36,22 @@ internal fun toHexString(bytes: ByteArray): String {
     }
     return builder.toString()
 }
+
+/** 临时文件由调用方创建。只读一遍源文件，摘要绑定实际写入的字节，发布仍由调用方原子完成。 */
+internal fun File.copyWithDigest(target: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    Files.newInputStream(toPath(), NOFOLLOW_LINKS).use { input ->
+        Files.newOutputStream(target.toPath(), NOFOLLOW_LINKS).use { output ->
+            val buffer = ByteArray(HASH_BUFFER_SIZE)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                output.write(buffer, 0, n)
+                digest.update(buffer, 0, n)
+            }
+        }
+    }
+    return toHexString(digest.digest())
+}
+
+private const val HASH_BUFFER_SIZE = 64 * 1024

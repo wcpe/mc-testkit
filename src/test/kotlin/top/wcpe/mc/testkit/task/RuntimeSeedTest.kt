@@ -2,16 +2,21 @@ package top.wcpe.mc.testkit.task
 
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import top.wcpe.mc.testkit.contract.McTestkitEnv
 import top.wcpe.mc.testkit.dsl.BackendPlatform
+import top.wcpe.mc.testkit.provision.copyWithDigest
 import top.wcpe.mc.testkit.provision.provisionStagedServerJar
 import top.wcpe.mc.testkit.provision.sha256
 import top.wcpe.mc.testkit.topology.ResolvedBackend
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.util.jar.Attributes
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.jar.Manifest
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -78,6 +83,7 @@ class RuntimeSeedTest {
         }
         val file = tmp.resolve("$id.jar")
         JarOutputStream(file.outputStream(), meta).use { stream ->
+            stream.setComment("a")
             if (vanilla) {
                 stream.putNextEntry(JarEntry("META-INF/download-context"))
                 stream.write("${"original".runtimeDigest()}\thttps://example.invalid/server.jar\tmojang_1.20.1.jar".toByteArray())
@@ -231,5 +237,62 @@ class RuntimeSeedTest {
         val second = RunLayout(tmp.resolve("two/build"), tmp.resolve("isolated"), tmp.resolve("two"))
         assertEquals(0, load(second, jar))
         assertFalse(second.run().resolve("versions/1/server.jar").exists())
+    }
+
+    @Test
+    fun stagedBytesDetermineScopeEvenForSameSizeAndTime() {
+        val layout = layout("stage")
+        val original = launcher("a")
+        val firstBytes = original.readBytes()
+        val time = original.lastModified()
+        fun staged(): File {
+            val cache = BackendRuntimeCache(layout, backend) { if (it == McTestkitEnv.PAPER_JAR) original.path else null }
+            cache.beginStaging()
+            return cache.stageLauncher(original, java) {}
+        }
+        val first = staged()
+        assertEquals(provisionStagedServerJar(layout.run(), backend.name), first)
+        assertFalse(Files.isSameFile(first.toPath(), original.toPath()))
+        assertEquals(original.sha256(), first.sha256())
+        layout.run().put("libraries/org/demo/base.jar", "base")
+        layout.run().put("versions/1/server.jar", "server")
+        val cache = BackendRuntimeCache(layout, backend) { if (it == McTestkitEnv.PAPER_JAR) original.path else null }
+        assertTrue(cache.sync(true).isNotEmpty())
+        // 仅改变启动包内容，不改变长度与时间戳。
+        val replacement = firstBytes.copyOf()
+        // ZIP 末尾的注释不参与条目 CRC，改动后仍为有效启动包。
+        replacement[replacement.lastIndex] = 'b'.code.toByte()
+        original.writeBytes(replacement)
+        assertTrue(original.setLastModified(time))
+        assertEquals(firstBytes.size.toLong(), original.length())
+        val second = staged()
+        assertEquals(original.sha256(), second.sha256())
+        assertFalse(layout.run().resolve("libraries/org/demo/base.jar").exists())
+        original.writeBytes(firstBytes)
+        staged()
+        assertEquals("base", layout.run().resolve("libraries/org/demo/base.jar").readText())
+    }
+
+    @Test
+    fun launcherCopyFailureLeavesNoPartialFileOrReadyMarker() {
+        val layout = layout("failure")
+        val cache = BackendRuntimeCache(layout, backend)
+        cache.beginStaging()
+        val target = provisionStagedServerJar(layout.run(), backend.name)
+        val missing = tmp.resolve("missing.jar")
+        assertFailsWith<IOException> { atomicWrite(target) { missing.copyWithDigest(it) } }
+        assertFalse(target.exists())
+        assertFalse(layout.run().listFiles().orEmpty().any { it.extension == "part" })
+        assertTrue(cache.sync(true).isEmpty())
+    }
+
+    @Test
+    fun nonPaperclipLaunchDoesNotStageExtraJar() {
+        val layout = layout("thin")
+        val cache = BackendRuntimeCache(layout, backend)
+        cache.beginStaging()
+        val jar = tmp.put("plain.jar", "ordinary")
+        assertEquals(jar, cache.stageLauncher(jar, java) {})
+        assertFalse(provisionStagedServerJar(layout.run(), backend.name).exists())
     }
 }

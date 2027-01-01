@@ -4098,15 +4098,17 @@ object McTestkitTasks {
         version = backend.version,
         mavenCoordinate = backend.mavenServer,
         sources = sources,
-    ).also { jar ->
-        if (!ctx.layout.isPersistentBackendRunDir(backend.name)) {
-            BackendRuntimeCache(ctx.layout, backend, ctx::readEnv).prepareLaunch(jar, resolveBackendJava(ctx, backend)) {
-                ctx.info(it)
-            }
-        }
+    ).let { source ->
+        if (ctx.layout.isPersistentBackendRunDir(backend.name)) return@let source
+        val jar = BackendRuntimeCache(ctx.layout, backend, ctx::readEnv).stageLauncher(
+            source,
+            resolveBackendJava(ctx, backend),
+            ctx::info,
+        )
         if (LoomServerJar.find(ctx.layout, backend, jar)?.seed() == true) {
             ctx.info("后端 ${backend.name} 从 Loom 缓存复用原版服务端 ${backend.version}，Paperclip SHA-256 校验通过")
         }
+        jar
     }
 
     /**

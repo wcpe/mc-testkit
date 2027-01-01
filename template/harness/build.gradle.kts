@@ -25,12 +25,16 @@ repositories {
     maven("https://repo.papermc.io/repository/maven-public/")
 }
 
+// 过渡期间允许显式复验前一个正式版；拒绝动态版本，禁止解析失败后静默回退。
+val harnessCoreVersion = providers.gradleProperty("harnessCoreVersion").orElse("0.5.1").get()
+require(harnessCoreVersion.matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+"""))) { "请提供固定的桩库版本" }
+
 dependencies {
     // 仅编译期依赖：运行期由真实 Paper 服务端提供，打入插件 jar 会冲突
     compileOnly("io.papermc.paper:paper-api:1.20.1-R0.1-SNAPSHOT")
     // 共享协议胶水库（共享胶水构件）：契约 env 读取 / 结果文件原子写出 / 桩基类（serve 空闲、收尾、Folia 调度）。
     // 会打进插件 jar（harness-core 的 paper-api 是 compileOnly、不在 runtimeClasspath，不会带进去）。
-    implementation("top.wcpe.mc:harness-core:0.5.0")
+    implementation("top.wcpe.mc:harness-core:$harnessCoreVersion")
     implementation(kotlin("stdlib"))
     // 对齐编译期 API 与运行期引擎，离线复跑只需预热同一套 JUnit。
     testImplementation(platform("org.junit:junit-bom:5.10.2"))

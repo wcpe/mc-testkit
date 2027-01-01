@@ -154,7 +154,7 @@ mcTestkit {
 
 **机器人运行时选择**。省略实现声明或在 `bot` 内调用 `mineflayer()` 均沿用脚本路径。一个 `bot` 只能显式选择一次运行时。原生和脚本运行时不能在同一场景混用。
 
-**直连原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.35.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`registerChannel(...)`、`unregisterChannel(...)`、`sendPayload(...)`、`waitPayload(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息或插件消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem`、`command` 和插件消息动作支持可选的 `timeoutMs`。`step` 只分派文本参数动作，二进制插件消息使用类型安全的方法。旧的单参数方法继续可用。
+**直连原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.36.1`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`registerChannel(...)`、`unregisterChannel(...)`、`sendPayload(...)`、`waitPayload(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息或插件消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem`、`command` 和插件消息动作支持可选的 `timeoutMs`。`step` 只分派文本参数动作，二进制插件消息使用类型安全的方法。旧的单参数方法继续可用。
 
 控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令、消息、插件频道或 console 命令能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
 
@@ -433,7 +433,7 @@ dependencies {
 
 **机器人侧**：`@wcpe/mc-testkit-bot/lib/commands` 提供通信原语 `sendCommandPayload(bot, id, command)`（令牌默认读 `MC_TESTKIT_E2E_CMD_TOKEN`，也可显式传第 4 参） / `waitForCommandResult(bot, id, timeoutMs)`。它在首次发送前调用 mineflayer 的 `registerChannel(name, parser, custom=true)` 声明通道——**这一步不能省**：服务端把回执发给某个玩家前会检查该玩家是否声明过接收这个通道（已核对 Paper 1.20.1 / 1.20.4 的 `CraftPlayer.sendPluginMessage`；旧版服务端未逐一核对，但声明通道是协议标准动作，对旧版同样必需），未声明则**静默丢弃**，机器人侧只会看到超时。「发命令 → 拿到结构化结果」的高层封装见 §3.4.2，本层不做、也不替调用方重试。
 
-Kotlin 原生路径使用 `execCommand` / `execCommands`，不把令牌放入场景声明。客户端回执只用于推进步骤和报告诊断，PASS/FAIL 必须由服务端 Harness 根据实际世界状态、玩家权限和真实离场写出。
+Kotlin 原生路径支持 `execCommand("list", expectedOutput = "DemoBot")` 在内存中匹配输出。无法捕获输出时必须直接核验服务端状态。控制端按连接及请求号校验，拒绝、失效和超时会中止批量执行，日志只显示请求号与输出长度。Kotlin 原生路径使用 `execCommand` / `execCommands`，不把令牌放入场景声明。客户端回执只用于推进步骤和报告诊断，PASS/FAIL 必须由服务端 Harness 根据实际世界状态、玩家权限和真实离场写出。
 
 **版本**：需要桩升级 `harness-core` 才有这条能力（旧桩照常工作，只是没有它）。通道对 1.8–1.21 的协议线形态一致（包名 `custom_payload`、字段 `channel` + `data`），无需按版本分支。
 
@@ -828,10 +828,10 @@ module.exports = async function runBatchScenario(context) {
 
 桩与机器人的协议胶水以可发布构件提供，消费方依赖构件而非照抄 / 手写（见 docs/specs/fr-09-shared-harness-bot.md）：
 
-- **`harness-core`**：`top.wcpe.mc:harness-core:0.5.0`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`、常驻批量复位与 rearm）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
+- **`harness-core`**：`top.wcpe.mc:harness-core:0.5.1`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`、常驻批量复位与 rearm）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
 - **`@wcpe/mc-testkit-bot`**：`@wcpe/mc-testkit-bot@0.4.0`（npm）。mineflayer 公共内核 `runBot({ scenarios })`（端口探测 / 重试 / action 分发 / 断线重连 / 优雅收尾），子路径 `@wcpe/mc-testkit-bot/lib/{messages,random,normalize,env,commands,exec}`（`commands` 为命令通道通信原语、`exec` 为命令执行 API，见 §3.4.1 / §3.4.2；`exec` 的两个函数在 `commands` 上也有惰性别名）。断线重连延迟自 0.4.0 起可配：进程级经 `…BOT_RECONNECT_DELAY_MS`（缺省 3000，向后兼容），场景级经 `reconnectOnDisconnect({ delayMs })` 逐次覆盖（须在本次 quit/end 前登记；重复登记不累加延迟，也不补发先前 Promise）——「玩家 quit → 离场 ≥N 秒 → 同身份重进」的会话状态机验收赖此表达（**客户端重连等待**下界，自客户端 end 事件起计；服务端实际离场时长由桩侧 quit → 重进的精确计时判定，模板样例见 `template/bot/src/scenarios/quitReconnect.js`）。
 
-**消费方接线**：桩插件 `implementation("top.wcpe.mc:harness-core:0.5.0")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
+**消费方接线**：桩库 0.5.1 发布前请使用[组合构建](../template/README.md#插件频道和命令示例)。桩插件 `implementation("top.wcpe.mc:harness-core:0.5.1")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
 
 ## 5. 编程 API：复用下载/运行基建（FR-23，ADR-0017）
 

@@ -22,6 +22,10 @@ public final class CommandProbe extends McTestkitHarnessPlugin {
             fail("非预期身份或重复登录");
             return;
         }
+        if (!Boolean.TRUE.equals(event.getPlayer().getWorld().getGameRuleValue(GameRule.DO_DAYLIGHT_CYCLE))) {
+            fail("世界规则初始值不符");
+            return;
+        }
         playerId = event.getPlayer().getUniqueId();
         sendReady(event.getPlayer());
     }

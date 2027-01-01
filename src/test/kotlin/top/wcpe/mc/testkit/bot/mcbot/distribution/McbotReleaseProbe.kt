@@ -13,13 +13,13 @@ import java.util.concurrent.TimeUnit
 /** 由独立验收脚本显式启动。常规单测不联网，两个阶段使用不同的 JVM。 */
 internal object McbotReleaseProbe {
     private const val TIMEOUT_MS = 10_000L
-    private const val CURRENT = "v0.35.0"
-    private const val PREVIOUS = "v0.34.0"
+    private const val CURRENT = "v0.36.1"
+    private const val PREVIOUS = "v0.35.0"
 
     // 固定 GitHub Release API 公布的 checksums.txt 摘要，避免只对照同次下载的文件。
     private val releases = mapOf(
-        CURRENT to "479f3b1c57fdcffcfdde0c771628f721eef4ebcd66ca0805f45c16a68e36f2bd",
-        PREVIOUS to "d54549024f1262427e469cb1465a7c5053d2a2ed8d6ffcd59cc87bd71dc86076",
+        CURRENT to "0e5113a1e5c33897f9129cd8d888e585328cd75bce4dbdf664c57458ff90428f",
+        PREVIOUS to "479f3b1c57fdcffcfdde0c771628f721eef4ebcd66ca0805f45c16a68e36f2bd",
     )
 
     @JvmStatic
@@ -31,7 +31,6 @@ internal object McbotReleaseProbe {
             "offline" -> true
             else -> error("未知验收阶段")
         }
-        check(McbotPlatform.current().goos == "linux") { "需要在 Linux 上执行正式版验收" }
         if (!offline) check(cache.list()?.isEmpty() == true) { "冷下载需要全新空目录" }
         val binaries = releases.mapValues { (version, digest) ->
             if (!offline) {
@@ -53,9 +52,9 @@ internal object McbotReleaseProbe {
 
     private fun verifyRelease(cache: File, binary: File, version: String, digest: String) {
         val platform = McbotPlatform.current()
-        val dir = cache.resolve("mcbot/$version/linux-${platform.goarch}")
+        val dir = cache.resolve("mcbot/$version/${platform.goos}-${platform.goarch}")
         check(dir.parentFile.list()?.toList() == listOf(dir.name)) { "存在多余平台文件或未清理的暂存目录" }
-        check(binary == dir.resolve("mcbot-linux-${platform.goarch}") && binary.canExecute()) { "发行路径或权限错误" }
+        check(binary == dir.resolve(platform.file) && binary.canExecute()) { "发行路径或权限错误" }
         check(dir.list()?.toSet() == setOf(MANIFEST, CHECKSUMS, binary.name)) { "交付的文件集合不符" }
         val sums = dir.resolve(CHECKSUMS)
         check(sums.sha256() == digest) { "$version 校验文件与正式发行版不符" }
@@ -74,6 +73,17 @@ internal object McbotReleaseProbe {
             McbotClient(process).use { client ->
                 client.negotiate(TIMEOUT_MS, version)
                 client.ping(TIMEOUT_MS)
+                client.preflight(763, setOf("command", "wait_message"), TIMEOUT_MS)
+                val actions = setOf("register_channel", "send_payload", "unregister_channel")
+                if (version == CURRENT) {
+                    client.preflight(767, actions, TIMEOUT_MS)
+                } else {
+                    val rejected = runCatching { client.preflight(767, actions, TIMEOUT_MS) }.exceptionOrNull()
+                    val reason = rejected?.message.orEmpty()
+                    check(rejected is IllegalStateException && ("payload" in reason || "register_channel" in reason)) {
+                        "旧版缺少插件消息时须在生成连接前指出缺失的能力"
+                    }
+                }
                 client.quit(TIMEOUT_MS)
                 check(process.waitFor(TIMEOUT_MS, TimeUnit.MILLISECONDS) && process.exitValue() == 0) { "mcbot 未正常退出" }
             }

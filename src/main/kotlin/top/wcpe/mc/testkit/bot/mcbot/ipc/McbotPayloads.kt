@@ -11,41 +11,70 @@ internal class McbotPayloads(
     override val generation: Long,
     override val round: Long,
     override val subscription: String,
-    override val category: String = "payload",
+    val channel: String,
 ) : McbotStream {
+    override val category = "payload"
     private val queue = ArrayBlockingQueue<McbotPayload>(32)
+    private val terminal = McbotPayload("", ByteArray(0))
 
     @Volatile
-    var dropped: Long = 0
-        private set
+    private var failure: IllegalStateException? = null
 
     override fun matches(event: McbotFrame): Boolean =
         event["id"] == id && event["generation"] == generation &&
-            event["subscription_id"] == subscription && event["category"] == category
+            event["subscription_id"] == subscription && event["category"] == category &&
+            (event["channel"] == channel || event["event"] != "payload" && "channel" !in event) &&
+            ("spawn_round" !in event || event["spawn_round"] == round)
 
+    // 由协议读线程在客户端锁内交付，不能因某个消费端停读阻塞其他角色。
     override fun receive(event: McbotFrame) {
-        if (!matches(event)) return
-        dropped = maxOf(dropped, event["dropped_payloads"] as? Long ?: event["dropped"] as? Long ?: 0L)
-        val channel = event["channel"] as? String ?: error("mcbot 插件消息缺少频道")
-        val encoded = event["data_base64"] as? String ?: error("mcbot 插件消息缺少二进制数据")
+        if (!matches(event) || failure != null) return
+        if ((event["dropped"] as? Long ?: 0L) > 0) {
+            close("订阅发生丢帧")
+            return
+        }
+        val encoded = event["data_base64"] as? String
+        if (encoded == null || encoded.length > MAX_ENCODED || encoded.length % 4 != 0) {
+            close("编码长度无效")
+            return
+        }
         val data = try {
             Base64.getDecoder().decode(encoded)
         } catch (_: IllegalArgumentException) {
-            error("mcbot 插件消息 Base64 无效")
+            close("Base64 无效")
+            return
         }
-        if (!queue.offer(McbotPayload(channel, data))) dropped++
+        if (data.size > MAX_INBOUND || Base64.getEncoder().encodeToString(data) != encoded) {
+            close("数据超限或编码不规范")
+        } else if (!queue.offer(McbotPayload(channel, data))) {
+            close("接收队列已满")
+        }
+    }
+
+    fun close(reason: String) {
+        if (failure != null) return
+        failure = IllegalStateException("mcbot 插件消息$reason")
+        queue.clear()
+        queue.offer(terminal)
     }
 
     fun await(timeoutMs: Long, channel: String, expected: ByteArray? = null): McbotPayload {
+        require(channel == this.channel) { "插件消息等待频道与订阅不符" }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         while (true) {
+            failure?.let { throw it }
             val remaining = deadline - System.nanoTime()
             if (remaining <= 0) throw java.util.concurrent.TimeoutException("mcbot 插件消息等待超时")
             val value = queue.poll(remaining, TimeUnit.NANOSECONDS)
                 ?: throw java.util.concurrent.TimeoutException("mcbot 插件消息等待超时")
-            if (value.channel != channel) continue
+            failure?.let { throw it }
             if (expected == null || Arrays.equals(value.data, expected)) return value
         }
+    }
+
+    private companion object {
+        const val MAX_INBOUND = 1024 * 1024
+        const val MAX_ENCODED = (MAX_INBOUND + 2) / 3 * 4
     }
 }
 

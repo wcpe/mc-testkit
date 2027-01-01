@@ -1,6 +1,8 @@
 # mc-testkit 消费模板
 
-复制一份干净的 `template/` 到空目录，进入副本根目录。它是可单独运行的 Gradle 工程，使用已发布的插件，无需检出 mc-testkit 源码。默认运行 Kotlin + mcbot，无需 Node.js、npm、Go 或全局安装 mcbot。只跑这条路径可以不复制 `bot/`。此默认值只适用于本示例，旧工程仍默认使用 Mineflayer。
+复制一份干净的 `template/` 到空目录，进入副本根目录。它是使用已发布编排插件的独立 Gradle 工程。默认运行 Kotlin + mcbot，无需 Node.js、npm、Go 或全局安装 mcbot。只跑这条路径可以不复制 `bot/`。此默认值只适用于本示例，旧工程仍默认使用 Mineflayer。
+
+> 本分支桩库依赖 0.5.1。该版本进入 Maven 仓库前，请从源码按[组合构建示例](#插件频道和命令示例)运行。独立消费工程复验旧版基础场景时，在下方命令中显式增加 `-PharnessCoreVersion=0.5.0`。旧版桩不适用于 Folia 的控制台命令场景，不会自动回退。
 
 ## 快速运行
 
@@ -47,28 +49,40 @@ sh harness/gradlew e2eMultiBotWithBot
 
 ```kotlin
 mcbot {
-    version = "v0.35.0"
+    version = "v0.36.1"
     waitSpawn()
     waitReady()
     chat("mc-testkit example bot says hello")
 }
 ```
 
-插件消息场景使用 `registerChannel`、`sendPayload`、`waitPayload` 和 `unregisterChannel`。这组 API 需要包含 IPC payload 能力的 mc-testkit 与 mcbot 正式版本，仓库内的 `src/test/fixtures/mcbot-payload` 提供 Paper/Folia 服务端验收夹具。旧版模板固定的 mcbot `v0.35.0` 会在能力预检阶段明确拒绝该场景。
+### 插件频道和命令示例
 
-console 命令场景使用 `execCommand` 或按顺序使用 `execCommands`。命令令牌由 mc-testkit 运行时注入，消费方不需要也不应该读取令牌。仓库内的 `src/test/fixtures/mcbot-command` 在 Paper/Folia 上用服务端世界规则变化判定命令确实生效。旧版模板固定的 `v0.27.0` 需要升级到包含该 DSL 的正式 mc-testkit 版本后才能直接使用 Kotlin 命令步骤。
+以下命令从仓库根目录运行，显式组合当前 Gradle 插件与新桩库。复制模板到其他位置时，两个 include-build 参数分别指向插件和桩库源码目录。已发布的 0.5.0 桩库在 Folia 上可能拒绝命令反馈发送器，不能替代本次验证的桩库。
+
+~~~sh
+./gradlew -p template --include-build "$PWD" --include-build "$PWD/harness-core" e2ePluginPayloadWithBot -Ptarget=folia
+./gradlew -p template --include-build "$PWD" --include-build "$PWD/harness-core" e2eExecCommandDemoWithBot -Ptarget=paper
+./gradlew -p template --include-build "$PWD" --include-build "$PWD/harness-core" e2eBotCommandWithBot -Ptarget=folia
+~~~
+
+三组命令可加 -Pruntime=mineflayer 做同场景对照。纯 Kotlin 路径保持 -Pruntime=mcbot。两种驱动均需独立的本轮服务端结果。插件消息例子按次序交换两组不同字节并等待服务端注销通知。命令示例依次开户、增加 5、扣除 2。双人示例只给 KitAdmin 原版 OP，KitGuest 保持普通身份，服务端核验每位玩家的许可请求、实际执行顺序、余额和玩家命令产生的槽位变化。
+
+插件消息场景使用 `registerChannel`、`sendPayload`、`waitPayload` 和 `unregisterChannel`。这组 API 需要包含 IPC payload 能力的 mc-testkit 与 mcbot 正式版本，仓库内的 `src/test/fixtures/mcbot-payload` 提供 Paper/Folia 服务端验收夹具。显式选择旧版 mcbot `v0.35.0` 会在能力预检阶段明确拒绝该场景。
+
+console 命令场景使用 `execCommand` 或按顺序使用 `execCommands`。命令令牌由 mc-testkit 运行时注入，消费方不需要也不应该读取令牌。仓库内的 `src/test/fixtures/mcbot-command` 在 Paper/Folia 上用服务端世界规则变化判定命令确实生效。
 
 ## 固定版本、安装与离线复跑
 
-- [插件版本](build.gradle.kts)固定为 `0.27.0`，[桩依赖](harness/build.gradle.kts)固定为 `top.wcpe.mc:harness-core:0.5.0`。模板自带 [插件仓库配置](settings.gradle.kts)。消费工程无需发布任何本地构件。
-- 默认 `-PmcbotVersion=v0.35.0`，内含 mcproto v0.14.0。插件按本机系统和架构从 [mcbot Release](https://github.com/wcpe/mcbot/releases/tag/v0.35.0) 获取程序，校验清单、大小、SHA-256、版本和平台。热缓存位于 Gradle 用户目录的 `caches/mc-testkit-jars/mcbot/<版本>/<平台>/`，包含程序、`manifest.json` 和 `checksums.txt`。启动日志显示实际来源和版本。
+- [插件版本](build.gradle.kts)固定为 `0.29.0`，[桩依赖](harness/build.gradle.kts)固定为 `top.wcpe.mc:harness-core:0.5.1`。模板自带 [插件仓库配置](settings.gradle.kts)。0.5.1 包含 Folia 控制台分派兼容修复。该构件发布前，按下文组合构建运行，无需写入 Maven 仓库。
+- 默认 `-PmcbotVersion=v0.36.1`，内含 mcproto v0.15.0。插件按本机系统和架构从 [mcbot Release](https://github.com/wcpe/mcbot/releases/tag/v0.36.1) 获取程序，校验清单、大小、SHA-256、版本和平台。热缓存位于 Gradle 用户目录的 `caches/mc-testkit-jars/mcbot/<版本>/<平台>/`，包含程序、`manifest.json` 和 `checksums.txt`。启动日志显示实际来源和版本。
 - 自备程序可传 `-PmcbotBin=tools/mcbot`，Windows 传 `-PmcbotBin=tools/mcbot.exe`。路径相对于副本根目录或使用绝对路径。自行核对可信发布的校验文件，Linux 赋予执行权限。覆盖优先于缓存和下载，版本、平台不符会停止。不要把程序、缓存、结果、账号或凭据提交进项目。
 - 离线前在同系统、同架构、同 Gradle 用户目录在线运行各目标场景，保留 Wrapper、编译依赖与 mcbot 缓存。如需离线跑桩单测，还要先联网运行一次 `:harness:test` 以缓存测试依赖。也可通过本地路径提供 mcbot。用 `MC_TESTKIT_E2E_PAPER_JAR` 或 `MC_TESTKIT_E2E_FOLIA_JAR` 指向对应的可启动服务端 jar，避免启动时查询下载源。
 - Paperclip 初次启动还会准备原版服务端。可将已验证的对应版本文件放在副本的 `server/cache/`，文件名按该 jar 的 `META-INF/download-context`，例如 `mojang_1.21.1.jar`。也可用 `-PserverFiles=目录` 整体替换 [server](server/) 模板，保留回环监听配置。Gradle 的 `--offline` 约束依赖获取，无法限制第三方服务器和插件自己的网络请求。在隔离网络中复跑时，使用独立预热的 Gradle 用户目录，避免与其他网络中的守护进程争用缓存锁。
 
 ```sh
-sh harness/gradlew e2eExampleBotWithBot --offline -PmcbotVersion=v0.35.0
-sh harness/gradlew e2eMultiBotWithBot --offline -PmcbotVersion=v0.35.0 -PmcbotBin=tools/mcbot
+sh harness/gradlew e2eExampleBotWithBot --offline -PmcbotVersion=v0.36.1
+sh harness/gradlew e2eMultiBotWithBot --offline -PmcbotVersion=v0.36.1 -PmcbotBin=tools/mcbot
 ```
 
 ## 能力诊断
@@ -80,13 +94,13 @@ sh harness/gradlew e2eMultiBotWithBot --offline -PmcbotVersion=v0.35.0 -PmcbotBi
 ./tools/mcbot capabilities --json --protocol 767 --require wait_message,chat,command,switch_item
 ```
 
-检查实际版本、`ipc_version=1`、`protocol_supported=true` 和命令退出码。离线检查时 `session_ready=false` 正常。v0.35.0 声明协议 763–774。这里仅对照表内两个直连后端，不推断其余协议、代理、跨服、压测、重连、模组握手或 GUI 等价。真实客户端 Driver 如 Calcite 需要单独安装客户端、对应 Java、图形环境及驱动自身依赖。使用其 Node.js 入口时仍需 Node.js。
+检查实际版本、`ipc_version=1`、`protocol_supported=true` 和命令退出码。离线检查时 `session_ready=false` 正常。v0.36.1 声明协议 763–774。这里仅对照表内两个直连后端，不推断其余协议、代理、跨服、压测、重连、模组握手或 GUI 等价。真实客户端 Driver 如 Calcite 需要单独安装客户端、对应 Java、图形环境及驱动自身依赖。使用其 Node.js 入口时仍需 Node.js。
 
 | 现象 | 检查位置和处理 |
 | --- | --- |
 | 进程已报 `ready` 但没有玩家 | 这只表示 IPC 已启动。检查后端 Java、端口、协议和登录错误，`waitSpawn()` 等待本连接首次出生。 |
 | 已出生但 `waitReady()` 超时 | 核对桩已加载、场景名和当前连接收到的完整系统消息 `E2E_READY:<场景名>`。多角色还要匹配本人的 `MULTI_READY:<玩家名>`。 |
-| `ACTION_UNSUPPORTED` 或消息能力缺失 | v0.34.0 缺少 `wait_message`。恢复 v0.35.0 并检查是否仍传了旧的 `mcbotBin`。 |
+| `ACTION_UNSUPPORTED` 或消息能力缺失 | v0.34.0 缺少 `wait_message`。恢复 v0.36.1 并检查是否仍传了旧的 `mcbotBin`。 |
 | 离线缺件、摘要异常或版本不符 | 核对实际 Gradle 用户目录、程序来源、平台、版本和服务端原版缓存。联网修复目标版本缓存或指定可信本地文件。 |
 | 某角色提前退出、报到或退出超时 | 按本轮结果的 `message`、`actions`、`joinedBots`、`departedBots` 定位角色，再查 bot 日志、后端日志和进程台账。 |
 
@@ -156,7 +170,7 @@ template/
 
 ```kotlin
 plugins {
-    id("top.wcpe.mc-testkit") version "0.27.0"
+    id("top.wcpe.mc-testkit") version "0.29.0"
 }
 
 evaluationDependsOn(":harness")
@@ -225,5 +239,5 @@ npm run connect-and-wait
 - 模板刻意做到最薄：示例机器人不点 GUI、不断言背包，避免把任何业务玩法固化进骨架。窗口点击 / 背包断言等辅助按你的真实场景自行补。
 - 桩骨架已**兼容 Folia**：`plugin.yml` 声明 `folia-supported: true`（否则 Folia 拒绝加载插件），运行期探测到 Folia 时改用 `GlobalRegionScheduler` 调度（否则用 Bukkit 调度器），同一份桩可直接用于 Paper 或 Folia 后端、无需改代码（用反射调用，不引入对 Folia 专有 API 的编译依赖）。仅在 Paper 上跑可删 `folia-supported`（Paper 忽略它）。
 - **持久手测 serve 空闲场景**（`ScenarioName.SERVE`，持久手测 serve）：mc-testkit 的 `serve<Key>` 任务（起拓扑挂住供真人客户端手测）经保留场景 id `__mc_testkit_serve__` 下发，桩据此**空闲**——不驱动任何场景、不挂超时、不写结果、不关服。这是 serve 模式的对接点，**不要删**（删了 serve 起服后桩会默认跑 `smoke` 把服务端关掉）；它不是业务场景，无需为它写 bot。
-- **执行服务端命令**（FR-31）：`execCommand(bot, 'time set day')` 走**插件消息 console 通道**，服务端以 console 身份执行，**不需要 bot 有 OP**；`await` 后直接判 `result.ok`，不会 reject。**它拿不到命令的业务输出**——`ok` 只表示「命令被服务端接受并执行」，`output` 是执行结果说明（未被接受的原因 / 抛出的异常）。要看执行效果，用服务端断言或由桩在命令后检查世界状态；实际输出仍在服务端控制台日志里。反过来，`bot.chat('/time set day')` 走玩家权限路径，**必须** `bot { op = true }`，但正因如此才会真的过一遍被测插件的命令拦截与权限校验。示范见 `bot/src/scenarios/execCommandDemo.js`（action `exec-command-demo`，需照第 3 节在桩侧与编排侧同步登记同一个 id 才能真正跑起来）。
+- **执行服务端命令**（FR-31）使用带授权的插件频道。命令输出取决于宿主的反馈捕获能力，不能作为业务断言。参考可独立执行的 exec-command-demo 和 bot-command 示例。
 - **受控重连（quit → 离场 N 秒 → 同身份重进）**：`bot/src/scenarios/quitReconnect.js` + 桩侧 `QUIT_RECONNECT` 分支演示完整范式——bot 用 `reconnectOnDisconnect({ delayMs })` 向内核逐次指定**客户端重连等待**下界（自客户端 end 事件起计；服务端实际离场时长以桩侧观测为准——经代理时后端判离线可能晚于客户端断开），桩侧用三态状态机观测判定：首进采样登记身份 → quit 瞬间记时并挂**离场期中段采样**（`runLater`，窗口过半时查该身份是否仍离线）→ 重进终采比对 UUID（同身份）并断言实际离场窗口 ≥ 场景约定下界。会话租约 TTL、离场清场、重进恢复类业务把三态采样点的读取替换为自己的插件内部状态即可——**注意**：中段采样由服务端 tick 排程，低 TPS 时可能晚于重进（此时明细记 online 且不代表提前重连），一旦把该采样换成业务读取就必须把它纳入判定并处理这一退化情形，否则「样例通过」不等于「离场期状态被验证过」。进程级缺省延迟可用契约 env `MC_TESTKIT_E2E_BOT_RECONNECT_DELAY_MS` 覆盖（缺省 3000，合法区间为整数毫秒 [0, 2147483647]，越界或带单位等非整串整数回落缺省，崩溃接管语义不变）；**注意 bot 包须 ≥ 0.4.0**——旧版内核不认识 `delayMs`，会按 3 秒缺省重连，桩侧会以「离场窗口不足」如实判负。

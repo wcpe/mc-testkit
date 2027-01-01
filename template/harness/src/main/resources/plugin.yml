@@ -22,3 +22,15 @@ folia-supported: true
 commands:
   kitcheckin:
     description: 多角色场景由服务端读取玩家当前快捷栏槽位
+  # 记录经过鉴权的控制台命令和业务余额。
+  kitcontrol:
+    description: 仅限控制台操作本轮样例账本
+  # 玩家实际执行，权限由服务端的 OP 名单决定。
+  kitpermission:
+    description: 验证玩家能否改变自己的物品槽位
+
+permissions:
+  # 验收的权限节点，桩不会为测试玩家额外授予此权限。
+  mc-testkit.demo.apply:
+    description: 允许改变本轮验证槽位
+    default: op

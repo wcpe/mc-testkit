@@ -35,7 +35,20 @@ class ScenarioHookEndToEndFunctionalTest {
 
     private fun file(relativePath: String): File = File(projectDir, relativePath).apply { parentFile?.mkdirs() }
 
-    private fun allocatePort(): Int = ServerSocket(0).use { it.localPort }
+    // 避免探针启动前被出站连接抢占系统临时端口，同一用例的代理和后端也不能复用端口。
+    private val candidates = (27900..28400).iterator()
+
+    private fun allocatePort(): Int {
+        while (candidates.hasNext()) {
+            val port = candidates.nextInt()
+            try {
+                ServerSocket(port).use { return it.localPort }
+            } catch (ignored: java.io.IOException) {
+                // 已被其他本地服务占用，继续探测。
+            }
+        }
+        error("无法在 27900-28400 内分配到空闲端口")
+    }
 
     private fun createProbeJar(target: File): File {
         val classPath = listOf(

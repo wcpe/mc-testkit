@@ -43,11 +43,14 @@ internal class McbotInventoryStream(
         return snapshot.revision >= revision
     }
 
-    fun awaitChange(timeoutMs: Long) {
+    /** 收到变更或到达补查间隔时才需要重读。总时限先到时，调用方直接退订。 */
+    fun awaitChange(remainingNanos: Long): Boolean {
         check(!closed) { "背包订阅已失效" }
-        // 推送可能因上游输出拥塞而丢失，定期重读快照兜底。
-        wake.poll(minOf(timeoutMs, 500L), TimeUnit.MILLISECONDS)
+        // 保留不足一毫秒的尾数，避免提前唤醒并在退订前多发一次查询。
+        val interval = TimeUnit.MILLISECONDS.toNanos(500L)
+        val changed = wake.poll(minOf(remainingNanos, interval), TimeUnit.NANOSECONDS)
         check(!closed) { "背包订阅已失效" }
+        return changed != null || remainingNanos > interval
     }
 }
 

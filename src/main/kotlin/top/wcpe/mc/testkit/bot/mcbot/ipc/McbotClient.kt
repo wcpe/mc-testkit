@@ -299,7 +299,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
                     return result
                 }
                 check(wait) { "mcbot 背包快照未满足条件，修订号 ${result.revision}" }
-                stream.awaitChange(deadline.remainingMs())
+                if (!stream.awaitChange(deadline.remaining())) break
             }
             throw TimeoutException("mcbot 等待背包变化超时")
         } finally {

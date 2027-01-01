@@ -78,9 +78,16 @@ class McbotInventoryTest {
     }
 
     @Test
-    @DisplayName("订阅先于查询，增量触发重读，旧代回复不推进，超时或重生终止等待")
+    @DisplayName("背包等待剩余时间不足一毫秒且没有变更时直接退订")
+    fun exhaustedBudgetDoesNotRequestAnotherSnapshot() {
+        val stream = McbotInventoryStream("b", 1, 1, "inventory")
+        assertFalse(stream.awaitChange(500_000L))
+    }
+
+    @Test
+    @DisplayName("增量与丢失推送均能触发重读，旧代回复不推进，超时或重生终止等待")
     fun routesSubscriptionAndQuery() {
-        for (mode in listOf("items", "timeout", "respawn", "disconnect", "cancel")) {
+        for (mode in listOf("items", "fallback", "timeout", "respawn", "disconnect", "cancel")) {
             McbotPeer().use { peer ->
                 peer.negotiate()
                 fun caps(body: String) = body
@@ -118,6 +125,8 @@ class McbotInventoryTest {
                         peer.send("""{"event":"inventory",$stream,"inventory":{"kind":"items","revision":4}}""")
                         reply(peer.request("inventory")["request_id"], 1, item, 4)
                     }
+                    // 不发增量，等补查请求后再给出满足条件的快照。
+                    "fallback" -> reply(peer.request("inventory")["request_id"], 1, item, 4)
                     "respawn" -> peer.send("""{"event":"respawned","id":"b","generation":1,"game_protocol":763,"spawn_round":2}""")
                     "disconnect" -> peer.send("""{"event":"disconnected","id":"b","generation":1}""")
                     "cancel" -> call.cancel(true)
@@ -128,7 +137,7 @@ class McbotInventoryTest {
                     peer.send("""{"event":"unsubscribed",$stream,"request_id":"${off["request_id"]}"}""")
                 }
                 when (mode) {
-                    "items" -> call.get(3, TimeUnit.SECONDS)
+                    "items", "fallback" -> call.get(3, TimeUnit.SECONDS)
                     "cancel" -> assertTrue(call.isCancelled)
                     else -> {
                         val cause = assertFailsWith<ExecutionException> { call.get(3, TimeUnit.SECONDS) }.cause

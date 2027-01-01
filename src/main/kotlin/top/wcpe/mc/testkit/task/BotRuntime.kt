@@ -45,6 +45,21 @@ internal sealed interface BotRuntime : Serializable {
         )
 
         fun validateTopology(scenario: ScenarioSpec, proxy: ResolvedProxy? = null) {
+            scenario.expectedExit?.let { exit ->
+                val nodes = scenario.backendRefs
+                require(
+                    !scenario.requireAllBackends && scenario.stressSpec == null && nodes.size == 2 &&
+                        nodes.first() == exit.backend && !nodes[0].equals(nodes[1], ignoreCase = true) &&
+                        proxy?.platform == ProxyPlatform.BUNGEECORD && proxy.name == scenario.via,
+                ) { "预期退出仅适用于 BungeeCord 双后端集群的默认服，不能同时要求全部后端判定" }
+                val bot = scenario.botSpecs.singleOrNull()
+                require(bot != null && bot.count == 1) { "故障接管要求单一玩家" }
+                bot.nativeBot?.let { spec ->
+                    require(spec.actions.filterIsInstance<McbotStep.Transfer>().singleOrNull()?.target == nodes.last()) {
+                        "故障接管须声明一次切换至存活服的 switchServer"
+                    }
+                }
+            }
             if (scenario.botSpecs.none { it.nativeBot != null }) {
                 require(scenario.barriers.isEmpty()) { "场景 ${scenario.name} 的同步屏障只适用于 mcbot" }
                 return
@@ -243,10 +258,16 @@ internal class NativeRuntime(
         }
     }
 
-    fun connect(ctx: TaskExecutionContext, port: Int, timeoutSeconds: Long, barriers: List<BarrierSpec>) {
+    fun connect(
+        ctx: TaskExecutionContext,
+        port: Int,
+        timeoutSeconds: Long,
+        barriers: List<BarrierSpec>,
+        exit: ClusterExit? = null,
+    ) {
         val process = ctx.outputService.get().botProcess(botLogFile(ctx.layout.resultsDir, processKey))
         try {
-            process.execute(scenarioName, roles, port, protocol, barriers, timeoutSeconds, ctx.commandChannelToken(), ctx::info)
+            process.execute(scenarioName, roles, port, protocol, barriers, timeoutSeconds, ctx.commandChannelToken(), ctx::info, exit)
         } catch (failure: Throwable) {
             // 先让玩家离场，服务端仍能记录本轮失败。清理异常不得替换首个角色错误。
             val interrupted = Thread.interrupted() || failure is InterruptedException
@@ -313,8 +334,9 @@ internal class McbotProcess(
         timeoutSeconds: Long,
         commandToken: String,
         info: (String) -> Unit,
+        exit: ClusterExit? = null,
     ) {
-        McbotRoles(client, scenario, port, protocol, barriers, timeoutSeconds, commandToken, info).run(roles)
+        McbotRoles(client, scenario, port, protocol, barriers, timeoutSeconds, commandToken, info).run(roles, exit)
     }
 
     override fun close() {

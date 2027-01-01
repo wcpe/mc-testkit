@@ -38,7 +38,7 @@ mcTestkit {
 **真实环境**
 - 内置下载并运行 Paper / Folia / Spigot 与 Velocity / Waterfall / BungeeCord（自实现，不外挂第三方下载库）
 - Paper 代表版本 1.7.10 – 1.21.1，含版本感知配置与 Java 运行时选择
-- Velocity modern forwarding、集群 `/server` 切换、崩溃接管 fallback
+- Velocity modern forwarding、集群 `/server` 切换、[双后端崩溃接管](template/README.md#故障接管)
 - 持久手测 `serve`：同一拓扑挂起供真人客户端连入，Ctrl+C / `stop<Key>Serve` 三重收尾；挂住期间**可直接在终端敲服务端控制台命令**（`stop` / `say` / `op`，集群经代理 `end` / `send`）
 
 **机器人与判定**

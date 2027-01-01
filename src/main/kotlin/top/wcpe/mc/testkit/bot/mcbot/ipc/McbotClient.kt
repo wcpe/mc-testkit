@@ -141,25 +141,42 @@ internal class McbotClient(process: Process) : AutoCloseable {
         spawned[id]?.session?.takeUnless { it.disconnecting } ?: error("mcbot 角色尚未出生或已断开")
     }
 
-    fun switchServer(owner: McbotSession, command: String, ready: String, timeoutMs: Long) {
+    fun switchServer(
+        owner: McbotSession,
+        command: String,
+        ready: String,
+        timeoutMs: Long,
+        recover: ((Long) -> McbotSession)? = null,
+    ): McbotSession {
         val deadline = Deadline(timeoutMs)
-        val pending = owner.expectTransfer()
+        val pending = owner.expectTransfer(allowDisconnect = recover != null)
         try {
             this.command(owner.id, command, deadline.remainingMs(), owner = owner)
             val round = deadline.await("切服", pending)
-            val active = synchronized(lock) {
-                checkNotNull(spawned[owner.id]?.takeIf { it.session === owner && it.round == round }) { "目标世界已失效" }
+            val current = if (round == null) {
+                // 代理断开连接时最多新建一次相同身份，不能重新执行触发命令或先前动作。
+                checkNotNull(recover)(deadline.remainingMs()).also {
+                    check(it.id == owner.id && it.generation > owner.generation) { "接管没有产生同角色的新连接" }
+                }
+            } else {
+                val active = synchronized(lock) {
+                    checkNotNull(spawned[owner.id]?.takeIf { it.session === owner && it.round == round }) { "目标世界已失效" }
+                }
+                val actions = active.required.filterNot { it in telemetryRequirements }
+                val fields = mapOf("required_actions" to actions)
+                request(deadline, "capabilities", fields, owner.id, active.protocol, required = active.required, owner = owner)
+                owner
             }
-            val actions = active.required.filterNot { it in telemetryRequirements }
-            request(deadline, "capabilities", mapOf("required_actions" to actions), owner.id, active.protocol, required = active.required, owner = owner)
-            val stream = subscribeMessages(owner.id, deadline.remainingMs(), owner = owner)
+            val arrival = round ?: 1L
+            val stream = subscribeMessages(current.id, deadline.remainingMs(), owner = current)
             try {
-                check(stream.round == round) { "切服后出生轮次已改变" }
+                check(stream.round == arrival) { "切服后出生轮次已改变" }
                 waitMessage(stream, McbotMatch(ready), 0, deadline.remainingMs())
-                check(owner.lifecycle.round == round && !owner.ended.isDone) { "目标就绪消息已失效" }
+                check(current.lifecycle.round == arrival && !current.ended.isDone) { "目标就绪消息已失效" }
             } finally {
                 if (!Thread.currentThread().isInterrupted) unsubscribe(stream, deadline.remainingMs())
             }
+            return current
         } finally {
             owner.cancelTransfer(pending)
         }

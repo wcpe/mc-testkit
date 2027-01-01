@@ -42,7 +42,7 @@ internal class McbotRoles(
         return left
     }
 
-    fun run(roles: List<NativeRole>) {
+    fun run(roles: List<NativeRole>, exit: ClusterExit? = null) {
         val pending = AtomicInteger(roles.size)
         // 角色可能同时阻塞在同一屏障上，线程数须容纳全部参与者，配置期按 IPC 上限约束。
         val pool = Executors.newFixedThreadPool(roles.size) { job ->
@@ -53,7 +53,7 @@ internal class McbotRoles(
             for (role in roles) {
                 pool.execute {
                     try {
-                        if (!outcome.isDone) execute(role)
+                        if (!outcome.isDone) execute(role, exit)
                         if (pending.decrementAndGet() == 0) outcome.complete(Unit)
                     } catch (e: Throwable) {
                         outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 角色 ${role.id} 执行失败", e))
@@ -82,7 +82,7 @@ internal class McbotRoles(
         }
     }
 
-    private fun execute(role: NativeRole) {
+    private fun execute(role: NativeRole, exit: ClusterExit?) {
         val spec = role.spec
         val actions = spec.actions
         val required = requiredMcbotActions(actions)
@@ -111,7 +111,26 @@ internal class McbotRoles(
                 }
             }
             if (boundary is McbotStep.Transfer) {
-                client.switchServer(session, boundary.command, boundary.ready, minOf(remaining(), boundary.timeoutMs))
+                val before = session
+                val started = System.nanoTime()
+                val budgetMs = minOf(remaining(), boundary.timeoutMs)
+                val recover: ((Long) -> McbotSession)? = if (exit == null) {
+                    null
+                } else {
+                    { timeout -> recoverAfterExit(exit, role, required, timeout) }
+                }
+                session = client.switchServer(before, boundary.command, boundary.ready, budgetMs, recover)
+                if (exit != null && before === session) {
+                    // 代理可能保持上游连接，仍须核对故障退出后才能向目标服下发动作。
+                    val left = budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+                    if (left <= 0) throw TimeoutException("确认默认服退出超时")
+                    exit.awaitExit(minOf(remaining(), left))
+                }
+                if (before !== session) {
+                    watch(session)
+                    barriers.rebind(role.id, before.generation, session.generation)
+                    info("mcbot 角色 ${role.id} 经代理重连，代次 ${before.generation} → ${session.generation}")
+                }
                 info("mcbot 角色 ${role.id} 已确认后端 ${boundary.target} 就绪，代次 ${session.generation}，轮次 ${session.lifecycle.round}")
             }
             if (boundary is McbotStep.Reconnect) {
@@ -129,6 +148,21 @@ internal class McbotRoles(
             if (delay > 0) Thread.sleep(delay)
             session.close()
         }
+    }
+
+    private fun recoverAfterExit(exit: ClusterExit, role: NativeRole, required: Set<String>, timeoutMs: Long): McbotSession {
+        val started = System.nanoTime()
+        exit.awaitExit(minOf(timeoutMs, remaining()))
+        val budgetMs = minOf(remaining(), timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+        if (budgetMs <= 0) throw TimeoutException("接管重连超时")
+        return client.spawn(
+            role.id,
+            role.username,
+            "${BotConnectionDefaults.HOST}:$port",
+            protocol,
+            budgetMs,
+            required = required,
+        )
     }
 
     private fun watch(session: McbotSession) {

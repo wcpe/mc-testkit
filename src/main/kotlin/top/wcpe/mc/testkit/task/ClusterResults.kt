@@ -1,6 +1,7 @@
 package top.wcpe.mc.testkit.task
 
 import top.wcpe.mc.testkit.contract.McTestkitResultFile
+import top.wcpe.mc.testkit.dsl.ExpectedBackendExit
 import top.wcpe.mc.testkit.verify.ResultReader
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -14,8 +15,20 @@ internal class ClusterResults(root: File, scenario: String, private val names: L
 
     fun readyFile(name: String): File = File(directory, "$name.ready")
 
-    fun prepare() {
+    fun requireNoVerdicts() {
+        for (name in names) {
+            check(!file(name).exists()) { "后端 $name 在故障授权前已写出结果" }
+        }
+    }
+
+    fun prepare(expected: ExpectedBackendExit? = null) {
         check(directory.mkdirs() || directory.isDirectory) { "无法创建逐服结果目录" }
+        if (expected != null) {
+            for (suffix in listOf("armed", "fault", "exit")) {
+                val previous = File(directory, "${expected.backend}.$suffix")
+                check(!previous.exists() || previous.delete()) { "无法清理上轮后端故障记录" }
+            }
+        }
         names.forEach {
             clearPreviousScenarioResult(directory, it)
             val ready = readyFile(it)
@@ -32,9 +45,12 @@ internal class ClusterResults(root: File, scenario: String, private val names: L
         readyFile(name).isFile
     }
 
-    fun await(seconds: Long, health: () -> Unit) = waitForAll(seconds, "结果", health) { name ->
+    fun await(seconds: Long, exit: ClusterExit? = null, health: () -> Unit) = waitForAll(seconds, "结果", health) { name ->
+        if (exit != null && name == exit.backend) return@waitForAll exit.confirmed()
         if (!file(name).isFile) return@waitForAll false
         ResultReader.read(directory, name)
+        // 不缓存触发故障之前的成功结论，避免稍后的主服退出使其变成有效接管。
+        exit?.requireTriggered()
         true
     }
 

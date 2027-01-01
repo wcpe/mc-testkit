@@ -20,6 +20,12 @@ folia-supported: true
 #   - YourPluginUnderTest
 
 commands:
+  # 仅限本轮被授权的默认后端与测试玩家。
+  kitfailover:
+    description: 验证本轮默认服的故障触发条件
+  # 由存活服核对真实选中槽和身份。
+  kitrecover:
+    description: 验证故障回退后的操作
   # 每次进入后端后核验本轮玩家槽位。
   kitvisit:
     description: 记录跨服访问与实际选择的槽位

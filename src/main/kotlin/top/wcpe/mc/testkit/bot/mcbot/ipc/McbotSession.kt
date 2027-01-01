@@ -23,16 +23,18 @@ internal class McbotSession(
     internal var disconnecting = false
     internal val ended = CompletableFuture<Unit>()
 
-    private var transition: CompletableFuture<Long>? = null
+    private var transition: CompletableFuture<Long?>? = null
+    private var allowFallback = false
 
     @Synchronized
-    fun expectTransfer(): CompletableFuture<Long> {
+    fun expectTransfer(allowDisconnect: Boolean = false): CompletableFuture<Long?> {
         check(!ended.isDone && transition == null) { "连接已关闭或已有切换" }
-        return CompletableFuture<Long>().also { transition = it }
+        allowFallback = allowDisconnect
+        return CompletableFuture<Long?>().also { transition = it }
     }
 
     @Synchronized
-    fun cancelTransfer(pending: CompletableFuture<Long>) {
+    fun cancelTransfer(pending: CompletableFuture<Long?>) {
         if (transition === pending) transition = null
     }
 
@@ -56,8 +58,15 @@ internal class McbotSession(
 
     @Synchronized
     internal fun finish(cause: IllegalStateException? = null) {
-        transition?.completeExceptionally(cause ?: IllegalStateException("切服期间连接已断开"))
+        // 只有已登记的接管步骤能把本次连接结束交给角色控制器。进程退出始终失败。
+        val signal = transition
         transition = null
+        if (signal != null && allowFallback && cause == null) {
+            disconnecting = true
+            signal.complete(null)
+        } else {
+            signal?.completeExceptionally(cause ?: IllegalStateException("切服期间连接已断开"))
+        }
         val state = if (cause == null) BotEvent.Connection.State.DISCONNECTED else BotEvent.Connection.State.PROCESS_ENDED
         lifecycle = lifecycle.copy(state = state)
         if (cause == null) ended.complete(Unit) else ended.completeExceptionally(cause)

@@ -76,6 +76,10 @@ internal object McbotReleaseProbe {
                 client.preflight(763, setOf("command", "wait_message"), TIMEOUT_MS)
                 val actions = setOf("register_channel", "send_payload", "unregister_channel")
                 if (version == CURRENT) {
+                    val direct = setOf("wait_message", "switch_item", "command")
+                    for (protocol in listOf(763, 764, 765, 766, 767, 770, 772)) {
+                        client.preflight(protocol, direct, TIMEOUT_MS)
+                    }
                     client.preflight(767, actions, TIMEOUT_MS)
                 } else {
                     val rejected = runCatching { client.preflight(767, actions, TIMEOUT_MS) }.exceptionOrNull()

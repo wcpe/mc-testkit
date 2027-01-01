@@ -5,14 +5,19 @@ import org.gradle.testkit.runner.GradleRunner
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.io.TempDir
 import top.wcpe.mc.testkit.bot.BotEvent
+import top.wcpe.mc.testkit.dsl.BackendPlatform
 import top.wcpe.mc.testkit.dsl.BotSpec
 import top.wcpe.mc.testkit.dsl.McbotSpec
+import top.wcpe.mc.testkit.dsl.ProxyPlatform
 import top.wcpe.mc.testkit.dsl.ScenarioSpec
+import top.wcpe.mc.testkit.topology.ResolvedBackend
+import top.wcpe.mc.testkit.topology.ResolvedProxy
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class NativeBotRuntimeTest {
@@ -33,10 +38,21 @@ class NativeBotRuntimeTest {
                 }
             }
         }
-        for (version in listOf("1.20.1", "1.21.1")) {
-            assertFalse(BotRuntime.select(native, version, true).requiresNpm)
+        val expected = mapOf(
+            "1.20" to 763, "1.20.1" to 763,
+            "1.20.2" to 764, "1.20.4" to 765, "1.20.6" to 766,
+            "1.21" to 767, "1.21.1" to 767,
+            "1.21.5" to 770, "1.21.8" to 772,
+        )
+        for ((version, protocol) in expected) {
+            val runtime = assertIs<NativeRuntime>(BotRuntime.select(native, version, true), "直连 $version 须使用原生运行时")
+            assertEquals(protocol, runtime.protocol, "直连 $version 选择了错误协议")
+            assertFalse(runtime.requiresNpm, "原生场景不应依赖 npm")
         }
-        assertFailsWith<GradleException> { BotRuntime.select(native, "1.12.2", false) }
+        for (version in listOf("1.12.2", "1.20.3", "1.21.6", "1.21.11", "26.1", "unknown")) {
+            val failure = assertFailsWith<GradleException> { BotRuntime.select(native, version, false) }
+            assertTrue(version in failure.message.orEmpty(), "错误应指出未验证的目标版本")
+        }
         native.via = "proxy"
         assertFailsWith<IllegalArgumentException> { BotRuntime.select(native, "1.20.1", false) }
         native.via = null
@@ -45,6 +61,27 @@ class NativeBotRuntimeTest {
             mcbot { command("second") }
         }
         assertFalse(BotRuntime.select(native, "1.20.1", false).requiresNpm)
+    }
+
+    @Test
+    @DisplayName("新增直连版本仍须拒绝未经验证的代理组合")
+    fun keepsProxyVersionChecksSeparate() {
+        val scenario = ScenarioSpec("proxy-probe").apply {
+            backend = "paper"
+            via = "gate"
+            bot {
+                username = "NativeBot"
+                mcbot { waitReady() }
+            }
+        }
+        val proxy = ResolvedProxy("gate", ProxyPlatform.BUNGEECORD, port = 25577, routes = listOf("paper"))
+        for (version in listOf("1.20.2", "1.20.4", "1.20.6", "1.21.5", "1.21.8")) {
+            val backend = ResolvedBackend("paper", BackendPlatform.PAPER, version, port = 25565)
+            val error = assertFailsWith<IllegalArgumentException> {
+                BotRuntime.select(scenario, version, true, proxy, listOf(backend))
+            }
+            assertTrue("BungeeCord" in error.message.orEmpty(), "应按代理支持范围拒绝 $version")
+        }
     }
 
     @Test

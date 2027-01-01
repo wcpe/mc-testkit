@@ -1,6 +1,6 @@
 # Kotlin 控制 mcbot
 
-首次接入可直接复制[独立 Kotlin 消费模板](../../template/README.md)，模板使用已发布的桩库 0.5.1 和 mcbot v0.37.0。新增的背包、重连、代理接口需要本地插件源码或包含这些接口的后续正式版。模板提供单人聊天和[多角色对照](fr-37-multi-bot-comparison.md)，包含安装、离线预置、能力诊断和切回 Mineflayer 的步骤。模板显式选择 mcbot，不改变插件在旧工程中的默认行为。
+首次接入可直接复制[独立 Kotlin 消费模板](../../template/README.md)，模板使用已发布的桩库 0.5.1 和 mcbot v0.37.0。背包、重连与代理接口自插件 0.31.0 起可用。新增的直连版本需要使用当前源码或包含此变更的发行版。模板提供单人聊天和[多角色对照](fr-37-multi-bot-comparison.md)，包含安装、离线预置、能力诊断和切回 Mineflayer 的步骤。模板显式选择 mcbot，不改变插件在旧工程中的默认行为。
 
 也可在已有工程中声明以下自定义场景，消费方需提供对应的服务端桩。
 
@@ -10,6 +10,7 @@ mcTestkit {
         platform = paper
         version = "1.21.1"
         javaVersion = 21
+        env("NATIVE_PROBE_VERSION", version)
     }
     scenario("native-probe") {
         backend = "server"
@@ -31,7 +32,7 @@ mcTestkit {
 }
 ```
 
-上例的 `nativecheck` 是[测试桩](../../src/test/fixtures/mcbot/src/main/java/probe/NativeProbe.java)提供的玩家命令。使用自己的插件时替换动作和服务端断言。命令允许一个前导斜杠，沿用玩家权限，切槽范围为 0 到 8。不要在动作参数里传入凭据。离场等待只控制连接持续时间，不能证明操作成功。
+`NATIVE_PROBE_VERSION` 供示例桩核对实际版本，使用其他桩时可移除。上例的 `nativecheck` 是[测试桩](../../src/test/fixtures/mcbot/src/main/java/probe/NativeProbe.java)提供的玩家命令。使用自己的插件时替换动作和服务端断言。命令允许一个前导斜杠，沿用玩家权限，切槽范围为 0 到 8。不要在动作参数里传入凭据。离场等待只控制连接持续时间，不能证明操作成功。
 
 ## 在 Kotlin 中复用场景和角色步骤
 
@@ -77,7 +78,7 @@ mcTestkit {
 
 ## 使用范围
 
-- 首批支持 1.20、1.20.1（763）及 1.21、1.21.1（767），离线模式、直连单后端，可声明[多个角色和副本](fr-37-parallel-barriers.md)。名称遵循离线玩家名规则。可用 `bot.op` 显式配置玩家权限。
+- 离线模式下的单后端直连按 [Paper 直连版本表](mcbot-capabilities.md#paper-直连)选择协议，可声明[多个角色和副本](fr-37-parallel-barriers.md)。名称遵循离线玩家名规则。可用 `bot.op` 显式配置玩家权限。
 - 省略运行时选择或在 `bot` 内调用一次 `mineflayer()` 均使用旧脚本。不能同时选择两种运行时，也不支持把 mcbot 与脚本 action、bot 环境变量或 Mineflayer 混合声明。压测、常驻批量和 serve 保留已有实现。要回退，请恢复旧 `bot` 声明、脚本目录及 Node.js 依赖。
 - 内部 IPC 支持同一进程的多个角色独立离场。不同角色的连接代次可以相同。关闭某个角色只发送该角色的 `disconnect`，用原登录请求号和代次匹配离场。已失效的会话不能对同名新角色执行动作。场景或构建服务收尾时才执行进程级 `quit`。每个角色的消息等待和订阅独立，所有角色按场景名匹配就绪。
 - 启动任务先校验程序、启动子进程并协商 IPC。验证任务在端口可连后按实际步骤进行离线预检和登录。每次 spawn 显式打开生命周期事件，等到服务端权威位置确认后，再核对当前角色和代次的连接能力。详见[能力预检顺序](mcbot-capabilities.md)。仅连接交付前可重试的失败允许在时限内额外尝试三次，不重放动作。
@@ -144,7 +145,7 @@ switchServer(target, readyMessage, command, timeoutMs) 默认发送 server 加�
 
 PowerShell 运行命令为 ./src/test/fixtures/mcbot-actions/verify-actions.ps1。脚本会移除 Node.js、npm、npx 和 Go 的执行路径，分别启动 Folia 1.20.1 和 Paper 1.21.1。两端都必须看到结果文件 status=PASS，并核对 chat=true、look=true、moved=true、quit=true。服务端桩会等待登录传送完成后再发送 E2E_READY，避免传送确认覆盖后续动作。
 
-[独立消费工程](../../src/test/fixtures/mcbot/build.gradle.kts)直接加载当前工作树编译的插件，并将 harness-core 源码编入测试桩，无需发布插件。使用 JDK 17 启动 Gradle，指定 `MC_TESTKIT_JAVA_HOME_17` 和 `MC_TESTKIT_JAVA_HOME_21`，分别供 Folia 和 Paper 使用。只在已接受相应使用条款的受控测试环境运行。
+[独立消费工程](../../src/test/fixtures/mcbot/build.gradle.kts)直接加载当前工作树编译的插件，并将 harness-core 源码编入测试桩，无需发布插件。使用 JDK 17 启动 Gradle，指定 `MC_TESTKIT_JAVA_HOME_17` 和 `MC_TESTKIT_JAVA_HOME_21`，分别供 Java 17 和 Java 21 的后端使用。只在已接受相应使用条款的受控测试环境运行。
 
 ```sh
 ./gradlew pluginUnderTestMetadata --rerun-tasks --no-build-cache
@@ -158,6 +159,8 @@ PowerShell 运行命令为 ./src/test/fixtures/mcbot-actions/verify-actions.ps1�
 
 | 模式 | 预期服务端观测 |
 | --- | --- |
+| `matrix` | 指定 `-PpaperVersion`，验证版本、登录、系统就绪、槽位 5 上的唯一命令、依次收到同文动作栏和系统回执、槽位 6 离场。运行步骤见[直连版本表](mcbot-capabilities.md#paper-直连) |
+| `no-bar` | 命令只回同文系统消息，等待动作栏超时，退出时仍在槽位 5，FAIL |
 | `normal` / `delayed` | 入服时或延迟发送正确就绪标记。只执行一次命令，执行时槽位为 5，收到回复后切到 6 并离场，PASS |
 | `no-ready` | 只有场景名不符的系统通知和同文动作栏，等待超时，命令数和最终槽位都为 0，FAIL |
 | `stale` | 命令前发送旧回复，命令后只有同文动作栏，最终停在槽位 5，FAIL |

@@ -9,6 +9,7 @@ import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotPeer.Companion.WAIT
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -19,6 +20,51 @@ import kotlin.test.assertTrue
 
 @Timeout(20)
 class McbotProtocolTest {
+    @Test
+    @DisplayName("直连逐协议核对进程和连接两次能力清单，创建连接沿用预检的协议号")
+    fun checksDirectProtocolAtBothStages() {
+        val required = linkedSetOf("wait_message", "switch_item", "command")
+        for (protocol in listOf(764, 765, 766, 770, 772)) {
+            McbotPeer("v0.37.0").use { peer ->
+                peer.negotiate()
+                val join = peer.start { spawn("b", "Demo", "example.invalid:25565", protocol, WAIT, required = required) }
+                fun caps(body: String) = body.replace("763", protocol.toString())
+                peer.capabilities(caps(CAPABILITIES), required = required.toList(), protocol = protocol.toLong())
+                val frame = peer.request("spawn")
+                assertEquals(protocol.toLong(), frame["game_protocol"], "创建时应沿用预检协议")
+                val key = frame["request_id"]
+                val identity = """"id":"b","generation":1,"game_protocol":$protocol"""
+                peer.send("""{"event":"connected",$identity,"request_id":"$key"}""")
+                peer.send("""{"event":"spawned",$identity,"spawn_round":1}""")
+                peer.connection(body = caps(CONNECTION), required = required.toList(), protocol = protocol.toLong())
+                join.awaitSuccess()
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("直连预检拒绝协议不符、缺少切槽能力和超时，迟到的预检回执不得发起连接")
+    fun rejectsInvalidDirectPreflight() = McbotPeer().use { peer ->
+        peer.negotiate()
+        val actions = listOf("wait_message", "switch_item", "command")
+        fun attempt(timeout: Long) = peer.start {
+            spawn("b", "Demo", "example.invalid:25565", 772, timeout, required = actions.toSet())
+        }
+        val mismatch = attempt(WAIT)
+        peer.capabilities(CAPABILITIES, required = actions, protocol = 772)
+        mismatch.rejected("772")
+        val missing = attempt(WAIT)
+        val caps = CAPABILITIES.replace("763", "772")
+        peer.capabilities(caps.replace("switch_item", "other"), required = actions, protocol = 772)
+        missing.rejected("switch_item")
+        val expired = attempt(500)
+        val query = peer.request("capabilities")
+        val error = assertFailsWith<ExecutionException> { expired.get(3, TimeUnit.SECONDS) }
+        assertIs<TimeoutException>(error.cause, "无回执时预检必须有界退出")
+        peer.reply(query, caps, """"game_protocol":772""")
+        peer.barrier()
+    }
+
     @Test
     @DisplayName("旧版只需命令时按后端协议完成两次预检，忽略未知字段并拦截未声明的动作")
     fun checksOnlyRequestedActions() = McbotPeer("v0.34.0").use { peer ->

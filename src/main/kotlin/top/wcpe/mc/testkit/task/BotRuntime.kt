@@ -31,6 +31,19 @@ internal sealed interface BotRuntime : Serializable {
     fun stop(ctx: TaskExecutionContext, scenario: ScenarioSpec)
 
     companion object {
+        // 明确列出已验收的直连版本。不能由版本号区间推断协议，也不能放宽代理的独立限制。
+        private val directProtocols = mapOf(
+            "1.20" to 763,
+            "1.20.1" to 763,
+            "1.20.2" to 764,
+            "1.20.4" to 765,
+            "1.20.6" to 766,
+            "1.21" to 767,
+            "1.21.1" to 767,
+            "1.21.5" to 770,
+            "1.21.8" to 772,
+        )
+
         fun validateTopology(scenario: ScenarioSpec, proxy: ResolvedProxy? = null) {
             if (scenario.botSpecs.none { it.nativeBot != null }) {
                 require(scenario.barriers.isEmpty()) { "场景 ${scenario.name} 的同步屏障只适用于 mcbot" }
@@ -105,11 +118,8 @@ internal sealed interface BotRuntime : Serializable {
                 "场景 ${scenario.name} 的 mcbot 展开后标识或用户名重复"
             }
             validateBarriers(scenario, roles)
-            val protocol = when (version) {
-                "1.20", "1.20.1" -> 763
-                "1.21", "1.21.1" -> 767
-                else -> throw GradleException("mcbot 首批直连支持 1.20.1 和 1.21.1，当前版本 $version 请使用 Mineflayer")
-            }
+            val protocol = directProtocols[version]
+                ?: throw GradleException("mcbot 未验证直连版本 $version，支持的版本为 ${directProtocols.keys.joinToString()}")
             return NativeRuntime(scenario.name, roles, protocol, offline)
         }
 
@@ -185,7 +195,7 @@ internal class MineflayerSession(
 internal class NativeRuntime(
     private val scenarioName: String,
     private val roles: List<NativeRole>,
-    private val protocol: Int,
+    val protocol: Int,
     private val offline: Boolean,
 ) : BotRuntime {
     override val requiresNpm = false

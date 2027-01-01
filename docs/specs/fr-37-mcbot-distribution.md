@@ -28,7 +28,7 @@ bash src/test/fixtures/mcbot-distribution/verify-linux.sh
 |---|---|
 | 空缓存依次请求 [v0.35.0](https://github.com/wcpe/mcbot/releases/tag/v0.35.0) 和 [v0.34.0](https://github.com/wcpe/mcbot/releases/tag/v0.34.0) | 各版本首次离线访问均失败且不创建版本目录。联网后分目录交付，每个版本只有本平台可执行文件、`manifest.json` 和 `checksums.txt`，无暂存目录。 |
 | 对照发行资产与运行结果 | 验收入口固定两版 GitHub Release API 中 `checksums.txt` 的 SHA-256，复核清单和程序摘要。解析器校验全部平台清单、程序长度与摘要，执行 `version --json` 核对版本、平台、修订及协议。 |
-| 新 JVM 断网后按同一顺序复用 | 两版均命中。冷、热两阶段分别从最终路径启动 `-ipc`，核对版本协商、`ping` 和 `quit` 回执及退出码 0。 |
+| 新 JVM 断网后按同一顺序复用 | 两版均命中。冷、热两阶段分别从最终路径启动 `-ipc`，核对版本协商、`ping` 和 `quit` 回执及退出码 0。当前版还逐个预检[直连协议](mcbot-capabilities.md#paper-直连)的等待消息、切槽和命令能力。 |
 | 已缓存正确版本却显式指定另一版程序 | 本地程序版本错误，禁止回退到正确缓存。 |
 | 对已确认可复用的副本先删除校验文件，再恢复并翻转程序末字节 | 缺项及同长度、仍具执行权限的损坏副本均在离线模式下失败。 |
 

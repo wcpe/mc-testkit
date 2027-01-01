@@ -61,7 +61,7 @@ mcTestkit {
 |---|---|---|
 | 后端 | Paper / Folia / Spigot | Paper/Folia 覆盖 1.7.10–1.21.1 代表版本 |
 | 代理 | Velocity / Waterfall / BungeeCord | 含 Velocity modern forwarding；压测不支持 Velocity（单端口） |
-| 机器人 | Mineflayer（Node.js ≥ 18）或 mcbot（原生程序） | mcbot 首批验证 1.20.1、1.21.1 直连。1.7.10 仅验服务端拉起 |
+| 机器人 | Mineflayer（Node.js ≥ 18）或 mcbot（原生程序） | mcbot 按[直连版本表](docs/specs/mcbot-capabilities.md#paper-直连)选择协议。1.7.10 仅验服务端拉起 |
 
 不在范围内：Bukkit / Sponge。
 

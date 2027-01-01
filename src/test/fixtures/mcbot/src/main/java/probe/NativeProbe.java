@@ -13,12 +13,17 @@ import top.wcpe.mc.testkit.harness.McTestkitHarnessPlugin;
 /** 只依据本服观察到的身份、指令执行时的实际槽位和退出事件判定。 */
 public final class NativeProbe extends McTestkitHarnessPlugin {
     private final String mode = System.getenv("NATIVE_PROBE_MODE");
+    private volatile boolean actionBarSent;
     private volatile boolean ready;
     private volatile boolean joined;
     private volatile int count;
     private volatile int observed = -1;
 
     @Override protected void onHarnessEnabled() {
+        if (!getServer().getMinecraftVersion().equals(System.getenv("NATIVE_PROBE_VERSION"))) {
+            fail("实际服务端版本与场景声明不一致");
+            return;
+        }
         runLater(800L, () -> { if (!isFinished()) fail("未在时限内完成离场"); });
     }
 
@@ -62,7 +67,10 @@ public final class NativeProbe extends McTestkitHarnessPlugin {
             count++;
             if (!"basic".equals(mode)) {
                 Player player = (Player) sender;
-                player.sendActionBar(Component.text("NATIVE_SLOT:" + observed));
+                if (!"no-bar".equals(mode)) {
+                    player.sendActionBar(Component.text("NATIVE_SLOT:" + observed));
+                    actionBarSent = true;
+                }
                 if (!"stale".equals(mode)) player.sendMessage("NATIVE_SLOT:" + observed);
             }
         }
@@ -74,7 +82,8 @@ public final class NativeProbe extends McTestkitHarnessPlugin {
         int finalSlot = event.getPlayer().getInventory().getHeldItemSlot();
         Map<String, String> details = Map.of("joined", String.valueOf(joined), "commands", String.valueOf(count),
             "heldSlot", String.valueOf(observed), "quit", "true", "version", getServer().getMinecraftVersion(),
-            "readySent", String.valueOf(ready), "finalSlot", String.valueOf(finalSlot));
+            "readySent", String.valueOf(ready), "actionBarSent", String.valueOf(actionBarSent),
+            "finalSlot", String.valueOf(finalSlot));
         boolean complete = "basic".equals(mode) ? finalSlot == 5 : ready && !"stale".equals(mode) && finalSlot == 6;
         if (joined && count == 1 && observed == 5 && complete) {
             pass("服务端确认玩家动作顺序、命令与离场", details);

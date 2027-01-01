@@ -21,7 +21,7 @@ enum class McbotMessageKind(internal val wire: String) {
 @McTestkitDsl
 class McbotSpec : Serializable {
     /** 固定版本用于下载和本地覆盖校验。 */
-    var version: String = "v0.35.0"
+    var version: String = "v0.36.1"
 
     /** 省略时按平台从对应发行版获取。 */
     var executable: File? = null
@@ -151,12 +151,20 @@ class McbotSpec : Serializable {
     }
 
     /** 以服务端 console 身份执行一条命令，回执仍由服务端通道鉴权和判定。 */
-    fun execCommand(text: String, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+    fun execCommand(text: String, timeoutMs: Long = ACTION_TIMEOUT_MS) = addCommand(text, timeoutMs, null)
+
+    /** 仅在支持输出捕获的服务端使用。按原始回执匹配，日志中不保存匹配串与命令输出。 */
+    fun execCommand(text: String, expectedOutput: String, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        require(expectedOutput.isNotBlank()) { "命令输出匹配串不能为空" }
+        addCommand(text, timeoutMs, expectedOutput)
+    }
+
+    private fun addCommand(text: String, timeoutMs: Long, expectedOutput: String?) {
         val command = text.removePrefix("/")
         if (command.isBlank() || command.any { it == '\r' || it == '\n' || it == '\u0000' }) {
             invalid("execCommand", "命令必须是非空单行文本")
         }
-        steps.add(McbotStep.ExecCommand(command, checkedTimeout("execCommand", timeoutMs)))
+        steps.add(McbotStep.ExecCommand(command, checkedTimeout("execCommand", timeoutMs), expectedOutput))
     }
 
     /** 按声明顺序执行多条 console 命令，任何一条失败都会停止后续命令。 */
@@ -308,7 +316,11 @@ internal sealed interface McbotStep : Serializable {
         val expected: ByteArray?,
         override val timeoutMs: Long = ACTION_TIMEOUT_MS,
     ) : McbotStep
-    class ExecCommand(val text: String, override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
+    class ExecCommand(
+        val text: String,
+        override val timeoutMs: Long = ACTION_TIMEOUT_MS,
+        val expectedOutput: String? = null,
+    ) : McbotStep
     class WaitPositionCorrection(override val timeoutMs: Long = ACTION_TIMEOUT_MS) : McbotStep
     class WaitStateAt(
         val x: Double,

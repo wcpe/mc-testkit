@@ -64,7 +64,7 @@ class NativeBotRuntimeTest {
     @DisplayName("默认使用正式版，出生时限只能声明一次，拒绝超长匹配串或无界等待")
     fun validatesMessageSteps() {
         val bot = McbotSpec()
-        assertEquals("v0.35.0", bot.version)
+        assertEquals("v0.36.1", bot.version)
         assertFailsWith<IllegalArgumentException> { bot.waitSpawn(0L) }
         bot.waitSpawn()
         assertFailsWith<IllegalArgumentException> { bot.waitSpawn() }
@@ -205,6 +205,8 @@ class NativeBotRuntimeTest {
             listOf("register_channel", "send_payload", "unregister_channel"),
             requiredMcbotActions(spec.actions).toList(),
         )
+        val implicit = McbotSpec().apply { registerChannel("demo:req") }
+        assertEquals(listOf("register_channel", "unregister_channel"), requiredMcbotActions(implicit.actions).toList())
         assertFailsWith<IllegalArgumentException> { McbotSpec().apply { registerChannel("invalid") } }
         assertFailsWith<IllegalArgumentException> {
             McbotSpec().apply { sendPayload("demo:req", ByteArray(32768)) }

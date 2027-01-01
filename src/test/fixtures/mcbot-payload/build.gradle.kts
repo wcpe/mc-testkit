@@ -31,7 +31,7 @@ tasks.compileJava { options.encoding = "UTF-8"; options.release.set(17); options
 val target = providers.gradleProperty("target").orElse("folia").get()
 val testPort = providers.gradleProperty("testPort").orNull?.toInt()
 val binary = providers.environmentVariable("NATIVE_PROBE_BIN").orNull?.let { file(it) }
-val fixedVersion = providers.gradleProperty("mcbotVersion").orElse("v0.36.0").get()
+val fixedVersion = providers.gradleProperty("mcbotVersion").orElse("v0.36.1").get()
 val template = providers.environmentVariable("NATIVE_PROBE_TEMPLATE").orNull
 val probe = tasks.jar
 
@@ -57,7 +57,10 @@ configure<McTestkitExtension> {
                 registerChannel("mc-testkit:payload")
                 sendPayload("mc-testkit:payload", byteArrayOf(0, 1, 2))
                 waitPayload("mc-testkit:payload", byteArrayOf(3, 4, 5), timeoutMs = 30_000)
+                sendPayload("mc-testkit:payload", byteArrayOf(5, 0, -1))
+                waitPayload("mc-testkit:payload", byteArrayOf(-128, 0, 7), timeoutMs = 30_000)
                 unregisterChannel("mc-testkit:payload")
+                waitMessage("PAYLOAD_UNREGISTERED", timeoutMs = 10_000)
                 disconnectAfterMs = 0
             }
         }

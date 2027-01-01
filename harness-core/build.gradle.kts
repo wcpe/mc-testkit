@@ -15,9 +15,8 @@ plugins {
 }
 
 group = "top.wcpe.mc"
-// 0.5.0：常驻批量复用桩地基——判定后复位不关服（finish 分流）、结果文件运行期重指
-// （rearmScenario）、onScenarioRearmed per-scenario bootstrap 接缝。属于**新增能力**，按语义化版本升 minor。
-version = "0.5.0"
+// Folia 拒绝反馈发送者时兼容控制台分派，已发布的 0.5.0 不包含这项修复。
+version = "0.5.1"
 
 repositories {
     mavenCentral()

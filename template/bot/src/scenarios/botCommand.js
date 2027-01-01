@@ -15,6 +15,8 @@ const { execCommand, execCommands } = require('@wcpe/mc-testkit-bot/lib/exec')
 // 两段验证只提供客户端诊断，最终 PASS/FAIL 由服务端 Harness 根据真实状态判定。
 module.exports = async function runBotCommand(context) {
   const { bot, config, log } = context
+  // 双角色模板走可对照的权限与余额场景，保留旧单角色工程的游戏模式探针。
+  if (['KitAdmin', 'KitGuest'].includes(config.username)) return require('./execCommandDemo')(context)
 
   await waitForMessage(
     bot,

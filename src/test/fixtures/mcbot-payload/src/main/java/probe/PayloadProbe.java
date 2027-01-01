@@ -5,6 +5,8 @@ import java.util.UUID;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerRegisterChannelEvent;
+import org.bukkit.event.player.PlayerUnregisterChannelEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.messaging.PluginMessageListener;
 import top.wcpe.mc.testkit.harness.McTestkitHarnessPlugin;
@@ -12,10 +14,23 @@ import top.wcpe.mc.testkit.harness.McTestkitHarnessPlugin;
 /** 服务端权威校验插件消息请求、回包和真实离场。 */
 public final class PayloadProbe extends McTestkitHarnessPlugin implements PluginMessageListener {
     private static final String CHANNEL = "mc-testkit:payload";
-    private static final byte[] REQUEST = {0, 1, 2};
-    private static final byte[] RESPONSE = {3, 4, 5};
+    private static final byte[][] REQUESTS = {{0, 1, 2}, {5, 0, -1}};
+    private static final byte[][] RESPONSES = {{3, 4, 5}, {-128, 0, 7}};
     private UUID playerId;
-    private boolean roundTrip;
+    private int rounds;
+    private boolean registered;
+    private boolean unregistered;
+
+    @EventHandler public void register(PlayerRegisterChannelEvent event) {
+        if (CHANNEL.equals(event.getChannel()) && event.getPlayer().getUniqueId().equals(playerId)) registered = true;
+    }
+
+    @EventHandler public void unregister(PlayerUnregisterChannelEvent event) {
+        if (CHANNEL.equals(event.getChannel()) && event.getPlayer().getUniqueId().equals(playerId)) {
+            unregistered = true;
+            sendControlMessage(event.getPlayer(), "PAYLOAD_UNREGISTERED");
+        }
+    }
 
     @Override protected void onHarnessEnabled() {
         getServer().getMessenger().registerIncomingPluginChannel(this, CHANNEL, this);
@@ -37,20 +52,18 @@ public final class PayloadProbe extends McTestkitHarnessPlugin implements Plugin
             fail("插件消息来源身份不符");
             return;
         }
-        if (!java.util.Arrays.equals(REQUEST, message)) {
+        if (!registered || unregistered || rounds >= REQUESTS.length || !java.util.Arrays.equals(REQUESTS[rounds], message)) {
             fail("插件消息请求字节不符");
             return;
         }
-        runOnMainThread(() -> {
-            player.sendPluginMessage(this, CHANNEL, RESPONSE);
-            roundTrip = true;
-        });
+        player.sendPluginMessage(this, CHANNEL, RESPONSES[rounds++]);
     }
 
     @EventHandler public void quit(PlayerQuitEvent event) {
         if (playerId == null || !event.getPlayer().getUniqueId().equals(playerId)) return;
-        Map<String, String> details = Map.of("player", event.getPlayer().getName(), "roundTrip", String.valueOf(roundTrip), "bytes", "3");
-        if (roundTrip) pass("服务端确认插件消息原始字节往返", details);
-        else fail("玩家离场前未完成插件消息往返", details);
+        Map<String, String> details = Map.of("rounds", String.valueOf(rounds), "registered", String.valueOf(registered),
+            "unregistered", String.valueOf(unregistered));
+        if (registered && unregistered && rounds == 2) pass("两轮请求与频道注销均已确认", details);
+        else fail("离场前未完成两轮请求或注销", details);
     }
 }

@@ -8,13 +8,7 @@ package com.example.e2e
  *
  * ## 机器人侧登记了、本枚举却没有的场景
  *
- * `template/bot/src/connectAndWait.js` 里登记了但本枚举**刻意不含**的两个 action：
- * `network-forensics`（只发 Plugin Message 做协议取证，不需要桩判定）与
- * `exec-command-demo`（照抄用的最薄示例，见 `template/README.md` 第 3 节）。
- *
- * 它们若被直接用进 DSL 的 `scenario("...")`，会因 id 对不上而在启动期判 FAIL——报错会同时
- * 列出「DSL 传了什么」与「本桩认识哪些」，不会退化成等 600 秒的静默超时。要用这两个 action
- * 就按上面三处同步登记（`template/README.md` 有步骤）。
+ * 网络取证使用独立观察端，network-forensics 不由本桩判定。
  *
  * @property id 场景字符串 id，须与机器人 action、编排声明的场景名完全一致（kebab-case）。
  */
@@ -28,7 +22,7 @@ enum class ScenarioName(val id: String) {
     /** 原始插件消息双向往返示例。 */
     PLUGIN_PAYLOAD("plugin-payload"),
 
-    /** console 命令回执示例，最终由服务端世界状态判定。 */
+    /** console 命令回执示例，最终由服务端执行记录和余额判定。 */
     EXEC_COMMAND_DEMO("exec-command-demo"),
 
     /** 跨服集群示例场景（集群编排）：桩对称——入服发就绪信号、收到机器人切换确认标记即 PASS。 */
@@ -43,14 +37,7 @@ enum class ScenarioName(val id: String) {
     /** 崩溃接管 fallback 示例场景（崩溃接管）：默认后端收崩溃触发即模拟宕机；bot 经代理回退到存活后端、确认到达即 PASS（薄示例）。 */
     CRASH_TAKEOVER("crash-takeover"),
 
-    /**
-     * bot 命令通道自检场景（FR-29 / FR-30 / FR-31，ADR-0027）：机器人先用 `execCommand` 以
-     * console 身份执行命令并断言**能拿到真实输出**，再用 `bot.chat` 以玩家身份执行需要 OP 的
-     * 命令验证 `op = true` 生效。两段都通过才 PASS。
-     *
-     * <p>这是框架自身能力的**实机验证场景**，不是业务示例——它存在的意义是把
-     * 「命令通道到底通不通、output 到底拿不拿得到」从推测变成事实。
-     */
+    /** 同轮使用 OP、非 OP 两名玩家，分别核对控制台账本顺序、权限及离场槽位。 */
     BOT_COMMAND("bot-command"),
 
     /**

@@ -92,6 +92,23 @@ internal class McbotClient(process: Process) : AutoCloseable {
         request(Deadline(timeoutMs), "ping", emptyMap())
     }
 
+    /** 先用所有角色的动作并集检查进程。登录时仍单独检查每个角色及其新连接。 */
+    fun preflight(protocol: Int, required: Set<String>, timeoutMs: Long) {
+        preflight(protocol, required, Deadline(timeoutMs))
+    }
+
+    private fun preflight(protocol: Int, actions: Set<String>, deadline: Deadline) {
+        require(actions.all { it in ipcActions }) { "mcbot 场景声明了不受支持的动作" }
+        val peerActions = actions.filterNot { it in telemetryRequirements }.toSet()
+        request(
+            deadline,
+            "capabilities",
+            mapOf("required_actions" to peerActions),
+            protocol = protocol.toLong(),
+            required = actions,
+        )
+    }
+
     /** 旧调用按消息开关选择默认动作。显式传入时只允许本场景声明的动作，空集表示仅出生。 */
     fun spawn(
         id: String,
@@ -105,15 +122,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         val deadline = Deadline(timeoutMs)
         require(id.isNotBlank() && username.isNotBlank() && address.isNotBlank() && protocol > 0) { "mcbot 连接参数无效" }
         val actions = required.toSet()
-        require(actions.all { it in ipcActions }) { "mcbot 场景声明了不受支持的动作" }
-        val peerActions = actions.filterNot { it in telemetryRequirements }.toSet()
-        request(
-            deadline,
-            "capabilities",
-            mapOf("required_actions" to peerActions),
-            protocol = protocol.toLong(),
-            required = actions,
-        )
+        preflight(protocol, actions, deadline)
         val reply = request(
             deadline,
             "spawn",
@@ -160,7 +169,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
     fun subscribePayload(id: String, channel: String, timeoutMs: Long, owner: McbotSession? = null): McbotPayloads {
         val stream = synchronized(lock) {
             val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
-            McbotPayloads(id, checkNotNull(active.generation), active.round, nextKey())
+            McbotPayloads(id, checkNotNull(active.generation), active.round, nextKey(), channel)
         }
         val fields = mapOf("category" to "payload", "channel" to channel, "subscription_id" to stream.subscription)
         request(Deadline(timeoutMs), "subscribe", fields, id, stream = stream, owner = owner)
@@ -200,7 +209,17 @@ internal class McbotClient(process: Process) : AutoCloseable {
         request(Deadline(timeoutMs), "unregister_channel", mapOf("channel" to channel, "generation" to generation(id)), id, owner = owner)
     }
 
-    fun sendPayload(id: String, channel: String, data: ByteArray, timeoutMs: Long, owner: McbotSession? = null) {
+    fun nextCommandId(): String = "mctk-cmd-" + serial.incrementAndGet()
+
+    fun sendPayload(
+        id: String,
+        channel: String,
+        data: ByteArray,
+        timeoutMs: Long,
+        owner: McbotSession? = null,
+        listener: McbotPayloads? = null,
+    ) {
+        require(data.size <= 32767) { "插件消息超过发送上限" }
         request(
             Deadline(timeoutMs),
             "send_payload",
@@ -210,6 +229,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 "data_base64" to java.util.Base64.getEncoder().encodeToString(data),
             ),
             id,
+            stream = listener,
             owner = owner,
         )
     }
@@ -391,9 +411,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
                     "mcbot 消息连接代次或出生轮次已失效"
                 }
                 if (cmd == "subscribe") {
+                    fun duplicate(other: McbotStream?): Boolean =
+                        other != null && other.id == id && other.category == stream.category &&
+                            (stream !is McbotPayloads || other !is McbotPayloads || stream.channel == other.channel)
                     check(
-                        subscriptions.values.none { it.id == id && it.category == stream.category } &&
-                            pending.values.none { it.cmd == cmd && it.id == id && it.stream?.category == stream.category },
+                        subscriptions.values.none(::duplicate) &&
+                            pending.values.none { it.cmd == cmd && duplicate(it.stream) },
                     ) { "mcbot ${stream.category} 订阅已存在" }
                 } else {
                     check(subscriptions[stream.subscription] === stream) { "mcbot ${stream.category} 订阅已结束" }
@@ -462,6 +485,9 @@ internal class McbotClient(process: Process) : AutoCloseable {
             ) {
                 active.round = round
                 active.session?.respawn(round)
+                subscriptions.values.filterIsInstance<McbotPayloads>().filter { it.id == id }.forEach {
+                    it.close("出生轮次已变化")
+                }
                 // 重生不能重启步骤，也不能让旧轮次的等待跨轮完成。
                 pending.values.filter { it.id == id && it.stream != null && it.cmd != "unsubscribe" }.forEach {
                     finish(it, IllegalStateException("mcbot 出生轮次已变化"))
@@ -474,7 +500,11 @@ internal class McbotClient(process: Process) : AutoCloseable {
             val active = spawned[id]
             if (active != null && active.generation == generation && (key == null || key == active.key)) {
                 spawned.remove(id)
-                subscriptions.entries.removeIf { it.value.id == id }
+                subscriptions.entries.removeIf {
+                    if (it.value.id != id) return@removeIf false
+                    (it.value as? McbotPayloads)?.close("连接已断开")
+                    true
+                }
                 active.session?.finish()
                 pending.values.filter { it.id == id && it.generation == generation }.forEach {
                     finish(it, event.failure("disconnected"))
@@ -587,6 +617,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             request.cmd == "unsubscribe" && event["event"] == "unsubscribed" -> {
                 if (stream is McbotMessages) stream.recordDrops(event)
                 subscriptions.remove(stream.subscription)
+                (stream as? McbotPayloads)?.close("订阅已取消")
             }
             else -> return
         }
@@ -660,6 +691,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             pending.clear()
             spawned.values.forEach { it.session?.finish(cause) }
             spawned.clear()
+            subscriptions.values.forEach { (it as? McbotPayloads)?.close("进程已关闭") }
             subscriptions.clear()
             writes.clear()
         }

@@ -1,5 +1,5 @@
 plugins {
-    id("top.wcpe.mc-testkit") version "0.27.0"
+    id("top.wcpe.mc-testkit") version "0.29.0"
 }
 
 evaluationDependsOn(":harness")
@@ -18,7 +18,7 @@ val slots = if (profile == "trio") {
 val serverFiles = providers.gradleProperty("serverFiles").orElse("server").get()
 val testPort = providers.gradleProperty("testPort").orNull?.toInt()
 val localBot = providers.gradleProperty("mcbotBin").orNull?.let { file(it) }
-val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.35.0").get()
+val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.36.1").get()
 
 mcTestkit {
     backend(target) {
@@ -72,6 +72,65 @@ mcTestkit {
                         waitMessage("MULTI_CHECKED:$player", timeoutMs = 60_000)
                         waitMessage("MULTI_EXIT:$player", timeoutMs = 65_000)
                         disconnectAfterMs = 0
+                    }
+                }
+            }
+        }
+    }
+    scenario("plugin-payload") {
+        backend = target
+        resultTimeoutSeconds = 180
+        bot {
+            username = "KitPayload"
+            if (runtime == "mineflayer") {
+                mineflayer()
+                action = "plugin-payload"
+            } else {
+                mcbot {
+                    version = botVersion
+                    executable = localBot
+                    waitSpawn()
+                    waitReady()
+                    registerChannel("mc-testkit:payload")
+                    sendPayload("mc-testkit:payload", byteArrayOf(0, 1, 2))
+                    waitPayload("mc-testkit:payload", byteArrayOf(3, 4, 5))
+                    sendPayload("mc-testkit:payload", byteArrayOf(5, 0, -1))
+                    waitPayload("mc-testkit:payload", byteArrayOf(-128, 0, 7))
+                    unregisterChannel("mc-testkit:payload")
+                    waitMessage("PAYLOAD_UNREGISTERED")
+                    disconnectAfterMs = 0
+                }
+            }
+        }
+    }
+
+    // 两种驱动共用同一组玩家、OP 名单和服务端业务断言。
+    for (example in listOf("exec-command-demo", "bot-command")) {
+        scenario(example) {
+            backend = target
+            resultTimeoutSeconds = 180
+            val names = if (example == "bot-command") listOf("KitAdmin", "KitGuest") else listOf("KitDemo")
+            for (player in names) {
+                bot(player.lowercase()) {
+                    username = player
+                    op = player == "KitAdmin"
+                    if (runtime == "mineflayer") {
+                        mineflayer()
+                        action = example
+                    } else {
+                        mcbot {
+                            version = botVersion
+                            executable = localBot
+                            waitSpawn()
+                            waitReady()
+                            execCommand("kitcontrol $player open")
+                            execCommands(listOf("kitcontrol $player grant", "kitcontrol $player spend"))
+                            if (example == "bot-command") {
+                                command("kitpermission")
+                                waitMessage("KIT_ALLOWED:${player == "KitAdmin"}")
+                            }
+                            disconnectAfterMs = 0
+                        }
                     }
                 }
             }

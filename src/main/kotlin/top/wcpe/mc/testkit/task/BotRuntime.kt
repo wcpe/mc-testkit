@@ -7,6 +7,8 @@ import top.wcpe.mc.testkit.bot.BotProcessHandle
 import top.wcpe.mc.testkit.bot.BotSession
 import top.wcpe.mc.testkit.bot.botLogFile
 import top.wcpe.mc.testkit.bot.mcbot.distribution.McbotBinaryResolver
+import top.wcpe.mc.testkit.bot.mcbot.distribution.McbotPlatform
+import top.wcpe.mc.testkit.bot.mcbot.ipc.IPC_VERSION
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.WAIT_MESSAGE
 import top.wcpe.mc.testkit.dsl.BarrierSpec
@@ -175,9 +177,19 @@ internal class NativeRuntime(
             ctx::info,
         )
         try {
-            val process = McbotProcess(handle, McbotClient(handle.process))
+            val client = McbotClient(handle.process)
+            val process = McbotProcess(handle, client)
             try {
                 process.negotiate(spec.version)
+                val platform = McbotPlatform.current()
+                val target = "${spec.version} ${platform.goos}/${platform.goarch} IPC v$IPC_VERSION 游戏协议 $protocol"
+                val requirements = roles.flatMap { requiredMcbotActions(it.spec.actions) }.toSet()
+                try {
+                    client.preflight(protocol, requirements, 10_000L)
+                } catch (e: IllegalStateException) {
+                    throw GradleException("mcbot $target 场景预检失败，${e.message}", e)
+                }
+                ctx.info("mcbot $target 场景预检通过")
                 ctx.outputService.get().registerProcess(botLogFile(ctx.layout.resultsDir, processKey), process)
             } catch (e: Exception) {
                 process.close()
@@ -230,6 +242,9 @@ internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> =
             is McbotStep.WaitStateAt -> listOf("state")
             is McbotStep.Barrier -> emptyList() // 本地同步，无需向进程申请动作能力。
         }
+    }.apply {
+        // 隐式收尾同样需要注销。先保留显式步骤顺序，让缺失动作的下标仍指向原声明。
+        if ("register_channel" in this) add("unregister_channel")
     }
 
 /** 场景退出、任务失败和构建服务关闭都可能发起收尾，只有首个调用者拥有退出权。 */

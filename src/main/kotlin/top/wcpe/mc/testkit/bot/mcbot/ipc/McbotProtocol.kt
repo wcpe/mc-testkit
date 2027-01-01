@@ -77,7 +77,11 @@ private fun Map<*, *>.checkEvents(stage: String, required: Set<String>) {
     }
     if (required.any { it in payloadActions }) {
         requireEvent("payload")
-        val categories = (this["event_stream"] as? Map<*, *>)?.get("categories") as? List<*>
+        requireEvent("subscribed")
+        requireEvent("unsubscribed")
+        val stream = this["event_stream"] as? Map<*, *>
+        val categories = stream?.get("categories") as? List<*>
+        check(stream?.get("payload_encoding") == "base64") { "mcbot $stage 缺少 payload 的 Base64 编码能力" }
         check(categories?.contains("payload") == true) { "mcbot 缺少插件消息订阅能力，请使用支持 IPC payload 的固定发行版" }
     }
     required.filter { it in telemetryRequirements }.forEach { requirement ->

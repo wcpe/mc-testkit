@@ -284,7 +284,7 @@ object McTestkitTasks {
         )
 
         // ③ 固定名任务（npm 安装 / 缓存回写 / 清缓存 / 收掉之前的构建留下的进程）
-        registerFixedTasks(project, ctx)
+        registerFixedTasks(project, ctx, topology.backends)
         registerStopProcessesTask(project, ctx, topology)
 
         // ④ 数据驱动：每个场景注册 prepare / e2e（+ bot 时 launch / withBot；+ via 时经代理任务）
@@ -533,8 +533,8 @@ object McTestkitTasks {
         )
     }
 
-    /** 注册三个固定名任务（[McTestkitTaskNames] 常量）。 */
-    private fun registerFixedTasks(project: Project, ctx: TaskExecutionContext) {
+    /** 注册固定名任务（[McTestkitTaskNames] 常量）。 */
+    private fun registerFixedTasks(project: Project, ctx: TaskExecutionContext, backends: List<ResolvedBackend>) {
         registerExec(project, McTestkitTaskNames.NPM_INSTALL_BOT) { task ->
             task.group = TASK_GROUP
             task.description = "安装机器人 mineflayer 依赖（npm install）"
@@ -567,7 +567,11 @@ object McTestkitTasks {
             task.description = "将运行库 / 下载缓存回写到持久缓存目录"
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
-                val written = syncBackendRuntimeCaches(ctx.layout)
+                val active = ProcessLedger.records(ctx.layout.resultsDir).filter { it.isAlive() }.map { it.key }.toSet()
+                val inactive = backends.filter { "$LEDGER_KEY_BACKEND/${it.name}" !in active }
+                val written = syncBackendRuntimeCaches(ctx.layout, inactive, ctx::readEnv) {
+                    it in ctx.outputService.get().preparedBackends
+                }
                 if (written.isEmpty()) {
                     ctx.info("没有可回写的运行库（运行目录为空）；持久缓存：${ctx.layout.persistentServerBaseDir.absolutePath}")
                 } else {
@@ -579,14 +583,31 @@ object McTestkitTasks {
             }
         }
 
+        registerTask(project, McTestkitTaskNames.RUNTIME_CACHE_INFO, ownsRunOutput = false) { task ->
+            task.group = TASK_GROUP
+            task.description = "统计共享运行库对象数量及字节数"
+            task.doLast { ctx.info(ctx.layout.runtimeCacheInfo()) }
+        }
+
+        val days = project.providers.gradleProperty("mcTestkit.cacheMaxAgeDays")
+        val limit = project.providers.gradleProperty("mcTestkit.cacheMaxMiB")
+        registerTask(project, McTestkitTaskNames.PRUNE_RUNTIME_CACHE, ownsRunOutput = false) { task ->
+            task.group = TASK_GROUP
+            task.description = "按最近使用时间及容量回收共享运行库对象"
+            task.doLast {
+                val age = days.orNull?.toLong()
+                val bytes = limit.orNull?.toLong()?.let { Math.multiplyExact(it, 1024L * 1024) }
+                require(age != null || bytes != null) { "请指定 -PmcTestkit.cacheMaxAgeDays 或 -PmcTestkit.cacheMaxMiB" }
+                ctx.info(ctx.layout.runtimeStore.maintain(age, bytes))
+            }
+        }
+
         registerTask(project, McTestkitTaskNames.PURGE_RUNTIME_CACHE, ownsRunOutput = false) { task ->
             task.group = TASK_GROUP
-            task.description = "清空持久缓存目录（下次运行重新填充）"
+            task.description = "清理当前项目的运行库清单，保留共享对象及其他项目清单"
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
-                val cacheDir = ctx.layout.persistentServerBaseDir
-                cacheDir.deleteRecursively()
-                ctx.info("已清空持久缓存：${cacheDir.absolutePath}")
+                ctx.info("已清理本项目 ${ctx.layout.purgeRuntimeIndexes()} 份运行库缓存清单")
             }
         }
     }
@@ -1270,7 +1291,7 @@ object McTestkitTasks {
 
                     // ② 逐后端后台起（同 SCENARIO / RESULT_FILE）；同版本缓存接力移到起动段
                     val sameVersionPredecessors = sameVersionStartupPredecessors(
-                        clusterBackends.map { backend -> backend.name to backend.version },
+                        clusterBackends.map { backend -> backend.name to backend.runtimeIdentity() },
                     )
                     clusterBackends.forEach { backend ->
                         sameVersionPredecessors[backend.name]?.let { predecessor ->
@@ -3071,9 +3092,10 @@ object McTestkitTasks {
             backend,
             // 只把「本后端要提权的用户名」并入资源，不改动预检结果里的模板 / 依赖插件
             resources.copy(opNames = opNames),
-            cacheDirectory = ctx.layout.persistentBackendCacheDir(backend.name),
+            cache = if (persistent) null else BackendRuntimeCache(ctx.layout, backend, ctx::readEnv),
             persistent = persistent,
         ) { ctx.info(it) }
+        if (!persistent) ctx.outputService.get().preparedBackends.add(runDir)
     }
 
     /**
@@ -3992,7 +4014,11 @@ object McTestkitTasks {
         version = backend.version,
         mavenCoordinate = backend.mavenServer,
         sources = sources,
-    )
+    ).also { jar ->
+        if (LoomServerJar.find(ctx.layout, backend, jar)?.seed() == true) {
+            ctx.info("后端 ${backend.name} 从 Loom 缓存复用原版服务端 ${backend.version}，Paperclip SHA-256 校验通过")
+        }
+    }
 
     /**
      * 解析后端应用的 `java` 可执行路径（多版本服务端拉起）。
@@ -4229,9 +4255,17 @@ internal fun sameVersionStartupPredecessors(nodes: List<Pair<String, String>>): 
 
 /** 将已就绪后端的运行库复制给同版本后继节点，避免 Paper 重复下载同一官方基础 jar。 */
 internal fun copyRuntimeCaches(sourceRunDirectory: File, targetRunDirectory: File) {
-    RunLayout.PRESERVED_RUNTIME_CACHE_ENTRIES.forEach { name ->
-        val source = File(sourceRunDirectory, name)
-        if (source.exists()) source.copyRecursively(File(targetRunDirectory, name), overwrite = true)
+    // 只补缺失的原版引导包。插件库和版本补丁即使在同版本集群也属于各自的后端。
+    val cache = sourceRunDirectory.resolve("cache")
+    if (java.nio.file.Files.isSymbolicLink(cache.toPath())) return
+    val destination = targetRunDirectory.resolve("cache")
+    if (java.nio.file.Files.isSymbolicLink(destination.toPath())) return
+    val copier = PrivateRuntimeCopy()
+    cache.listFiles()?.filter { it.name.startsWith("mojang_") && it.extension == "jar" }?.forEach { source ->
+        val target = destination.resolve(source.name)
+        if (java.nio.file.Files.isRegularFile(source.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) && !target.exists()) {
+            copier.copy(source, target)
+        }
     }
 }
 
@@ -4267,38 +4301,20 @@ internal fun backendRunDirsByName(layout: RunLayout): Map<String, File> {
         ?: emptyMap()
 }
 
-/**
- * 把工作根下各后端运行目录里的运行库 / 缓存回写到**按后端隔离**的持久缓存目录。
- *
- * **按后端分别回写**：写入 `server-base/<backendName>/`，与 [restoreBackendRuntimeCache] 的下标
- * 一一对应。早先的实现把所有后端合并写入同一个 `server-base/`（且 `overwrite = true`），
- * 多版本矩阵下后写的会覆盖先写的——恢复时拿到的就是错版本，而这正是「按后端隔离」要防的
- * `UnsupportedClassVersionError`。
- *
- * 已存在的缓存文件按 `overwrite = true` 覆盖：回写方向与本轮运行目录一致（缓存应当跟上最新一轮），
- * 与恢复方向的「只补缺失、不覆盖」相反——两侧的不对称是刻意的，因为「新」在两侧指的是不同东西。
- *
- * 纯 IO、无 Gradle 依赖，便于用临时目录单测（回写 → 清理 → 恢复的完整链路）。
- *
- * @return 后端名 → 实际回写的子目录名列表；无内容可回写的后端不出现在结果里
- */
-internal fun syncBackendRuntimeCaches(layout: RunLayout): Map<String, List<String>> {
-    layout.persistentServerBaseDir.mkdirs()
-    val written = LinkedHashMap<String, List<String>>()
-    backendRunDirsByName(layout).forEach { (backendName, runDir) ->
-        val cacheDir = layout.persistentBackendCacheDir(backendName)
-        val copied = RunLayout.PRESERVED_RUNTIME_CACHE_ENTRIES.filter { name ->
-            val source = File(runDir, name)
-            if (!source.exists()) {
-                false
-            } else {
-                source.copyRecursively(File(cacheDir, name), overwrite = true)
-                true
-            }
-        }
-        if (copied.isNotEmpty()) {
-            written[backendName] = copied
-        }
+/** 只处理当前拓扑且在本版本准备过的默认运行目录。手动同步不回收运行副本。 */
+internal fun syncBackendRuntimeCaches(
+    layout: RunLayout,
+    backends: List<ResolvedBackend>,
+    readEnv: (String) -> String? = { null },
+    release: (File) -> Boolean = { false },
+): Map<String, List<String>> {
+    val runs = backendRunDirsByName(layout)
+    val written = linkedMapOf<String, List<String>>()
+    for (backend in backends) {
+        val run = runs[backend.name] ?: continue
+        if (layout.isPersistentBackendRunDir(backend.name)) continue
+        val entries = BackendRuntimeCache(layout, backend, readEnv).sync(release(run))
+        if (entries.isNotEmpty()) written[backend.name] = entries.toList()
     }
     return written
 }

@@ -298,8 +298,10 @@ dependencies {
 | `launch<Key>Driver` | 启动该场景的进程驱动（driver 车道：`scenario { driver { } }` 声明时注册；声明多 driver 时起多个进程） |
 | `e2e<Key>WithDriver` | 一键「启动进程驱动 + 验证」（driver 车道） |
 | `npmInstallE2eBot` | 安装机器人 mineflayer 依赖（固定名） |
-| `syncE2eRuntimeCache` | 运行库/下载缓存回写到持久缓存（固定名）。**由各终态任务（`e2e<Key>` / `e2e<Key>Via<Proxy>` / `e2e<Key>Cluster` / `e2e<Key>Stress` / `serve<Key>`）经 `finalizedBy` 自动执行**，通常无需手工调用；按后端分别回写 `server-base/<backendName>/` |
-| `purgeE2eRuntimeCache` | 清空持久缓存（固定名） |
+| `syncE2eRuntimeCache` | 自动收尾时把本版本准备过的默认后端运行库回写为共享对象和项目清单，单独调用时保留运行副本 |
+| `e2eRuntimeCacheInfo` | 显示共享库的对象数、字节数以及本项目的清单引用和缺失数 |
+| `pruneE2eRuntimeCache` | 按 `-PmcTestkit.cacheMaxAgeDays=N` 或 `-PmcTestkit.cacheMaxMiB=N` 回收共享对象，至少指定一个非负整数 |
+| `purgeE2eRuntimeCache` | 清除本子项目所有版本的运行库清单。保留共享对象、旧版目录和其它项目清单。详见[缓存管理](OPERATIONS.md#runtime-cache) |
 | `stopE2eProcesses` | 收掉之前的构建留下的全部后端、代理、机器人与钩子进程（固定名，不论声明了哪些拓扑都注册，只有直连场景的工程靠它收尾）：只认进程台账与 `output-run.state` 里身份核对得上的进程，连同子孙进程一起收；不按 pid 文件停（之前的构建留下的 pid 文件可能已指向复用了该 pid 的无关进程），本次构建仍在监管的进程留给监管，不接手结果目录（见 §3.7）。同一条命令里的场景、钩子与 serve 任务都排在它之后：`./gradlew stopE2eProcesses e2e<Key>` 先收尾再开跑。直连场景端口被占、结果目录拒绝接手时的报错都指向它 |
 | `stopProxy<Proxy>` | 停止某代理（按 pid 文件与进程台账收尾）；由 `e2e<Key>Via<Proxy>` 经 `finalizedBy` 触发，亦可单独调用 |
 | `e2e<Key>Cluster` | 集群跑某场景：N 后端全后台 + 代理（单 listener + N 具名 server）+ bot 经代理 `/server` 切换，读结果判 PASS/FAIL（FR-10） |

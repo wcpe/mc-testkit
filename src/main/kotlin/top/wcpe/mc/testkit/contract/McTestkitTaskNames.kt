@@ -13,7 +13,11 @@ object McTestkitTaskNames {
     /** 运行库 / 下载缓存回写到持久缓存。 */
     const val SYNC_RUNTIME_CACHE = "syncE2eRuntimeCache"
 
-    /** 清空持久缓存。 */
+    /** 统计共享缓存和按需回收。 */
+    const val RUNTIME_CACHE_INFO = "e2eRuntimeCacheInfo"
+    const val PRUNE_RUNTIME_CACHE = "pruneE2eRuntimeCache"
+
+    /** 清空当前工程的持久缓存清单。 */
     const val PURGE_RUNTIME_CACHE = "purgeE2eRuntimeCache"
 
     /**

@@ -6,6 +6,12 @@
 
 ## [未发布]
 
+### 变更
+
+- 默认后端的运行库改为按内容跨项目共享。项目和版本各有独立清单，运行中的文件可独立修改。停服后释放已校验入库的运行库文件及其配套元数据，并移除 Paperclip 启动副本。升级后旧缓存不会自动迁移，首次运行可能需要联网。
+- Paper 和 Folia 可从 WCPE Loom 缓存只读复用原版服务端包。仅复用通过本次 Paperclip 校验的副本，兼容 `fabric.loom.cache.dir`。
+- 新增 `e2eRuntimeCacheInfo` 和 `pruneE2eRuntimeCache`。`purgeE2eRuntimeCache` 只清理本子项目的新清单。详见[缓存管理](docs/OPERATIONS.md#runtime-cache)。
+
 ## [0.29.0] - 2026-12-31
 
 ### 新增

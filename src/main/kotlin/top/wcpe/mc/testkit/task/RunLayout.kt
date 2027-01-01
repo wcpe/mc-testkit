@@ -60,8 +60,15 @@ class RunLayout(
     /** 服务端 / 代理 jar 的下载缓存根（挂 Gradle 用户主目录，跨工程 / 跨 clean 复用，避免反复下载）。 */
     val jarCacheRoot: File get() = File(gradleUserHome, "caches/$JAR_CACHE_DIR_NAME")
 
+    /** 与 WCPE Loom 的 LoomFilesBaseImpl.getUserCache 保持一致，只在任务执行时读取。 */
+    internal val loomCacheRoot: File
+        get() = System.getProperty("fabric.loom.cache.dir")?.takeIf { it.isNotEmpty() }?.let(::File)
+            ?: gradleUserHome.resolve("caches/fabric-loom")
+
+    internal val runtimeStore: RuntimeObjectStore get() = RuntimeObjectStore(gradleUserHome.resolve("caches/mc-testkit-runtime/v1"))
+
     /**
-     * 持久运行库缓存根（运行库 / 资源回写此处，`clean` 后可恢复而非冷启动）。
+     * 项目级清单根，内容对象由 Gradle 用户目录共享。
      *
      * **为什么按后端分目录（见 [persistentBackendCacheDir]）而不是共用一份**：
      * `libraries` / `cache` / `versions` 是**版本敏感**的——新 Paper 拉到 Java 16+ 依赖，
@@ -195,7 +202,7 @@ fun cleanRunDirPreservingRuntimeCaches(runDir: File) {
 }
 
 /**
- * 从持久缓存恢复某后端运行目录的运行库 / 缓存子目录（[RunLayout.PRESERVED_RUNTIME_CACHE_ENTRIES]）。
+ * 旧版目录复制接口，仅供显式使用旧布局的调用方。编排任务改用 [BackendRuntimeCache]，不自动导入来源版本未知的旧文件。
  *
  * **为什么必须有这一步**：只回写不恢复等于缓存从未生效——运行目录每轮由
  * [cleanRunDirPreservingRuntimeCaches] 重建，若不同时恢复，冷启动依旧反复下载

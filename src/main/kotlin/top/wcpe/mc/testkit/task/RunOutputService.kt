@@ -27,6 +27,7 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     private val runId = UUID.randomUUID().toString()
 
     // 配置缓存会给不同任务反序列化出不同上下文。用本次构建共享的服务交接进程。
+    internal val preparedBackends: MutableSet<File> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val processes = java.util.concurrent.ConcurrentHashMap<File, McbotProcess>()
     private val scripts = java.util.concurrent.ConcurrentHashMap<File, MineflayerSession>()
 

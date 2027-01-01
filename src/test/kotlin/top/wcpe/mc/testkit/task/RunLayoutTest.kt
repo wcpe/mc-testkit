@@ -2,6 +2,8 @@ package top.wcpe.mc.testkit.task
 
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.io.TempDir
+import top.wcpe.mc.testkit.dsl.BackendPlatform
+import top.wcpe.mc.testkit.topology.ResolvedBackend
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -20,6 +22,8 @@ class RunLayoutTest {
 
     @TempDir
     lateinit var tmp: File
+
+    private val backends = listOf("s1", "s2").map { ResolvedBackend(it, BackendPlatform.PAPER, "1.20.1", port = 25565) }
 
     private fun layout(): RunLayout = RunLayout(
         buildDir = File(tmp, "build"),
@@ -233,7 +237,8 @@ class RunLayoutTest {
     @DisplayName("回写持久缓存后经清理再从缓存恢复应把运行库内容带回运行目录")
     fun restoreAfterCleanAndSyncRoundTrip() {
         val layout = layout()
-        val cacheDir = layout.persistentBackendCacheDir("s1")
+        val cache = BackendRuntimeCache(layout, backends.first())
+        cache.prepare()
         // 用真实的后端运行目录（run-<backendName>）：回写侧靠目录名反推后端名，路径不对就串不到一起
         val runDir = layout.backendRunDir("s1").apply { mkdirs() }
         // 第一轮：运行目录已由 paperclip 拉好运行库与缓存
@@ -242,13 +247,13 @@ class RunLayoutTest {
         writeFile(runDir, "versions/1.20.1/1.20.1.jar", "round-trip-version")
 
         // ① 回写：调**生产函数**（而非测试里另写一份等价逻辑），确保断言的正是真实回写行为
-        val written = syncBackendRuntimeCaches(layout)
+        val written = syncBackendRuntimeCaches(layout, backends)
         assertEquals(
             setOf("s1"),
             written.keys,
             "回写应识别出后端 s1（按 run-<name> 目录名归位），实际=$written",
         )
-        assertTrue(File(cacheDir, "libraries/a/b/c.jar").isFile, "回写后缓存应含运行库")
+        assertTrue(cache.manifest.readText().contains("libraries/a/b/c.jar"), "清单应记录运行库")
 
         // ② 清理：模拟下一轮运行目录重建（保留子目录本身，但先整目录删掉以贴近 clean 的真实场景）
         runDir.deleteRecursively()
@@ -256,7 +261,7 @@ class RunLayoutTest {
         cleanRunDirPreservingRuntimeCaches(runDir)
 
         // ③ 恢复：修复前缺这一步，运行目录重建后仍是冷启动（paperclip 会重下约 50MB 原版 jar）
-        restoreBackendRuntimeCache(cacheDir, runDir)
+        assertEquals(3, cache.prepare())
 
         assertEquals(
             "round-trip-cached",
@@ -308,6 +313,8 @@ class RunLayoutTest {
     @DisplayName("回写应按后端分别归位到各自的缓存目录而不得混用一份")
     fun syncWritesEachBackendIntoItsOwnCacheDirectory() {
         val layout = layout()
+        val caches = backends.map { BackendRuntimeCache(layout, it) }
+        caches.forEach { it.prepare() }
         // 两个后端（不同版本、Java 8 与 Java 16+）各自拉到版本敏感的运行库，且存在同名文件
         val runS1 = layout.backendRunDir("s1").apply { mkdirs() }
         val runS2 = layout.backendRunDir("s2").apply { mkdirs() }
@@ -315,27 +322,29 @@ class RunLayoutTest {
         writeFile(runS1, "cache/vanilla.jar", "s1-cache")
         writeFile(runS2, "libraries/lib.jar", "s2-library")
 
-        val written = syncBackendRuntimeCaches(layout)
+        val written = syncBackendRuntimeCaches(layout, backends)
 
         assertEquals(setOf("s1", "s2"), written.keys, "两个后端都应被回写，实际=$written")
-        // 关键：同名文件各自落在自己的后端目录里，不得后写的覆盖先写的
+        layout.workRoot.deleteRecursively()
+        caches.forEach { it.prepare() }
+        // 同名文件按后端分别恢复。
         assertEquals(
             "s1-library",
-            File(layout.persistentBackendCacheDir("s1"), "libraries/lib.jar").readText(),
-            "s1 的运行库应落在 server-base/s1/ 下",
+            File(layout.backendRunDir("s1"), "libraries/lib.jar").readText(),
+            "s1 的运行库应恢复到自己的运行目录",
         )
         assertEquals(
             "s2-library",
-            File(layout.persistentBackendCacheDir("s2"), "libraries/lib.jar").readText(),
-            "s2 的同名运行库应落在 server-base/s2/ 下，不得被 s1 覆盖",
+            File(layout.backendRunDir("s2"), "libraries/lib.jar").readText(),
+            "s2 的同名运行库应恢复到自己的运行目录，不得被 s1 覆盖",
         )
         assertEquals(
             "s1-cache",
-            File(layout.persistentBackendCacheDir("s1"), "cache/vanilla.jar").readText(),
+            File(layout.backendRunDir("s1"), "cache/vanilla.jar").readText(),
             "s1 的下载缓存应落在自己的目录下",
         )
         assertFalse(
-            File(layout.persistentBackendCacheDir("s2"), "cache/vanilla.jar").exists(),
+            File(layout.backendRunDir("s2"), "cache/vanilla.jar").exists(),
             "s2 未拉到的下载缓存不应被 s1 的内容顶替",
         )
     }
@@ -348,7 +357,7 @@ class RunLayoutTest {
         val proxyRunDir = layout.proxyRunDir.apply { mkdirs() }
         writeFile(proxyRunDir, "libraries/proxy-lib.jar", "proxy-library")
 
-        val written = syncBackendRuntimeCaches(layout)
+        val written = syncBackendRuntimeCaches(layout, backends)
 
         assertEquals(emptyMap(), written, "只有代理运行目录时不应回写任何后端缓存，实际=$written")
         assertFalse(

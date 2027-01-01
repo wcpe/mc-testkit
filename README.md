@@ -51,6 +51,7 @@ mcTestkit {
 **工程化**
 - 桩插件骨架 + 机器人内核脚手架（`template/`，拷贝即用）
 - 共享协议胶水：`harness-core`（Maven）+ `@wcpe/mc-testkit-bot`（npm）
+- 默认运行库按内容跨工程共享，使用 `e2eRuntimeCacheInfo` 查看占用。详见[缓存管理](docs/OPERATIONS.md#runtime-cache)。
 - 兼容 Gradle `--configuration-cache` 与 `--build-cache`
 - 自测模式：被测插件就是本模块时可零样板接线
 

@@ -37,6 +37,8 @@
 
 [ADR-0033](0033-mcbot-multiple-roles.md) 直连场景共享 mcbot 进程
 
+[ADR-0034](0034-runtime-object-store.md) 按内容共享运行库，按项目和版本恢复
+
 > 模板：状态 / 背景 / 决策 / 理由 / 后果 / 备选方案。
 
 > **别慌通读**：ADR 有意稀少（只为重大决策写），理解现状看 [`../ARCHITECTURE.md`](../ARCHITECTURE.md)，ADR 只按需查"为什么"；被取代的归档不打扰，当前架构 = 未取代的活跃集。增长过快是滥写信号——日常变更归 PRD 状态列 + CHANGELOG。

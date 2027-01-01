@@ -74,14 +74,15 @@
 
 ### 5.2 作为工具运行 E2E 时（消费方常见故障）
 - **反复下载服务端/代理**：检查内置下载缓存目录是否被清；首次需联网，之后复用。
-- **持久运行库缓存的排障（`syncE2eRuntimeCache` / `server-base`）**：除了上面的 jar 下载缓存，框架还有一份**持久运行库缓存**，用于让运行目录重建（`clean` / 清目录）后不必重新下载运行库与资源——Paper 的 paperclip 会把约 50MB 的原版服务端 jar 下到运行目录的 `cache/`，不恢复则每轮重来。要点与排查：
-  - **它在哪**：`<根工程>/.gradle/mc-testkit/server-base/<后端名>/`（每后端一份 `libraries` / `cache` / `assets` / `versions`）。按后端隔离是必须的——这些内容是**版本敏感**的，多版本矩阵共用一份会让新版 Paper 的 Java 16+ 依赖被旧版（Java 8）服务端复用而抛 `UnsupportedClassVersionError`。
-  - **它怎么填**：固定名任务 `syncE2eRuntimeCache` 由各终态任务（`e2e*` / `e2e*Via*` / `e2e*Cluster` / `e2e*Stress` / `serve*`）以 `finalizedBy` **自动收尾执行**，通常无需手工调用；**失败路径也会回写**，所以一次失败运行拉到的运行库同样沉淀下来。
-  - **它怎么用**：铺运行目录时先清理、再按后端从缓存**只补缺失**（不覆盖运行目录里已有的本轮产物）。日志会打印「已从持久缓存恢复后端 X 的运行库 N 个文件」；**没有这行说明本轮确实是冷启动**（缓存还没被回写过，或后端名对不上），此时出现下载是正常的。
-  - **想强制冷启动 / 怀疑缓存坏了**：跑 `./gradlew purgeE2eRuntimeCache` 清空整份 `server-base`，下次运行重新下载填充。手工 `rm -rf .gradle/mc-testkit/server-base` 等价。
-  - **磁盘占用**：每个后端一份完整运行库，量级为**单后端 150MB 上下**（主要是 `libraries` 与 `cache` 两项，随服务端版本与注入插件变化；具体数值请以本机实测为准——`du -sh .gradle/mc-testkit/server-base/*/*`，本文不钉死实测值免得随版本漂移）。多版本矩阵按后端数倍增。空间紧张时优先删不常跑的后端目录（`server-base/<后端名>/`），或整体 `purgeE2eRuntimeCache`。
-  - **后端改名后缓存没命中**：缓存目录与运行目录都以**后端名**为下标（`server-base/<后端名>/` ↔ `run-<后端名>`）。改名等于换了一份缓存，旧目录不会被自动清除——确认无用后手工删除即可（框架不会把别的后端的库错配给它）。
-  - **`run-proxy` 不参与回写**：代理运行目录虽同样以 `run-` 开头，但被显式排除（它没有对应的后端缓存下标），故代理不会被误当成后端。配套地，**后端名 `proxy` 是保留字**：若声明了它，其运行目录 `run-<proxy>` 恰好就是代理目录 `run-proxy`，既会被代理铺目录时整删、又会被上述排除吃掉缓存；故配置期即中文报错，改用别的后端名即可（**代理**名叫 `proxy` 不受影响）。
+- <a id="runtime-cache"></a>**运行库缓存管理**
+  - 默认后端在 `<根工程>/.gradle/mc-testkit/server-base/<后端名>/` 存放版本清单。新对象位于 `<GRADLE_USER_HOME>/caches/mc-testkit-runtime/v1/objects/`，与服务端下载缓存 `mc-testkit-jars` 独立。使用相同 Gradle 用户目录的多个工程可以复用内容。不同用户目录各存一套。
+  - 准备阶段按清单校验并补齐运行库。启动期间各后端使用私有文件，支持写时复制的文件系统可减少实际复制。不同工程并发仍应使用各自的工作目录和端口。不要把两个任务指向同一个可写运行目录。
+  - 终态任务自动触发 `syncE2eRuntimeCache`，成功写入清单后释放本轮已停机后端中与共享对象逐字节相同的文件，包括 JAR、校验文件和资源，并移除框架的 Paperclip 引导副本。即使场景失败也会尝试回写。单独同步只处理与当前配置匹配、已由新版准备的目录。自定义 `runDirectory`、代理及注入目录 `server-libraries` 不参加。
+  - 使用 WCPE Loom 时，Paper 或 Folia 的 Paperclip 若声明了原版包校验值，启动前可只读复用 `<GRADLE_USER_HOME>/caches/fabric-loom/<版本>/minecraft-server.jar`。已设置 `-Dfabric.loom.cache.dir=...` 时只查该目录。保留已有运行文件，只在缺失时复制到私有临时文件，按 Paperclip 的 `META-INF/download-context` 校验 SHA-256 后使用。未命中或校验失败时保留原有启动流程。
+  - 停服时，若 Loom 仍保存内容一致的原版包，mc-testkit 不再为它写入新对象。后续清理 Loom 可能需要 Paperclip 重新下载原版包，离线使用时请保留该文件。已有的 mc-testkit 对象仍按原策略回收。Loom 的解包、映射和补丁产物不参与，清理任务也不会写入 Loom。
+  - `./gradlew e2eRuntimeCacheInfo` 查看共享库对象数和字节数，以及本项目所有清单的引用、不同内容及缺失对象数。
+  - `./gradlew purgeE2eRuntimeCache` 清理当前子项目的新清单。要让默认后端冷启动，还需在停机后清理对应运行目录。旧版目录缺少版本标记，升级后首次运行按冷启动处理。确认无人使用后再清理旧版的四个子目录，保留新版 `.index` 文件。
+  - `./gradlew pruneE2eRuntimeCache -PmcTestkit.cacheMaxAgeDays=30 -PmcTestkit.cacheMaxMiB=4096` 先按最后使用时间，再按剩余总容量回收最旧的对象。两个参数可以单独使用。数值为非负整数，容量设为 0 会清空共享对象。最后使用时间按小时更新。此操作影响整个 Gradle 用户目录，运行中的私有副本不受影响，缺失对象的清单在下次准备时会失效，可能需要重新下载。离线环境请先确认可重新提供运行库。
 - **服务端起不来且报 `ClassNotFoundException`**：先看运行目录的 `<key>.log`，再看启动日志里的选路行（`按自包含 jar 启动` / `按运行库 classpath 启动`）。运行目录带注入运行库目录 `server-libraries/` 的构件走后者，依赖由 `.mc-testkit-<key>-classpath.jar` 的清单给出；该清单是**启动时刻**的快照，运行库有变动需重跑任务重建。paperclip 自有的 `libraries/` 不参与 classpath（它是服务端自己的运行库目录，跨轮保留只为省重复下载）。
 - **端口占用 / 残留进程**：框架在**起服前会做端口预检**——端口被占即在起服前中文失败，报错里直接给出该端口与按端口排查的命令（Windows `netstat -ano | findstr :<端口>`；Linux `ss -ltnp | grep :<端口>`），不会再出现「日志先报端口已就绪、随后服务端 `bind(..) failed: 地址已在使用`」那种误导形态。清理分三种情形：
   1. **先跑停任务**：`./gradlew stopE2eProcesses` 任何工程都有（只有直连场景的工程也有），它**按进程台账**收掉之前的构建留下的逃逸进程（服务端、代理、bot、场景钩子进程都登记，pid 文件已随运行目录清理丢失也能找回），核对身份后连同子孙进程一起收掉，再收掉 `output-run.state` 里记着的、上一次失败构建收尾时没停下的进程；它不按 pid 文件停，也不碰本次构建仍在监管的进程，和场景写在一起（`./gradlew stopE2eProcesses e2e<Key>`）就是先收尾再开跑。有配套停任务时（`stop<Key>Serve` / `stop<Key>Cluster` / `stop<Key>Stress` / `stopProxy<Proxy>`）也可以跑它：它先让进程监管停掉本次构建起的 bot 与钩子进程、按 pid 文件收该场景的服务端与代理，再做同样的台账兜底。停任务都不接手结果目录，结果目录被拒绝接手时也照常能跑。台账落 `<工程>/build/mc-testkit/results/process-ledger.properties`，可安全手工删除（删掉只失去「收尾上一轮逃逸进程」的能力，不影响后续起服）。

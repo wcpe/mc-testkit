@@ -1,6 +1,6 @@
-# Kotlin 直连 mcbot
+# Kotlin 控制 mcbot
 
-首次接入可直接复制[独立 Kotlin 消费模板](../../template/README.md)，使用已发布的插件 0.29.0 和 mcbot v0.36.1。桩库 0.5.1 发布前请按模板说明显式组合本地桩，旧版基础场景可固定 0.5.0。模板提供单人聊天和[多角色对照](fr-37-multi-bot-comparison.md)，包含安装、离线预置、能力诊断和切回 Mineflayer 的步骤。模板显式选择 mcbot，不改变插件在旧工程中的默认行为。
+首次接入可直接复制[独立 Kotlin 消费模板](../../template/README.md)，模板使用已发布的桩库 0.5.1 和 mcbot v0.37.0。新增的背包、重连、代理接口需要本地插件源码或包含这些接口的后续正式版。模板提供单人聊天和[多角色对照](fr-37-multi-bot-comparison.md)，包含安装、离线预置、能力诊断和切回 Mineflayer 的步骤。模板显式选择 mcbot，不改变插件在旧工程中的默认行为。
 
 也可在已有工程中声明以下自定义场景，消费方需提供对应的服务端桩。
 
@@ -16,7 +16,7 @@ mcTestkit {
         bot {
             username = "NativeBot"
             mcbot {
-                version = "v0.36.1"
+                version = "v0.37.0"
                 waitSpawn()
                 waitReady(timeoutMs = 10_000L)
                 switchItem(5)
@@ -78,10 +78,42 @@ mcTestkit {
 ## 使用范围
 
 - 首批支持 1.20、1.20.1（763）及 1.21、1.21.1（767），离线模式、直连单后端，可声明[多个角色和副本](fr-37-parallel-barriers.md)。名称遵循离线玩家名规则。可用 `bot.op` 显式配置玩家权限。
-- 省略运行时选择或在 `bot` 内调用一次 `mineflayer()` 均使用旧脚本。不能同时选择两种运行时，也不支持把 mcbot 与脚本 action、bot 环境变量或 Mineflayer 混合声明。代理、集群、压测、常驻批量和 serve 保留已有实现。要回退，请恢复旧 `bot` 声明、脚本目录及 Node.js 依赖。
+- 省略运行时选择或在 `bot` 内调用一次 `mineflayer()` 均使用旧脚本。不能同时选择两种运行时，也不支持把 mcbot 与脚本 action、bot 环境变量或 Mineflayer 混合声明。压测、常驻批量和 serve 保留已有实现。要回退，请恢复旧 `bot` 声明、脚本目录及 Node.js 依赖。
 - 内部 IPC 支持同一进程的多个角色独立离场。不同角色的连接代次可以相同。关闭某个角色只发送该角色的 `disconnect`，用原登录请求号和代次匹配离场。已失效的会话不能对同名新角色执行动作。场景或构建服务收尾时才执行进程级 `quit`。每个角色的消息等待和订阅独立，所有角色按场景名匹配就绪。
 - 启动任务先校验程序、启动子进程并协商 IPC。验证任务在端口可连后按实际步骤进行离线预检和登录。每次 spawn 显式打开生命周期事件，等到服务端权威位置确认后，再核对当前角色和代次的连接能力。详见[能力预检顺序](mcbot-capabilities.md)。仅连接交付前可重试的失败允许在时限内额外尝试三次，不重放动作。
 - 进程就绪、玩家出生与插件业务就绪分别处理。客户端回执仅供诊断。最终由 Harness 根据本轮实际状态写出 `build/mc-testkit/results/<场景>.properties`。
+
+## 背包和光标
+
+使用 mcbot v0.37.0。两个方法均先按连接和出生轮次订阅，再读取玩家窗口 0。checkInventory 只检查一次，waitInventory 在增量到达时重读快照并在丢帧时定期复核。只有同一修订的所有条件都成立才继续。未同步的槽位不等于空槽，数量 0 仅匹配已确认空槽。重生、断线或取消使等待失效，不使用本地切槽预测。物品编号依游戏协议变化，实际业务仍由服务端桩核对。
+
+~~~kotlin
+waitInventory(timeoutMs = 10_000) {
+    synced()
+    selectedSlot(3)
+    slot(36, 7)
+    cursor(0)
+}
+checkInventory { slot(37, 0) }
+~~~
+
+玩家窗口槽号为 0 至 45，快捷栏对应 36 至 44，选中槽序号为 0 至 8。slot 和 cursor 可传非负的 itemId 约束非空物品。真实双角色例子见 [inventory-probe](../../src/test/fixtures/mcbot-inventory/build.gradle.kts)。
+
+## 同身份离场与重连
+
+在直连场景中，reconnect(delayMs = 30_500, maxAttempts = 2, timeoutMs = 120_000) 主动关闭当前连接并请求有限次重连。延迟从旧连接完成清理后开始，下一代必须重新出生并通过连接预检。这个步骤会自动在新连接上等待本场景的 E2E_READY，新连接业务就绪受独立的消息时限与场景总预算限制。旧请求和频道不会重放，需要的频道请重新注册。取消或等待超时会终止策略，登录拒绝和重试耗尽都会阻止后续步骤。
+
+使用 e2eQuitReconnectWithBot 对照两种运行时。桩使用单调时钟判断同一身份是否真正离场至少 30 秒，记录中段离线采样，拒绝过早的重进和错误身份。
+
+## BungeeCord 代理
+
+单后端声明 backend 和 via 后使用 `e2e<Key>Via<Proxy>` 入口。双后端声明 backends 和 via 后使用 `e2e<Key>Cluster`。将尖括号及其中的占位词替换成任务名对应的场景和代理。已有直连入口保留。只支持 BungeeCord 配合同平台、同版本的一个或两个 Paper 1.21.1 或 Folia 1.20.1 后端。Velocity、Waterfall、混合版本和超过两个后端在原生路径启动前拒绝。旧工程默认的 Mineflayer 路径保持原有拓扑策略。
+
+switchServer(target, readyMessage, command, timeoutMs) 默认发送 server 加目标名。代理须提供对应命令，或在 command 参数传入桩的切服命令。先登记下一轮切服，再发送命令。只接收同一代次的下一次 transfer 或 reconfiguration，重新检查连接能力后等待目标桩的专属消息。普通重生、断线或旧轮次消息不能替代到达。目标消息应包含本轮后端标识和访问序号。新世界就绪后才重建显式声明且尚未注销的频道，不重放业务命令。示例见 [BungeeCord 双后端夹具](../../src/test/fixtures/mcbot-proxy/build.gradle.kts)。
+
+## 逐后端判定
+
+集群声明 `requireAllBackends = true` 后，编排在启动前清理每服的旧结果和就绪标记。每个后端桩完成初始化后，在分配的 `后端名.properties` 旁创建 `后端名.ready`。编排等待所有标记后才允许玩家接入，标记只能表示可接入。以同一个超时预算等候所有结果，任一失败即终止，不再使用单个后端的 PASS 作为整个网络的结论。旧集群默认保留单一结果模式。原生代理和采用逐服判定的 BungeeCord 仅绑定本机。参见[两次往返示例](../../template/README.md#受控离场与跨服)。
 
 ## 等待和订阅
 

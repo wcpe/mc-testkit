@@ -20,6 +20,12 @@ folia-supported: true
 #   - YourPluginUnderTest
 
 commands:
+  # 每次进入后端后核验本轮玩家槽位。
+  kitvisit:
+    description: 记录跨服访问与实际选择的槽位
+  # 本服业务完成后才能请求下一跳。
+  kitroute:
+    description: 经 BungeeCord 切换到本轮目标服
   kitcheckin:
     description: 多角色场景由服务端读取玩家当前快捷栏槽位
   # 记录经过鉴权的控制台命令和业务余额。

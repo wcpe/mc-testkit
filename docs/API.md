@@ -35,13 +35,14 @@ mcTestkit {
         mavenServer("io.papermc.paper:paper:1.12.2") // 可省；服务端 jar 来自 Maven 坐标（优先级：*_JAR > 本坐标 > 内置下载）
         runDirectory = "run/s1"   // 可省；持久运行目录（相对工程目录），不再每轮清空，世界与插件数据留到下一轮（FR-33）
     }
+    backend("s2") { version = "1.20.1" }
     // 代理节点与路由
     proxy("wf") {
         platform = waterfall      // velocity | waterfall | bungeecord
         version = "3.1.1"         // 可省；Velocity 使用自身版本号
         javaVersion = 17          // 可省；按 MC_TESTKIT_JAVA_HOME_17 选择运行时
         port = 25577              // Int?，可省
-        routesTo("s1")            // 转发到的后端名（路由目标存在性配置期校验）
+        routesTo("s1", "s2")      // 转发到的后端名（路由目标存在性配置期校验）
         plugin("MC_TESTKIT_E2E_PROXY_PLUGIN_JAR")
         jvmArg("-Dexample.flag=true")
         javaAgent("SERVERPROBE_AGENT_JAR")
@@ -49,7 +50,7 @@ mcTestkit {
         templateDirectory("MC_TESTKIT_E2E_PROXY_TEMPLATE_DIR")
     }
     // 端到端场景
-    scenario("smoke")             // 无机器人：仅 prepare + verify
+    scenario("smoke") { backend = "s1" } // 无机器人：仅 prepare + verify
     scenario("buySuccess") {
         backend = "s1"            // 运行于哪个后端（null=默认/单后端）
         via = "wf"               // 经哪个代理（null=直连）
@@ -60,10 +61,11 @@ mcTestkit {
         }
     }
     // 集群场景（FR-10，ADR-0008）：在 scenario 块内加 backends(...) 即多后端，bot 经代理 /server 切换
-    scenario("cross-server") {
+    // 此处使用消费方自己的脚本与桩。仓库的双服示例见 template/network.gradle.kts。
+    scenario("route-probe") {
         backends("s1", "s2")      // 多后端引用（有序）；非空即集群场景，与单后端 backend= 互斥
         via = "wf"               // 集群必经代理（bot 经它在后端间 /server 切换）
-        bot { username = "Switcher"; action = "cross-server" }
+        bot { username = "Switcher"; action = "route-probe" }
     }
     // 压测场景（FR-11，ADR-0008）：scenario 块内加 stress {} 即压测，每服 botsPerServer 个 bot 钉服持续施压
     scenario("continuous-stress") {
@@ -87,7 +89,7 @@ mcTestkit {
     // 单场景多 bot（FR-16）·同质批量（集群 N 个切服 bot）：count 复制 N 份，各唯一 username、经 BOT_INDEX 区分
     scenario("g16") {
         backends("s1", "s2"); via = "wf"
-        bot { username = "P"; action = "cross-server"; count = 8 }   // 复制 8 份：username P1..P8、BOT_INDEX 1..8，各自经代理 /server 切
+        bot { username = "P"; action = "g16"; count = 8 }   // 复制 8 份：username P1..P8、BOT_INDEX 1..8，各自经代理 /server 切
     }
     // driver 车道（通用进程驱动）：消费方自带的任意命令（calcite 真客户端 / 外部驱动），
     // 编排像管 bot 一样管它的生命周期——按场景起、场景结束必杀净
@@ -154,7 +156,13 @@ mcTestkit {
 
 **机器人运行时选择**。省略实现声明或在 `bot` 内调用 `mineflayer()` 均沿用脚本路径。一个 `bot` 只能显式选择一次运行时。原生和脚本运行时不能在同一场景混用。
 
-**直连原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.36.1`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`registerChannel(...)`、`unregisterChannel(...)`、`sendPayload(...)`、`waitPayload(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息或插件消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem`、`command` 和插件消息动作支持可选的 `timeoutMs`。`step` 只分派文本参数动作，二进制插件消息使用类型安全的方法。旧的单参数方法继续可用。
+**原生机器人（FR-37）**。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.37.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`registerChannel(...)`、`unregisterChannel(...)`、`sendPayload(...)`、`waitPayload(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息或插件消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem`、`command` 和插件消息动作支持可选的 `timeoutMs`。`step` 只分派文本参数动作，二进制插件消息使用类型安全的方法。旧的单参数方法继续可用。
+
+同身份离场使用 [reconnect](specs/fr-37-native-bot.md#同身份离场与重连)，代理切服使用 [switchServer](specs/fr-37-native-bot.md#bungeecord-代理)。
+
+集群可选 `requireAllBackends = true`，各服结果保存在 `results/cluster-场景名/后端名.properties`。各服桩完成初始化后在同目录创建 `后端名.ready`，编排等齐本轮标记才启动 Bot。就绪标记不参与判分。仅在所有本轮结果均为 PASS 时成功。见[跨服模板](../template/network.gradle.kts)和[运行方法](../template/README.md#受控离场与跨服)。
+
+玩家背包支持 checkInventory 和 waitInventory。前者核对单份快照，后者等待同一修订上所有条件匹配。语义及示例见[背包和光标](specs/fr-37-native-bot.md#背包和光标)。
 
 控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令、消息、插件频道或 console 命令能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
 
@@ -833,7 +841,7 @@ module.exports = async function runBatchScenario(context) {
 - **`harness-core`**：`top.wcpe.mc:harness-core:0.5.1`（Maven，maven.wcpe.top）。纯 Java、零 Kotlin 依赖、**Java 8 字节码**（兼容 Paper 1.7.10–1.21 多版本烟雾）、paper-api 仅 compileOnly。提供 `McTestkitEnv`（契约 env 常量 / 读取 / serve 空闲判断）、`McTestkitProtocol`（冻结控制协议常量）、`McTestkitResultWriter`（结果文件原子写出）、`McTestkitHarnessPlugin`（Bukkit 抽象基类：场景/结果文件解析、serve 空闲短路、判定收尾、E2E_READY、Paper/Folia 兼容调度、按世界投递 `runOnWorldThread`、常驻批量复位与 rearm）。模板 `plugin.yml` **不声明 `api-version`**（声明 1.20 会拒载旧版，声明 1.8 会被 1.20+ 拒绝）。
 - **`@wcpe/mc-testkit-bot`**：`@wcpe/mc-testkit-bot@0.4.0`（npm）。mineflayer 公共内核 `runBot({ scenarios })`（端口探测 / 重试 / action 分发 / 断线重连 / 优雅收尾），子路径 `@wcpe/mc-testkit-bot/lib/{messages,random,normalize,env,commands,exec}`（`commands` 为命令通道通信原语、`exec` 为命令执行 API，见 §3.4.1 / §3.4.2；`exec` 的两个函数在 `commands` 上也有惰性别名）。断线重连延迟自 0.4.0 起可配：进程级经 `…BOT_RECONNECT_DELAY_MS`（缺省 3000，向后兼容），场景级经 `reconnectOnDisconnect({ delayMs })` 逐次覆盖（须在本次 quit/end 前登记；重复登记不累加延迟，也不补发先前 Promise）——「玩家 quit → 离场 ≥N 秒 → 同身份重进」的会话状态机验收赖此表达（**客户端重连等待**下界，自客户端 end 事件起计；服务端实际离场时长由桩侧 quit → 重进的精确计时判定，模板样例见 `template/bot/src/scenarios/quitReconnect.js`）。
 
-**消费方接线**：桩库 0.5.1 发布前请使用[组合构建](../template/README.md#插件频道和命令示例)。桩插件 `implementation("top.wcpe.mc:harness-core:0.5.1")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
+**消费方接线**：桩插件 `implementation("top.wcpe.mc:harness-core:0.5.1")`（打进插件 jar），继承 `McTestkitHarnessPlugin` 写业务场景；机器人 `npm i @wcpe/mc-testkit-bot`，入口登记 action → 场景驱动表。`template/` 是这两个构件的示例消费者。
 
 ## 5. 编程 API：复用下载/运行基建（FR-23，ADR-0017）
 

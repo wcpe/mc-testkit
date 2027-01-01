@@ -1,5 +1,5 @@
 plugins {
-    id("top.wcpe.mc-testkit") version "0.29.0"
+    id("top.wcpe.mc-testkit") version "0.30.0"
 }
 
 evaluationDependsOn(":harness")
@@ -18,7 +18,7 @@ val slots = if (profile == "trio") {
 val serverFiles = providers.gradleProperty("serverFiles").orElse("server").get()
 val testPort = providers.gradleProperty("testPort").orNull?.toInt()
 val localBot = providers.gradleProperty("mcbotBin").orNull?.let { file(it) }
-val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.36.1").get()
+val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.37.0").get()
 
 mcTestkit {
     backend(target) {

@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit
 
 /** 同一 Gradle 用户目录内只保存一份内容。锁覆盖缓存事务，不跨越服务器运行期。 */
 internal class RuntimeObjectStore(private val root: File) {
+    val seedDirectory: File get() = root.resolve("seeds")
     private val objects = root.resolve("objects")
 
     /** 文件锁覆盖不同 JVM。不同插件类加载器也可能在同一 JVM 遇到重叠锁。 */

@@ -21,7 +21,7 @@ enum class McbotMessageKind(internal val wire: String) {
 @McTestkitDsl
 class McbotSpec : Serializable {
     /** 固定版本用于下载和本地覆盖校验。 */
-    var version: String = "v0.36.1"
+    var version: String = "v0.37.0"
 
     /** 省略时按平台从对应发行版获取。 */
     var executable: File? = null
@@ -242,6 +242,44 @@ class McbotSpec : Serializable {
         steps.add(McbotStep.Barrier(name, round, checkedTimeout("awaitBarrier", timeoutMs)))
     }
 
+    /** 等待同代次的切服事件，再从新世界的消息历史确认目标桩就绪。 */
+    fun switchServer(target: String, readyMessage: String, command: String = "server $target", timeoutMs: Long = 60_000L) {
+        if (!target.matches(Regex("[a-zA-Z0-9_-]{1,64}")) || readyMessage.isBlank() || readyMessage.toByteArray().size > 1024) {
+            invalid("switchServer", "必须指定有效后端和业务就绪消息")
+        }
+        val text = command.removePrefix("/")
+        if (text.isBlank() || text.toByteArray().size > 256 || text.any { it == '\n' || it == '\r' || it == '\u0000' }) {
+            invalid("switchServer", "必须提供有效的切服命令")
+        }
+        steps.add(McbotStep.Transfer(target, text, readyMessage, checkedTimeout("switchServer", timeoutMs)))
+    }
+
+    /** 同身份离场，等下一代出生并重新预检，再等服务端本轮就绪。每次失败只在声明的预算内重试。 */
+    fun reconnect(delayMs: Long = 30_000L, maxAttempts: Int = 2, timeoutMs: Long = 120_000L) {
+        if (delayMs < 0 || delayMs >= timeoutMs || maxAttempts !in 1..10) {
+            invalid("reconnect", "离场时长必须非负且小于总时限，尝试次数为 1 至 10")
+        }
+        steps.add(McbotStep.Reconnect(delayMs, maxAttempts, checkedTimeout("reconnect", timeoutMs)))
+        waitReady()
+    }
+
+    /** 查询一次当前背包并核对条件，不等待下一次同步。 */
+    fun checkInventory(timeoutMs: Long = ACTION_TIMEOUT_MS, block: McbotInventory.() -> Unit) {
+        inventory(false, timeoutMs, block)
+    }
+
+    /** 先建立本连接订阅，再按增量通知重读快照，全部条件匹配后才继续。 */
+    fun waitInventory(timeoutMs: Long = ACTION_TIMEOUT_MS, block: McbotInventory.() -> Unit) {
+        inventory(true, timeoutMs, block)
+    }
+
+    private fun inventory(wait: Boolean, timeoutMs: Long, block: McbotInventory.() -> Unit) {
+        val expected = McbotInventory().apply(block)
+        expected.validate()
+        val action = if (wait) "waitInventory" else "checkInventory"
+        steps.add(McbotStep.Inventory(expected, wait, checkedTimeout(action, timeoutMs)))
+    }
+
     private fun checkedTimeout(action: String, value: Long): Long {
         if (value !in 1L..MAX_TIMEOUT_MS) invalid(action, "时限须为 1 至 86400000 毫秒")
         return value
@@ -273,6 +311,9 @@ internal sealed interface McbotStep : Serializable {
 
     val action: String
         get() = when (this) {
+            is Transfer -> "switchServer"
+            is Reconnect -> "reconnect"
+            is Inventory -> if (wait) "waitInventory" else "checkInventory"
             is WaitReady -> "waitReady"
             is WaitMessage -> "waitMessage"
             is SwitchItem -> "switchItem"
@@ -290,6 +331,9 @@ internal sealed interface McbotStep : Serializable {
             is Barrier -> "awaitBarrier"
         }
 
+    class Transfer(val target: String, val command: String, val ready: String, override val timeoutMs: Long) : McbotStep
+    class Reconnect(val delayMs: Long, val attempts: Int, override val timeoutMs: Long) : McbotStep
+    class Inventory(val expected: McbotInventory, val wait: Boolean, override val timeoutMs: Long) : McbotStep
     sealed class Wait(override val timeoutMs: Long) : McbotStep
     class WaitReady(timeoutMs: Long) : Wait(timeoutMs)
     class WaitMessage(val text: String, val kind: McbotMessageKind, val contains: Boolean, timeoutMs: Long) : Wait(timeoutMs)

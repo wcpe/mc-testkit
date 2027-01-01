@@ -25,7 +25,7 @@ enum class ScenarioName(val id: String) {
     /** console 命令回执示例，最终由服务端执行记录和余额判定。 */
     EXEC_COMMAND_DEMO("exec-command-demo"),
 
-    /** 跨服集群示例场景（集群编排）：桩对称——入服发就绪信号、收到机器人切换确认标记即 PASS。 */
+    /** 跨服集群示例场景（集群编排）：各服按身份、访问轮次、槽位和离场独立判定。 */
     CROSS_SERVER("cross-server"),
 
     /** 持续压测示例场景（压测编排）：核对本服名单与每人的分桶汇总，不推断业务不变量。 */

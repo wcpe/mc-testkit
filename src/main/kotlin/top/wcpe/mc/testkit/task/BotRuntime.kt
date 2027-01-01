@@ -11,10 +11,13 @@ import top.wcpe.mc.testkit.bot.mcbot.distribution.McbotPlatform
 import top.wcpe.mc.testkit.bot.mcbot.ipc.IPC_VERSION
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.WAIT_MESSAGE
+import top.wcpe.mc.testkit.dsl.BackendPlatform
 import top.wcpe.mc.testkit.dsl.BarrierSpec
 import top.wcpe.mc.testkit.dsl.McbotStep
+import top.wcpe.mc.testkit.dsl.ProxyPlatform
 import top.wcpe.mc.testkit.dsl.ScenarioSpec
 import top.wcpe.mc.testkit.topology.ResolvedBackend
+import top.wcpe.mc.testkit.topology.ResolvedProxy
 import java.io.Serializable
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,27 +31,56 @@ internal sealed interface BotRuntime : Serializable {
     fun stop(ctx: TaskExecutionContext, scenario: ScenarioSpec)
 
     companion object {
-        fun validateTopology(scenario: ScenarioSpec) {
+        fun validateTopology(scenario: ScenarioSpec, proxy: ResolvedProxy? = null) {
             if (scenario.botSpecs.none { it.nativeBot != null }) {
                 require(scenario.barriers.isEmpty()) { "场景 ${scenario.name} 的同步屏障只适用于 mcbot" }
                 return
             }
-            require(scenario.via == null && scenario.backendRefs.isEmpty() && scenario.stressSpec == null) {
-                "场景 ${scenario.name} 的 mcbot 仅支持直连单后端，不支持代理、集群或压测"
+            require(scenario.stressSpec == null) { "场景 ${scenario.name} 的 mcbot 暂不支持压测" }
+            if (scenario.via != null || scenario.backendRefs.isNotEmpty()) {
+                require(proxy != null && proxy.name == scenario.via && proxy.platform == ProxyPlatform.BUNGEECORD) {
+                    "mcbot 经代理场景仅支持已声明的 BungeeCord"
+                }
+            }
+            for (spec in scenario.botSpecs) {
+                var current = scenario.backendRefs.firstOrNull()
+                spec.nativeBot?.actions?.filterIsInstance<McbotStep.Transfer>()?.forEach { transfer ->
+                    require(transfer.target in scenario.backendRefs && transfer.target != current) {
+                        "mcbot 切服目标必须是集群内另一个已声明的后端"
+                    }
+                    current = transfer.target
+                }
             }
             require(scenario.botSpecs.all { it.count > 0 } && scenario.botSpecs.sumOf { it.count.toLong() } <= McbotClient.MAX_PENDING) {
                 "场景 ${scenario.name} 的 mcbot 角色总数须在 1 至 ${McbotClient.MAX_PENDING} 之间"
             }
         }
 
-        fun select(scenario: ScenarioSpec, version: String, offline: Boolean): BotRuntime {
-            validateTopology(scenario)
+        fun select(
+            scenario: ScenarioSpec,
+            version: String,
+            offline: Boolean,
+            proxy: ResolvedProxy? = null,
+            backends: List<ResolvedBackend> = emptyList(),
+        ): BotRuntime {
+            validateTopology(scenario, proxy)
             val bots = scenario.botSpecs
             if (bots.none { it.nativeBot != null }) return MineflayerRuntime
             require(bots.all { it.nativeBot != null && !it.explicitlyMineflayer }) {
                 "场景 ${scenario.name} 不能混用 mcbot 与 Mineflayer"
             }
             require(bots.size == 1 || bots.all { it.role != null }) { "多个 bot 必须分别声明角色名" }
+            if (proxy != null) {
+                require(backends.isNotEmpty() && backends.all { it.version == version && it.platform == backends.first().platform }) {
+                    "mcbot 代理后端须为同一平台和游戏版本"
+                }
+                val supported = when (backends.first().platform) {
+                    BackendPlatform.PAPER -> version == "1.21.1"
+                    BackendPlatform.FOLIA -> version == "1.20.1"
+                    else -> false
+                }
+                require(backends.size <= 2 && supported) { "mcbot 经 BungeeCord 仅验证单服或双服的 Paper 1.21.1、Folia 1.20.1" }
+            }
             val program = checkNotNull(bots.first().nativeBot)
             val roles = bots.flatMap { bot ->
                 val spec = checkNotNull(bot.nativeBot)
@@ -157,7 +189,7 @@ internal class NativeRuntime(
     private val offline: Boolean,
 ) : BotRuntime {
     override val requiresNpm = false
-    private val processKey = if (roles.size == 1) roles.single().id else "$scenarioName-mcbot"
+    val processKey = if (roles.size == 1) roles.single().id else "$scenarioName-mcbot"
 
     override fun launch(ctx: TaskExecutionContext, scenario: ScenarioSpec, backend: ResolvedBackend) {
         val spec = roles.first().spec
@@ -215,7 +247,7 @@ internal class NativeRuntime(
             }
             throw failure
         }
-        ctx.info("mcbot 已完成直连动作，等待服务端结果")
+        ctx.info("mcbot 已完成场景动作，等待服务端结果")
     }
 
     override fun stop(ctx: TaskExecutionContext, scenario: ScenarioSpec) {
@@ -227,6 +259,9 @@ internal class NativeRuntime(
 internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> =
     steps.flatMapTo(linkedSetOf()) {
         when (it) {
+            is McbotStep.Transfer -> listOf("command", "reconnect", WAIT_MESSAGE)
+            is McbotStep.Reconnect -> listOf("reconnect")
+            is McbotStep.Inventory -> listOf("inventory")
             is McbotStep.Wait -> listOf(WAIT_MESSAGE)
             is McbotStep.SwitchItem -> listOf("switch_item")
             is McbotStep.Command -> listOf("command")

@@ -29,6 +29,7 @@ import top.wcpe.mc.testkit.config.VELOCITY_FORWARDING_SECRET_FILE
 import top.wcpe.mc.testkit.config.bungeeClusterProxyConfigYml
 import top.wcpe.mc.testkit.config.bungeeProxyConfigYml
 import top.wcpe.mc.testkit.config.bungeeStressProxyConfigYml
+import top.wcpe.mc.testkit.config.localBungeeConfig
 import top.wcpe.mc.testkit.config.velocityForwardingModeForBackend
 import top.wcpe.mc.testkit.config.velocityProxyConfigToml
 import top.wcpe.mc.testkit.console.AttachCommand
@@ -245,7 +246,13 @@ object McTestkitTasks {
         // 但 role 不同的两 bot 展开后仍可能撞 key（如 bot("w"){count=2} 与 bot("w-1")），故在此用
         // BotProcessPlanner 展开真源查重，杜绝 pid 互相覆盖致收尾漏杀残留。
         extension.declaredScenarios.forEach { scenario ->
-            BotRuntime.validateTopology(scenario)
+            if (scenario.requireAllBackends) {
+                require(scenario.backendRefs.size >= 2 && scenario.stressSpec == null) { "逐服判定只适用于多后端非压测集群" }
+                require((scenario.backendRefs + scenario.name).all { it.matches(Regex("[A-Za-z0-9_-]+")) }) {
+                    "逐服判定的后端名和场景名只能包含字母、数字、短横线和下划线"
+                }
+            }
+            BotRuntime.validateTopology(scenario, topology.proxies.firstOrNull { it.name == scenario.via })
             BotProcessPlanner.firstConflict(scenario.name, scenario.botSpecs)?.let { conflict ->
                 throw GradleException(
                     "mcTestkit 场景「${scenario.name}」多 bot 展开后$conflict；" +
@@ -768,6 +775,12 @@ object McTestkitTasks {
             }
             val proxy = topology.proxies.first { it.name == scenario.via } // 集群必有 via 且已校验存在
             registerClusterTask(project, ctx, scenario, clusterBackends, proxy, mavenSources, hookTasks)
+            // 集群没有单独的 prepare 任务。首次执行也要先生成每个后端需要注入的插件。
+            project.tasks.named(McTestkitTaskNames.cluster(scenario.name)).configure {
+                if (ctx.dependencies.pluginUnderTestSelfJar) dependsOn(project.tasks.matching { it.name == "jar" })
+                pluginUnderTestSource?.let { dependsOn(it) }
+                pluginSourceFiles.forEach { dependsOn(it) }
+            }
             return
         }
 
@@ -804,7 +817,7 @@ object McTestkitTasks {
         // e2e（直连后端）：prepare → 前台起后端（自停 waitFor）→ 读结果文件判定
         // bot 必须先于后端跑完连上，故先注册 launch（若有），再在 verify 注册块里 mustRunAfter，避免回头 configure。
         val hasBots = scenario.botSpecs.isNotEmpty()
-        val runtime = BotRuntime.select(scenario, backend.version, project.gradle.startParameter.isOffline)
+        val runtime = BotRuntime.select(scenario, backend.version, project.gradle.startParameter.isOffline, viaProxy, listOf(backend))
         val native = runtime as? NativeRuntime
         // 钩子任务已在场景分发处统一注册（registerScenarioHookTasks），此处只接线
         val beforeHooks = hookTasks.before
@@ -1043,6 +1056,13 @@ object McTestkitTasks {
         hookTasks: ScenarioHookTasks,
     ) {
         val layout = ctx.layout
+        val native = BotRuntime.select(
+            scenario,
+            backend.version,
+            project.gradle.startParameter.isOffline,
+            proxy,
+            listOf(backend),
+        ) as? NativeRuntime
         val prepareName = McTestkitTaskNames.prepare(scenario.name)
         val proxyPidFile = layout.proxyPidFile(proxy.name)
         val isBungeeMode = proxy.platform != ProxyPlatform.VELOCITY
@@ -1109,6 +1129,7 @@ object McTestkitTasks {
                         stopTaskName = stopProxyName,
                     )
                     // ① 后端切到代理模式：BungeeCord 系走三件套，Velocity 走 modern forwarding 两件套（含共享 secret）
+                    native?.launch(ctx, scenario, backend)
                     val backendRunDir = layout.backendRunDir(backend.name)
                     if (isBungeeMode) {
                         BackendBungeeCordConfig.apply(backendRunDir, backend.version)
@@ -1122,6 +1143,7 @@ object McTestkitTasks {
                         backend,
                         runtime.proxies.getValue(proxy.name),
                         layout.proxyRunDir,
+                        localOnly = native != null,
                     )
                     // ②' 场景前钩子：后端运行目录已由 prepare 备好、代理目录已 stage、全部进程未起——
                     //     钩子可安全向两端 plugins/ 写入（接入配置、外部插件 jar），不会被任何后续 stage 抹掉。
@@ -1138,29 +1160,38 @@ object McTestkitTasks {
                         preStagedVersion = preStagedProxyVersion,
                     )
                     // ④ 起全部 bot：经代理端口进服，协议版本固定为后端版本（环境契约；多 bot 各唯一名）
-                    launchScenarioBots(
-                        ctx,
-                        scenario,
-                        backendVersion = backend.version,
-                        backendPort = proxy.port,
-                        protocolVersion = ProxyProtocolVersion.forBackend(backend.version),
-                    )
-                    // ⑤ 前台起后端（自停 waitFor）
+                    if (native == null) {
+                        launchScenarioBots(
+                            ctx,
+                            scenario,
+                            backendVersion = backend.version,
+                            backendPort = proxy.port,
+                            protocolVersion = ProxyProtocolVersion.forBackend(backend.version),
+                        )
+                    }
                     runBackendForeground(
                         ctx,
                         backend,
                         scenario.name,
                         scenario.resultTimeoutSeconds,
                         mavenSources,
+                        onBackendReady = native?.let { controller ->
+                            {
+                                awaitPortOpen(ctx, proxy.port, "代理 ${proxy.name}")
+                                controller.connect(ctx, proxy.port, scenario.resultTimeoutSeconds, scenario.barriers)
+                            }
+                        },
                         commandSenders = BotProcessPlanner.commandSenders(scenario.name, scenario.botSpecs),
                     )
                     // ⑥ 只认结果文件判定
                     verifyScenarioResult(ctx, scenario.name)
                 } finally {
                     try {
-                        // 双保险：先停掉本次构建起的全部 bot（多 bot 防残留），再收尾代理（即便 finalizedBy 未触发）
-                        if (scenario.botSpecs.isNotEmpty()) stopScenarioBots(ctx, scenario)
-                        proxyProcess?.let { stopProcessQuietly(ctx, it, proxyPidFile) }
+                        try {
+                            if (native != null) native.stop(ctx, scenario) else if (scenario.botSpecs.isNotEmpty()) stopScenarioBots(ctx, scenario)
+                        } finally {
+                            proxyProcess?.let { stopProcessQuietly(ctx, it, proxyPidFile) }
+                        }
                     } finally {
                         // 场景后钩子与场景前钩子按入口配对（体内 finally，必执行——进程收尾抛异常
                         // 也不跳过外部依赖收尾）
@@ -1186,9 +1217,17 @@ object McTestkitTasks {
         hookTasks: ScenarioHookTasks,
     ) {
         val layout = ctx.layout
+        val native = BotRuntime.select(
+            scenario,
+            clusterBackends.first().version,
+            project.gradle.startParameter.isOffline,
+            proxy,
+            clusterBackends,
+        ) as? NativeRuntime
         val stopName = McTestkitTaskNames.stopCluster(scenario.name)
         // 全部 bot 的 key（多 bot 各一支）：停任务据此停掉本次构建起的 bot，之前的构建留下的按进程台账收尾
-        val botKeys = BotProcessPlanner.expand(scenario.name, scenario.botSpecs).map { it.key }
+        val botKeys = native?.let { listOf(it.processKey) }
+            ?: BotProcessPlanner.expand(scenario.name, scenario.botSpecs).map { it.key }
 
         // 停集群任务：收尾全部后端 + 代理 + 全部 bot（单独可调；集群任务 finalizedBy 它）
         registerTask(project, stopName, ownsRunOutput = false) { task ->
@@ -1217,7 +1256,7 @@ object McTestkitTasks {
             task.group = TASK_GROUP
             task.description =
                 "集群运行场景 ${scenario.name}：${clusterBackends.size} 后端 + 代理 ${proxy.name}（bot /server 切换）→ 判定"
-            if (scenario.botSpecs.isNotEmpty()) {
+            if (native == null && scenario.botSpecs.isNotEmpty()) {
                 task.dependsOn(McTestkitTaskNames.NPM_INSTALL_BOT)
             }
             // 正常 / 失败 / 中断三路径都收尾（finalizedBy）；任务体内再 try/finally 双保险
@@ -1247,11 +1286,17 @@ object McTestkitTasks {
                 try {
                     // 开跑前健康检查放进 try 块开头（替代 doFirst 拦截，同直连路径注释）
                     ctx.checkRunHealthy()
+                    native?.launch(ctx, scenario, clusterBackends.first())
                     val runtime = preflightRuntimeForTask(ctx, clusterBackends, listOf(proxy), mavenSources)
                     layout.resultsDir.mkdirs()
                     val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
                     // 清上轮结果，避免误判：删不掉即抛（丢弃返回值会静默放过旧 PASS，见 deleteStaleResult）
                     clearPreviousScenarioResult(layout.resultsDir, scenario.name)
+                    val independent = if (scenario.requireAllBackends) {
+                        ClusterResults(layout.resultsDir, scenario.name, clusterBackends.map { it.name }).also { it.prepare() }
+                    } else {
+                        null
+                    }
 
                     // ⓪ 端口预检：任一后端 / 代理端口被占即中文失败，避免「就绪门被上一轮残留进程误判为已就绪
                     //    → 新进程 bind 失败」白等一轮（进程生命周期与收尾 高风险区）
@@ -1284,12 +1329,13 @@ object McTestkitTasks {
                         clusterBackends,
                         runtime.proxies.getValue(proxy.name),
                         layout.proxyRunDir,
+                        localOnly = native != null || scenario.requireAllBackends,
                     )
                     // ①' 场景前钩子：后端与代理运行目录已备、全部进程未起——钩子可安全向
                     //     plugins/ 等目录写入（外部依赖进程、接入配置、外部插件 jar）。
                     runBeforeHooks(ctx, scenario.beforeHooks, clusterHookCtx)
 
-                    // ② 逐后端后台起（同 SCENARIO / RESULT_FILE）；同版本缓存接力移到起动段
+                    // ② 逐后端后台起（共享场景名，按需分配独立结果）；同版本缓存接力移到起动段
                     val sameVersionPredecessors = sameVersionStartupPredecessors(
                         clusterBackends.map { backend -> backend.name to backend.runtimeIdentity() },
                     )
@@ -1309,7 +1355,7 @@ object McTestkitTasks {
                                 backend,
                                 runDir,
                                 scenario.name,
-                                resultFile,
+                                independent?.file(backend.name) ?: resultFile,
                                 mavenSources,
                                 commandSenders = BotProcessPlanner.commandSenders(scenario.name, scenario.botSpecs),
                             )
@@ -1321,40 +1367,58 @@ object McTestkitTasks {
                         clusterBackends,
                         runtime.proxies.getValue(proxy.name),
                         scenario.name,
-                        resultFile,
+                        resultFile.takeIf { independent == null },
                         mavenSources,
                         preStagedVersion = preStagedProxyVersion,
                     )
                     // ②' 确定性就绪门：等全部后端 + 代理端口可连再起 bot（不靠 bot 盲重试赛慢启动，慢 CI 上稳）
                     clusterBackends.forEach { awaitPortOpen(ctx, it.port, "集群后端 ${it.name}") }
-                    awaitPortOpen(ctx, proxy.port, "集群代理 ${proxy.name}")
+                    awaitPortOpen(ctx, proxy.port, "集群代理 ${proxy.name}", process = proxyProcess)
+                    independent?.awaitReady(PORT_READINESS_TIMEOUT_SECONDS) {
+                        ctx.checkRunHealthy()
+                        check(proxyProcess.isAlive) { "集群代理在后端就绪前已退出" }
+                        backendProcesses.forEach { (name, process) ->
+                            check(process.isAlive) { "集群后端 $name 在就绪前已退出" }
+                        }
+                    }
                     // ②'' 节点就绪后钩子：服务端已可连，此时做依赖服务端的初始化
                     //      （注册审批、造数、下发配置）——必须先于 bot 启动，否则 bot 会被未审批的鉴权拒绝
                     runReadyHooks(ctx, scenario.readyHooks, clusterHookCtx)
                     // ③ 起全部 bot：经代理端口，CLUSTER_BACKENDS 下发 /server 切换目标（每个 bot 都能切），
                     //    协议版本固定为后端版本；多 bot 各唯一 username、同质复制下发 BOT_INDEX（单场景多 bot）
-                    botProcesses += launchScenarioBots(
-                        ctx,
-                        scenario,
-                        backendVersion = clusterBackends.first().version,
-                        backendPort = proxy.port,
-                        protocolVersion = ProxyProtocolVersion.forBackend(clusterBackends.first().version),
-                        sharedExtraEnv = mapOf(
-                            McTestkitEnv.CLUSTER_BACKENDS to clusterBackends.joinToString(",") { it.name },
-                        ),
-                    )
-                    // ④ 轮询结果文件（任一桩写出即完成）
-                    awaitClusterResult(ctx, resultFile, scenario.name, scenario.resultTimeoutSeconds)
-                    // ⑤ 只认结果文件判定
-                    verifyScenarioResult(ctx, scenario.name)
+                    if (native != null) {
+                        native.connect(ctx, proxy.port, scenario.resultTimeoutSeconds, scenario.barriers)
+                    } else {
+                        botProcesses += launchScenarioBots(
+                            ctx,
+                            scenario,
+                            backendVersion = clusterBackends.first().version,
+                            backendPort = proxy.port,
+                            protocolVersion = ProxyProtocolVersion.forBackend(clusterBackends.first().version),
+                            sharedExtraEnv = mapOf(
+                                McTestkitEnv.CLUSTER_BACKENDS to clusterBackends.joinToString(",") { it.name },
+                            ),
+                        )
+                    }
+                    if (independent != null) {
+                        independent.await(scenario.resultTimeoutSeconds) { ctx.checkRunHealthy() }
+                        ctx.info("集群场景 ${scenario.name} 所有后端的独立结果均通过")
+                    } else {
+                        awaitClusterResult(ctx, resultFile, scenario.name, scenario.resultTimeoutSeconds)
+                        verifyScenarioResult(ctx, scenario.name)
+                    }
                 } finally {
                     try {
                         // 双保险收尾：全部 bot（自停兜底）+ 后端 + 代理（即便 finalizedBy 未触发）
-                        botProcesses.forEach { destroyBotQuietly(ctx, it) }
-                        backendProcesses.forEach { (name, proc) ->
-                            stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name))
+                        try {
+                            native?.stop(ctx, scenario)
+                            botProcesses.forEach { destroyBotQuietly(ctx, it) }
+                        } finally {
+                            backendProcesses.forEach { (name, proc) ->
+                                stopProcessQuietly(ctx, proc, layout.clusterBackendPidFile(name))
+                            }
+                            proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(proxy.name)) }
                         }
-                        proxyProcess?.let { stopProcessQuietly(ctx, it, layout.proxyPidFile(proxy.name)) }
                         // 收尾之后统一判：输出越限 ⇒ 本次执行不可信，即便结果文件写的是 PASS。
                         ctx.checkRunHealthy()
                     } finally {
@@ -1659,13 +1723,14 @@ object McTestkitTasks {
         clusterBackends: List<ResolvedBackend>,
         resources: ProxyRuntimeResources,
         proxyRunDir: File,
+        localOnly: Boolean = false,
     ): String {
         val requestedVersion = proxyDownloadVersion(proxy, clusterBackends.first().version)
         stageProxyRuntime(
             proxyRunDir,
             resources,
             writeFrameworkConfiguration = {
-                writeClusterProxyConfiguration(ctx, proxyRunDir, proxy, clusterBackends)
+                writeClusterProxyConfiguration(ctx, proxyRunDir, proxy, clusterBackends, localOnly)
             },
             preparePlatformRuntime = {
                 provisionWaterfallModulesIfNeeded(ctx, proxy.platform, requestedVersion, proxyRunDir)
@@ -3486,13 +3551,14 @@ object McTestkitTasks {
         backend: ResolvedBackend,
         resources: ProxyRuntimeResources,
         proxyRunDir: File,
+        localOnly: Boolean = false,
     ): String {
         val requestedVersion = proxyDownloadVersion(proxy, backend.version)
         stageProxyRuntime(
             proxyRunDir,
             resources,
             writeFrameworkConfiguration = {
-                writeSingleProxyConfiguration(ctx, proxyRunDir, proxy, backend)
+                writeSingleProxyConfiguration(ctx, proxyRunDir, proxy, backend, localOnly)
             },
             preparePlatformRuntime = {
                 provisionWaterfallModulesIfNeeded(ctx, proxy.platform, requestedVersion, proxyRunDir)
@@ -4077,10 +4143,15 @@ object McTestkitTasks {
         runDirectory: File,
         proxy: ResolvedProxy,
         backend: ResolvedBackend,
+        localOnly: Boolean,
     ) {
         when (proxy.platform) {
             ProxyPlatform.WATERFALL, ProxyPlatform.BUNGEECORD -> File(runDirectory, "config.yml").writeText(
-                bungeeProxyConfigYml(proxy.port, "127.0.0.1:${backend.port}"),
+                if (localOnly) {
+                    localBungeeConfig(proxy.port, listOf("backend" to "127.0.0.1:${backend.port}"))
+                } else {
+                    bungeeProxyConfigYml(proxy.port, "127.0.0.1:${backend.port}")
+                },
             )
             ProxyPlatform.VELOCITY -> writeVelocityProxyFiles(
                 ctx,
@@ -4098,11 +4169,12 @@ object McTestkitTasks {
         runDirectory: File,
         proxy: ResolvedProxy,
         backends: List<ResolvedBackend>,
+        localOnly: Boolean,
     ) {
         val servers = backends.map { it.name to "127.0.0.1:${it.port}" }
         when (proxy.platform) {
             ProxyPlatform.WATERFALL, ProxyPlatform.BUNGEECORD -> File(runDirectory, "config.yml").writeText(
-                bungeeClusterProxyConfigYml(proxy.port, servers),
+                if (localOnly) localBungeeConfig(proxy.port, servers) else bungeeClusterProxyConfigYml(proxy.port, servers),
             )
             ProxyPlatform.VELOCITY -> writeVelocityProxyFiles(
                 ctx,

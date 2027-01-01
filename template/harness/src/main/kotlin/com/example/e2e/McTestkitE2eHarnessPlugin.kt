@@ -14,6 +14,8 @@ import org.bukkit.plugin.messaging.PluginMessageListener
 import top.wcpe.mc.testkit.harness.McTestkitEnv
 import top.wcpe.mc.testkit.harness.McTestkitHarnessPlugin
 import top.wcpe.mc.testkit.harness.McTestkitProtocol
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -76,6 +78,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
     @Volatile private var payloadRounds = 0
     @Volatile private var payloadUnregistered = false
     private var commandTrial: CommandTrial? = null
+    private lateinit var cross: CrossServerTrial
 
     // ── 受控重连场景（quit → 离场 ≥N 秒 → 同身份重进）三态观测状态机 ──
     // 状态机迁移：FIRST_JOIN（首进采样）→ QUIT_SEEN（quit 瞬间采样 + 挂中段采样）→
@@ -120,6 +123,10 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
         // 先解析场景：id 对不上时立刻判 FAIL，而不是让它在调度器 lambda 里静默吞掉
         val resolved = resolveScenarioOrFail() ?: return
         resolvedScenario = resolved
+        if (resolved == ScenarioName.CROSS_SERVER) {
+            cross = CrossServerTrial(harnessBackendName())
+            server.messenger.registerOutgoingPluginChannel(this, "BungeeCord")
+        }
         if (resolved == ScenarioName.PLUGIN_PAYLOAD) registerPayloadChannel()
         if (resolved == ScenarioName.EXEC_COMMAND_DEMO || resolved == ScenarioName.BOT_COMMAND) {
             commandTrial = CommandTrial(resolved == ScenarioName.BOT_COMMAND)
@@ -179,6 +186,18 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
 
     /** 场景启动：无机器人的 smoke 直接判定；需要玩家的场景挂等待超时。 */
     private fun bootstrapScenario() {
+        if (scenario == ScenarioName.CROSS_SERVER) {
+            try {
+                val ready = File(resultFile.parentFile, "${resultFile.nameWithoutExtension}.ready")
+                if (!ready.createNewFile()) {
+                    fail("跨服就绪标记已存在")
+                    return
+                }
+            } catch (e: IOException) {
+                fail("无法创建跨服就绪标记")
+                return
+            }
+        }
         when (scenario) {
             ScenarioName.SMOKE, ScenarioName.BROKER_MESSAGING -> runSmokeScenario()
             ScenarioName.CONTINUOUS_STRESS -> {
@@ -238,6 +257,11 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
     @EventHandler
     fun onPlayerJoin(event: PlayerJoinEvent) {
         if (isFinished()) return
+        if (scenario == ScenarioName.CROSS_SERVER) {
+            if (started.compareAndSet(false, true)) armScenarioTimeout()
+            prepareCrossServerScenario(event.player)
+            return
+        }
         if (scenario == ScenarioName.MULTI_BOT) {
             val player = event.player
             if (!multi.join(player.name, player.uniqueId)) {
@@ -331,17 +355,36 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
         sendReady(player)
     }
 
-    /**
-     * 跨服集群示例场景（集群编排，照抄物，刻意最薄）。
-     *
-     * 桩对称：每个后端的桩都「装备入服玩家 + 发就绪信号」，然后等机器人在**本服**发出「切换确认标记」。
-     * 机器人经代理 `/server` 切到本服后发标记，桩收到即判 PASS（演示跨服切换链路通，含代理透传的玩家身份）。
-     * 真实跨服数据一致性断言（共享库 / 缓存）由消费方在此替换为业务判定，并删掉这段示例。
-     */
-    private fun prepareCrossServerScenario(player: Player) {
-        prepareTestPlayer(player)
-        sendReadySignal(player)
-        armScenarioTimeout()
+    private fun crossEvidence(block: () -> Unit) {
+        if (isFinished()) return
+        try {
+            block()
+        } catch (invalid: IllegalStateException) {
+            fail(invalid.message ?: "跨服状态异常")
+        }
+    }
+
+    private fun prepareCrossServerScenario(player: Player) = crossEvidence {
+        check(player.name == "KitTraveler" && player.name in plannedBots) { "本轮未声明该跨服玩家" }
+        val visit = cross.arrive(player.uniqueId)
+        player.inventory.heldItemSlot = 0
+        sendControlMessage(player, "KIT_VISIT:${cross.node}:$visit")
+    }
+
+    private fun crossCommand(player: Player, name: String, args: Array<out String>) = crossEvidence {
+        val arg = args.singleOrNull() ?: error("跨服命令参数不足")
+        if (name == "kitvisit") {
+            val visit = cross.verify(player.uniqueId, arg.toIntOrNull(), player.inventory.heldItemSlot)
+            sendControlMessage(player, "KIT_CHECKED:${cross.node}:$visit")
+        } else {
+            cross.route(player.uniqueId, arg)
+            val bytes = ByteArrayOutputStream()
+            DataOutputStream(bytes).use {
+                it.writeUTF("Connect")
+                it.writeUTF(arg)
+            }
+            player.sendPluginMessage(this, "BungeeCord", bytes.toByteArray())
+        }
     }
 
     /**
@@ -392,16 +435,13 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
             prepareTestPlayer(player)
             sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
             armScenarioTimeout()
-            logger.info("[E2E][QUIT-RECONNECT] 首进采样完成：${player.name}（${player.uniqueId}），等待其主动离场")
+            logger.info("[E2E][QUIT-RECONNECT] 首进采样完成：${player.name}，等待其主动离场")
             return
         }
         // 重进终采：同身份（UUID 一致）是硬判据——离线模式同用户名派生同 UUID，
         // 若此处不一致说明重进者根本不是同一人，后续一切会话恢复语义都无从谈起
-        if (player.uniqueId != firstJoin.uuid) {
-            fail(
-                "受控重连场景重进者身份不符：首进 UUID=${firstJoin.uuid}（${firstJoin.name}），" +
-                    "重进 UUID=${player.uniqueId}（${player.name}）——同身份重进不成立",
-            )
+        if (player.uniqueId != firstJoin.uuid || player.name != firstJoin.name || quitReconnectRejoinMonotonicNs != null) {
+            fail("重连身份不符或重复重进")
             return
         }
         val rejoinMonotonicNs = System.nanoTime()
@@ -428,7 +468,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
         prepareTestPlayer(player)
         sendControlMessage(player, McTestkitProtocol.readyMessage(scenario.id))
         logger.info(
-            "[E2E][QUIT-RECONNECT] 重进终采完成：同身份（${player.uniqueId}），" +
+            "[E2E][QUIT-RECONNECT] 重进终采完成：同身份，" +
                 "离场窗口 ${absenceMs}ms ≥ 下界 ${QUIT_RECONNECT_ABSENCE_MS}ms，等待重进确认标记",
         )
     }
@@ -495,7 +535,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
                 "受控重连场景通过：quit 后离场 ${absenceMs}ms（≥ 下界 ${QUIT_RECONNECT_ABSENCE_MS}ms）并以同身份重进",
                 linkedMapOf(
                     "player" to firstJoin.name,
-                    "uuid" to firstJoin.uuid.toString(),
+                    "sameIdentity" to "true",
                     "absenceMs" to absenceMs.toString(),
                     "absenceFloorMs" to QUIT_RECONNECT_ABSENCE_MS.toString(),
                     "stateAtFirstJoin" to "join=${firstJoin.atMs}（首进采样：身份登记）",
@@ -526,6 +566,10 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
     }
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
+        if (scenario == ScenarioName.CROSS_SERVER && sender is Player && command.name in setOf("kitvisit", "kitroute")) {
+            crossCommand(sender, command.name, args)
+            return true
+        }
         if (commandTrial != null && command.name == "kitcontrol") {
             commandEvidence { trial ->
                 check(sender !is Player && args.size == 2) { "只允许控制台执行样例操作" }
@@ -673,6 +717,12 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
 
     @EventHandler
     fun onPlayerQuit(event: PlayerQuitEvent) {
+        if (scenario == ScenarioName.CROSS_SERVER) {
+            crossEvidence {
+                if (cross.depart(event.player.uniqueId)) pass("本服所有访问、槽位与离场已核验", cross.facts())
+            }
+            return
+        }
         commandEvidence { trial ->
             val player = event.player
             if (trial.quit(player.name, player.uniqueId, player.inventory.heldItemSlot)) {
@@ -746,8 +796,8 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
             simulateCrash()
             return
         }
-        // 跨服 / 崩溃接管：到达（存活）后端收到切换确认标记 → 判 PASS
-        if (scenario != ScenarioName.CROSS_SERVER && scenario != ScenarioName.CRASH_TAKEOVER) {
+        // 到达标记仅用于旧的崩溃接管示例。跨服验收以真实的玩家事件及槽位变化为准。
+        if (scenario != ScenarioName.CRASH_TAKEOVER) {
             return
         }
         if (message != CLUSTER_ARRIVED_MARKER) {

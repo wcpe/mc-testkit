@@ -23,15 +23,41 @@ internal class McbotSession(
     internal var disconnecting = false
     internal val ended = CompletableFuture<Unit>()
 
-    internal fun respawn(round: Long) {
+    private var transition: CompletableFuture<Long>? = null
+
+    @Synchronized
+    fun expectTransfer(): CompletableFuture<Long> {
+        check(!ended.isDone && transition == null) { "连接已关闭或已有切换" }
+        return CompletableFuture<Long>().also { transition = it }
+    }
+
+    @Synchronized
+    fun cancelTransfer(pending: CompletableFuture<Long>) {
+        if (transition === pending) transition = null
+    }
+
+    @Synchronized
+    internal fun respawn(round: Long, reason: String? = null) {
+        val prior = lifecycle.round
+        if (round <= prior) return
         lifecycle = lifecycle.copy(round = round, state = BotEvent.Connection.State.RESPAWNED)
+        val signal = transition ?: return
+        transition = null
+        if (round == prior + 1 && reason in setOf("transfer", "reconfiguration")) {
+            signal.complete(round)
+        } else {
+            signal.completeExceptionally(IllegalStateException("目标世界没有有效切服事件"))
+        }
     }
 
     internal fun action(requestId: String, action: String, status: BotEvent.Action.Status) {
         lastAction = BotEvent.Action(id, generation, requestId, action, status)
     }
 
+    @Synchronized
     internal fun finish(cause: IllegalStateException? = null) {
+        transition?.completeExceptionally(cause ?: IllegalStateException("切服期间连接已断开"))
+        transition = null
         val state = if (cause == null) BotEvent.Connection.State.DISCONNECTED else BotEvent.Connection.State.PROCESS_ENDED
         lifecycle = lifecycle.copy(state = state)
         if (cause == null) ended.complete(Unit) else ended.completeExceptionally(cause)

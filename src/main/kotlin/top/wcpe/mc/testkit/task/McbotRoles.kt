@@ -7,6 +7,7 @@ import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotConnectException
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotSession
 import top.wcpe.mc.testkit.dsl.BarrierSpec
 import top.wcpe.mc.testkit.dsl.McbotSpec
+import top.wcpe.mc.testkit.dsl.McbotStep
 import java.io.Serializable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -84,23 +85,57 @@ internal class McbotRoles(
     private fun execute(role: NativeRole) {
         val spec = role.spec
         val actions = spec.actions
-        val steps = McbotSteps(client, scenario, actions, barriers, commandToken) {
-            if (outcome.isDone) throw CancellationException("mcbot 场景已停止")
-            remaining()
-        }
-        val session = spawn(role, steps.needsMessages, requiredMcbotActions(actions))
-        // 断线也可能发生在本地屏障内，此时没有在途 IPC 请求可唤醒。回调在读线程中仅交付错误。
-        session.ended.whenComplete { _, cause ->
-            if (!session.disconnecting) {
-                outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 角色 ${role.id} 意外断开", cause))
-            }
-        }
+        val required = requiredMcbotActions(actions)
+        var session = spawn(role, actions.any { it is McbotStep.Wait }, required)
+        watch(session)
         barriers.bind(role.id, session.generation)
-        steps.execute(session, info)
+        // 世界切换只重建明确声明的频道，旧轮次队列由前一段收尾清空，不重放消息或命令。
+        val channels = linkedMapOf<String, McbotStep.RegisterChannel>()
+        var startIndex = 0
+        for (index in 0..actions.size) {
+            val boundary = actions.getOrNull(index)
+            if (boundary != null && boundary !is McbotStep.Reconnect && boundary !is McbotStep.Transfer) continue
+            if (index > startIndex) {
+                val segment = actions.subList(startIndex, index)
+                val steps = channels.values + segment
+                McbotSteps(client, scenario, steps, barriers, commandToken) {
+                    if (outcome.isDone) throw CancellationException("mcbot 场景已停止")
+                    remaining()
+                }.execute(session, info)
+                for (step in segment) {
+                    when (step) {
+                        is McbotStep.RegisterChannel -> channels[step.channel] = step
+                        is McbotStep.UnregisterChannel -> channels.remove(step.channel)
+                        else -> Unit
+                    }
+                }
+            }
+            if (boundary is McbotStep.Transfer) {
+                client.switchServer(session, boundary.command, boundary.ready, minOf(remaining(), boundary.timeoutMs))
+                info("mcbot 角色 ${role.id} 已确认后端 ${boundary.target} 就绪，代次 ${session.generation}，轮次 ${session.lifecycle.round}")
+            }
+            if (boundary is McbotStep.Reconnect) {
+                channels.clear()
+                val previous = session.generation
+                session = client.reconnect(session, boundary.delayMs, boundary.attempts, minOf(remaining(), boundary.timeoutMs))
+                watch(session)
+                barriers.rebind(role.id, previous, session.generation)
+                info("mcbot 角色 ${role.id} 已重连，连接代次 $previous → ${session.generation}")
+            }
+            startIndex = index + 1
+        }
         spec.disconnectAfterMs?.let { delay ->
             check(delay < remaining()) { "mcbot 离场等待超过剩余时间" }
             if (delay > 0) Thread.sleep(delay)
             session.close()
+        }
+    }
+
+    private fun watch(session: McbotSession) {
+        session.ended.whenComplete { _, cause ->
+            if (!session.disconnecting) {
+                outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 角色 ${session.id} 意外断开", cause))
+            }
         }
     }
 

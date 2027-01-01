@@ -21,7 +21,7 @@ internal class McbotDistribution(
     private val probe: (File) -> String = ::probeMcbotVersion,
 ) {
     fun resolve(version: String, executable: File?, cacheDir: File, offline: Boolean): File {
-        require(stableVersion.matches(version)) { "mcbot 需指定带 v 的固定正式版本，例如 v0.36.1。" }
+        require(stableVersion.matches(version)) { "mcbot 需指定带 v 的固定正式版本，例如 v0.37.0。" }
         val platform = McbotPlatform.current()
         if (executable != null) {
             val binary = executable.absoluteFile

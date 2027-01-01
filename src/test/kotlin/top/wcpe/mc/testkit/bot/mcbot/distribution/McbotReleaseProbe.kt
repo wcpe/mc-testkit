@@ -13,12 +13,12 @@ import java.util.concurrent.TimeUnit
 /** 由独立验收脚本显式启动。常规单测不联网，两个阶段使用不同的 JVM。 */
 internal object McbotReleaseProbe {
     private const val TIMEOUT_MS = 10_000L
-    private const val CURRENT = "v0.36.1"
+    private const val CURRENT = "v0.37.0"
     private const val PREVIOUS = "v0.35.0"
 
     // 固定 GitHub Release API 公布的 checksums.txt 摘要，避免只对照同次下载的文件。
     private val releases = mapOf(
-        CURRENT to "0e5113a1e5c33897f9129cd8d888e585328cd75bce4dbdf664c57458ff90428f",
+        CURRENT to "17fa8dd9908a2cd6850e157414d3a5b3f4b9b051dd97519ac9d998d952747a48",
         PREVIOUS to "479f3b1c57fdcffcfdde0c771628f721eef4ebcd66ca0805f45c16a68e36f2bd",
     )
 

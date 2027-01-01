@@ -1,0 +1,13 @@
+# 校验代理实际转发和目标服切槽。
+name: McbotProxyProbe
+version: 1.0.0
+main: probe.ProxyProbe
+api-version: '1.20'
+folia-supported: true
+commands:
+  # 通过 BungeeCord 标准消息请求转服。
+  probechange:
+    description: 请求转到第二服
+  # 在接收端检查真实槽位。
+  probecheck:
+    description: 检查玩家快捷栏

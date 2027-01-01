@@ -390,6 +390,9 @@ class StressSpec : java.io.Serializable {
  */
 @McTestkitDsl
 class ScenarioSpec(val name: String) : java.io.Serializable {
+    /** 集群各后端先创建同名 .ready 文件，全部就绪才起 Bot，随后各自写出结果，全部通过才完成。默认保留旧场景的单一结果文件。 */
+    var requireAllBackends: Boolean = false
+
     /** 运行于哪个后端（按名称引用；null 表示默认 / 单后端）。与 [backends] 互斥。 */
     var backend: String? = null
 

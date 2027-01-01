@@ -4,7 +4,7 @@ internal const val IPC_VERSION = 1L
 internal val requiredActions = listOf("switch_item", "command")
 internal val playerActions = listOf("chat", "look", "move_to")
 internal val payloadActions = listOf("register_channel", "unregister_channel", "send_payload")
-internal val telemetryRequirements = listOf("telemetry:position_correction", "telemetry:block_change", "state")
+internal val telemetryRequirements = listOf("inventory", "reconnect", "telemetry:position_correction", "telemetry:block_change", "state")
 
 internal const val WAIT_MESSAGE = "wait_message"
 internal val messageActions = requiredActions + playerActions + WAIT_MESSAGE
@@ -85,7 +85,17 @@ private fun Map<*, *>.checkEvents(stage: String, required: Set<String>) {
         check(categories?.contains("payload") == true) { "mcbot 缺少插件消息订阅能力，请使用支持 IPC payload 的固定发行版" }
     }
     required.filter { it in telemetryRequirements }.forEach { requirement ->
-        requireEvent("telemetry")
+        if (requirement == "reconnect") {
+            requireEvent("reconnect")
+            return@forEach
+        }
+        if (requirement == "inventory") {
+            requireEvent("inventory")
+            requireEvent("subscribed")
+            requireEvent("unsubscribed")
+        } else {
+            requireEvent("telemetry")
+        }
         val category = requirement.removePrefix("telemetry:")
         val categories = (this["event_stream"] as? Map<*, *>)?.get("categories") as? List<*>
         check(categories?.contains(category) == true) { "mcbot 缺少 $category 遥测能力，请使用支持状态订阅的固定发行版" }
@@ -117,6 +127,7 @@ private val errorCodes = setOf(
     "ACTION_INVALID_ARGUMENT", "ACTION_NOT_CONNECTED", "ACTION_NOT_READY", "ACTION_EXECUTION_FAILED",
     "ipc_generation_mismatch", "subscription_conflict", "subscription_not_found", "subscription_limit",
     "MESSAGE_CURSOR_INVALID", "MESSAGE_CURSOR_EXPIRED", "MESSAGE_WAIT_LIMIT",
+    "RECONNECT_EXHAUSTED", "RECONNECT_FAILED", "RESTORE_FAILED", "ACTION_WORLD_CHANGED",
     "ACTION_REQUEST_NOT_FOUND", "ACTION_CANCELLED", "ACTION_TIMEOUT", "ACTION_CONNECTION_ENDED",
 )
 

@@ -81,6 +81,9 @@ internal class McbotSteps(
                     val started = System.nanoTime()
                     fun budget(): Long = timeout(limit - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
                     when (step) {
+                        is McbotStep.Transfer -> error("切服步骤应由角色控制器切换世界")
+                        is McbotStep.Reconnect -> error("离场步骤应由角色控制器切换会话")
+                        is McbotStep.Inventory -> client.inventory(session, step.expected, step.wait, budget())
                         is McbotStep.SwitchItem -> client.switchItem(id, step.slot, timeout(limit), stream, session)
                         is McbotStep.Command -> client.command(id, step.text, timeout(limit), stream, session)
                         is McbotStep.Chat -> client.chat(id, step.text, timeout(limit), stream, session)

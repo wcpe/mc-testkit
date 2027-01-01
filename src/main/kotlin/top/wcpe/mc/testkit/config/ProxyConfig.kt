@@ -25,8 +25,13 @@ private fun dumpYaml(root: Map<String, Any?>): String {
 }
 
 /** 构建一个 BungeeCord listener 对象（priorities 首个为默认服 + force_default_server 钉服）。 */
-private fun listener(port: Int, priorities: List<String>, motd: String): Map<String, Any?> = linkedMapOf(
-    "host" to "0.0.0.0:$port",
+private fun listener(
+    port: Int,
+    priorities: List<String>,
+    motd: String,
+    bindHost: String = "0.0.0.0",
+): Map<String, Any?> = linkedMapOf(
+    "host" to "$bindHost:$port",
     "query_port" to port,
     "motd" to motd,
     "max_players" to LISTENER_MAX_PLAYERS,
@@ -124,4 +129,15 @@ fun bungeeStressProxyConfigYml(
     val servers = linkedMapOf<String, Any?>()
     bindings.forEach { servers[it.backendName] = server(it.backendAddress, it.backendName) }
     return dumpYaml(proxyRoot(listeners, servers))
+}
+
+/** 新的离线原生代理和逐服断言场景只接受本机机器人，旧的代理配置接口保持原有绑定。 */
+internal fun localBungeeConfig(port: Int, routes: List<Pair<String, String>>): String {
+    require(routes.isNotEmpty()) { "代理必须至少有一个路由" }
+    return dumpYaml(
+        proxyRoot(
+            listeners = listOf(listener(port, routes.map { it.first }, "mc-testkit E2E", "127.0.0.1")),
+            servers = routes.associate { (name, address) -> name to server(address, name) },
+        ),
+    )
 }

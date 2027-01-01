@@ -1,0 +1,10 @@
+# 仅本地测试使用的背包验证桩。
+name: McbotInventoryProbe
+version: 1.0.0
+main: probe.InventoryProbe
+api-version: '1.20'
+folia-supported: true
+commands:
+  # 由两名测试玩家分别触发下一次服务端变更。
+  kitbag:
+    description: 核对本轮物品并推进一步

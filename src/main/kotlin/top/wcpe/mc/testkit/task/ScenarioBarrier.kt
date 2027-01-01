@@ -7,7 +7,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-/** 轮次由各角色的声明顺序决定，连接代次在整个执行期间固定，不能由迟到的事件推断。 */
+/** 轮次由各角色的声明顺序决定，连接代次只能在成功重连时显式更新，不能由迟到的事件推断。 */
 internal class ScenarioBarrier(
     private val name: String,
     participants: Set<String>,
@@ -26,6 +26,12 @@ internal class ScenarioBarrier(
         require(id in expected && generation > 0 && generations.putIfAbsent(id, generation) == null) {
             "屏障 $name 的角色或连接代次无效"
         }
+    }
+
+    @Synchronized
+    fun rebind(id: String, previous: Long, next: Long) {
+        require(generations[id] == previous && next > previous && id !in arrived) { "屏障不允许切换该代次" }
+        generations[id] = next
     }
 
     /** 重复到达共用同一轮信号，只有首次到达才增加计数。 */
@@ -88,6 +94,10 @@ internal class ScenarioBarrierRegistry(specs: List<BarrierSpec>) {
 
     fun bind(id: String, generation: Long) {
         memberships.forEach { (name, ids) -> if (id in ids) barriers.getValue(name).bind(id, generation) }
+    }
+
+    fun rebind(id: String, previous: Long, next: Long) {
+        memberships.forEach { (name, ids) -> if (id in ids) barriers.getValue(name).rebind(id, previous, next) }
     }
 
     fun await(name: String, id: String, generation: Long, round: Long, timeoutMs: Long) {

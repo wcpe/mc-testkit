@@ -15,22 +15,23 @@ module.exports = async function runPluginPayload({ bot, config }) {
     config.readyTimeoutMs,
     `E2E_READY:${config.action}`
   )
-  const round = (request, expected) => new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      client.removeListener('custom_payload', onPayload)
-      reject(new Error('插件消息响应超时'))
-    }, config.readyTimeoutMs)
-    function onPayload(packet) {
-      if (!packet || packet.channel !== channel) return
-      const data = Buffer.from(packet.data || [])
-      if (!data.equals(Buffer.from(expected))) return
-      clearTimeout(timer)
-      client.removeListener('custom_payload', onPayload)
-      resolve()
-    }
-    client.on('custom_payload', onPayload)
-    client.write('custom_payload', { channel, data: Buffer.from(request) })
-  })
+  const round = (request, expected) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        client.removeListener('custom_payload', onPayload)
+        reject(new Error('插件消息响应超时'))
+      }, config.readyTimeoutMs)
+      function onPayload(packet) {
+        if (!packet || packet.channel !== channel) return
+        const data = Buffer.from(packet.data || [])
+        if (!data.equals(Buffer.from(expected))) return
+        clearTimeout(timer)
+        client.removeListener('custom_payload', onPayload)
+        resolve()
+      }
+      client.on('custom_payload', onPayload)
+      client.write('custom_payload', { channel, data: Buffer.from(request) })
+    })
   await round([0, 1, 2], [3, 4, 5])
   await round([5, 0, 255], [128, 0, 7])
   const removed = waitForMessage(

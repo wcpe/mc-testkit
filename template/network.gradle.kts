@@ -4,6 +4,8 @@ plugins {
 
 evaluationDependsOn(":harness")
 val harnessJar = project(":harness").tasks.named<Jar>("jar")
+val recoveryMode = providers.gradleProperty("recoveryMode").orElse("normal").get()
+require(recoveryMode in setOf("normal", "reject", "timeout", "unavailable")) { "未知接管模式" }
 val target = providers.gradleProperty("target").orElse("paper").get()
 val runtime = providers.gradleProperty("runtime").orElse("mcbot").get()
 val basePort = providers.gradleProperty("testPort").orElse("25680").get().toInt()
@@ -20,6 +22,7 @@ mcTestkit {
             version = if (target == "folia") "1.20.1" else "1.21.1"
             javaVersion = if (target == "folia") 17 else 21
             port = basePort + offset
+            if (node == "game") env("KIT_RECOVERY_MODE", recoveryMode)
             jvmArg("-XX:ActiveProcessorCount=2")
             templateDirectory(serverFiles)
         }
@@ -48,6 +51,46 @@ mcTestkit {
                     waitReady()
                     reconnect(delayMs = 30_500, maxAttempts = 2)
                     chat("E2E_QUIT_RECONNECT_REJOINED")
+                }
+            }
+        }
+    }
+
+    scenario("crash-takeover") {
+        backends("hub", "game")
+        via = "gate"
+        expectBackendExit("hub", 70)
+        resultTimeoutSeconds = if (recoveryMode == "normal") 90 else 25
+        if (recoveryMode == "unavailable") {
+            // 只从本轮代理的候选列表移除存活服，保留其进程，模拟无可用回退路由。
+            beforeScenario {
+                val config = File(checkNotNull(it.proxyRunDir), "config.yml")
+                val yaml = org.yaml.snakeyaml.Yaml()
+                val data = yaml.load<Map<String, Any>>(config.readText())
+                val listener = (data["listeners"] as List<*>).single() as Map<*, *>
+                val priorities = listener["priorities"] as MutableList<*>
+                check(priorities == listOf("hub", "game"))
+                priorities.removeAt(1)
+                config.writeText(yaml.dump(data))
+            }
+        }
+        bot {
+            username = "KitRecovery"
+            if (runtime == "mineflayer") {
+                mineflayer()
+                action = "crash-takeover"
+            } else {
+                mcbot {
+                    version = botVersion
+                    executable = localBot
+                    waitSpawn()
+                    waitMessage("KIT_READY:hub")
+                    switchItem(2)
+                    switchServer("game", "KIT_READY:game", command = "kitfailover", timeoutMs = 15_000)
+                    switchItem(6)
+                    command("kitrecover")
+                    waitMessage("KIT_CHECKED:game")
+                    disconnectAfterMs = 0
                 }
             }
         }

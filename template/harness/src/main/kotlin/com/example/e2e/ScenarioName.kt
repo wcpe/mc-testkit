@@ -34,7 +34,7 @@ enum class ScenarioName(val id: String) {
     /** 按本轮身份核对入服、实际槽位、共同在线窗口与逐人离场。 */
     MULTI_BOT("multi-bot"),
 
-    /** 崩溃接管 fallback 示例场景（崩溃接管）：默认后端收崩溃触发即模拟宕机；bot 经代理回退到存活后端、确认到达即 PASS（薄示例）。 */
+    /** 默认服核实本轮许可后模拟退出，存活服核对同一身份的后续操作。 */
     CRASH_TAKEOVER("crash-takeover"),
 
     /** 同轮使用 OP、非 OP 两名玩家，分别核对控制台账本顺序、权限及离场槽位。 */

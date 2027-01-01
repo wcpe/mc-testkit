@@ -393,6 +393,15 @@ class ScenarioSpec(val name: String) : java.io.Serializable {
     /** 集群各后端先创建同名 .ready 文件，全部就绪才起 Bot，随后各自写出结果，全部通过才完成。默认保留旧场景的单一结果文件。 */
     var requireAllBackends: Boolean = false
 
+    internal var expectedExit: ExpectedBackendExit? = null
+        private set
+
+    /** 仅为双后端接管场景声明一次预期退出。退出由默认服测试桩触发，存活服仍须写出判定。 */
+    fun expectBackendExit(backend: String, exitCode: Int) {
+        require(expectedExit == null && backend.isNotBlank() && exitCode in 1..255) { "仅可指定一个后端和非零退出码（1 至 255）" }
+        expectedExit = ExpectedBackendExit(backend, exitCode)
+    }
+
     /** 运行于哪个后端（按名称引用；null 表示默认 / 单后端）。与 [backends] 互斥。 */
     var backend: String? = null
 
@@ -738,3 +747,5 @@ class DependenciesSpec {
         mutableMavenPlugins += MavenCoordinate.requireValid(coordinate)
     }
 }
+
+internal data class ExpectedBackendExit(val backend: String, val exitCode: Int) : java.io.Serializable

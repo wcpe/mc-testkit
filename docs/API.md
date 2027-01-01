@@ -162,6 +162,10 @@ mcTestkit {
 
 集群可选 `requireAllBackends = true`，各服结果保存在 `results/cluster-场景名/后端名.properties`。各服桩完成初始化后在同目录创建 `后端名.ready`，编排等齐本轮标记才启动 Bot。就绪标记不参与判分。仅在所有本轮结果均为 PASS 时成功。见[跨服模板](../template/network.gradle.kts)和[运行方法](../template/README.md#受控离场与跨服)。
 
+**双服故障接管**。场景内调用一次 `expectBackendExit(backend: String, exitCode: Int)`，指定有序 `backends` 中的第一个后端，退出码为 1 至 255。只适用于 BungeeCord、两个不同后端、一个 Bot 的非压测集群。与 `requireAllBackends = true` 互斥。mcbot 必须恰好声明一次切换至第二个后端的 `switchServer`，原生代理的平台和版本限制保持不变。
+
+两服各自生成 `.ready` 后，编排在同一结果目录创建 `<默认服>.armed`，内容为本轮后端进程号和退出码，以冒号分隔。默认服桩确认本机进程号与预期码，将一次性许可文件改名为 `<默认服>.fault`，只模拟当前测试 JVM 退出，不写业务结论。编排观察真实进程并记录 `<默认服>.exit`。若任一后端在授权前已有结论，或存活服在故障触发前写出结果，本轮失败。只有故障证据、退出码和存活服的 `<存活服>.properties` 都通过才能完成。轮次开始前清理旧证据，收尾时撤销剩余许可。应直接启动测试 JVM，不能用不同进程号的包装程序代替它。详见[模板与反例](../template/README.md#故障接管)。
+
 玩家背包支持 checkInventory 和 waitInventory。前者核对单份快照，后者等待同一修订上所有条件匹配。语义及示例见[背包和光标](specs/fr-37-native-bot.md#背包和光标)。
 
 控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令、消息、插件频道或 console 命令能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。
@@ -416,7 +420,7 @@ dependencies {
 - `E2E_PROBE_RESULT:<name>:<text>`：桩回报一条**取证**的只读结果——**不写结果文件、不关服**，判定权留在机器人/编排侧。
 - `E2E_CMD:<token>:<id>:<command>` / `E2E_CMD_DONE:<id>:<PASS|FAIL>:<output>`：console 命令通道（FR-30，见 §3.4.1；v2 带鉴权令牌）。
 
-> 以上 8 条为**冻结的框架核心协议**。集群 / 崩溃接管等场景的桩↔bot 还可约定**场景特定标记**——如 `template/harness` 里 bot 到达 / 落到目标后端后发的「到达确认」标记 `E2E_CLUSTER_ARRIVED`，及崩溃接管（FR-15）示例里 bot 触发默认后端模拟宕机的 `E2E_TRIGGER_CRASH`（桩收到即 `Runtime.halt`）——均属 template / 消费方约定、**不进**冻结协议；真实跨服一致性 / 接管判定由消费方桩按业务替换。
+以上 8 条为冻结的框架核心协议。接管示例的 `KIT_READY:hub`、`KIT_READY:game` 和 `KIT_CHECKED:game` 仅在模板内部使用。原有的聊天标记 `E2E_TRIGGER_CRASH` 与 `E2E_CLUSTER_ARRIVED` 已停用。业务判定由消费方桩按真实状态实现。
 
 #### 3.4.1 console 命令通道（`E2E_CMD`，FR-30，[ADR-0027](adr/0027-bot-command-channels.md)）
 

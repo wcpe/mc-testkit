@@ -246,7 +246,7 @@ object McTestkitTasks {
         // 但 role 不同的两 bot 展开后仍可能撞 key（如 bot("w"){count=2} 与 bot("w-1")），故在此用
         // BotProcessPlanner 展开真源查重，杜绝 pid 互相覆盖致收尾漏杀残留。
         extension.declaredScenarios.forEach { scenario ->
-            if (scenario.requireAllBackends) {
+            if (scenario.requireAllBackends || scenario.expectedExit != null) {
                 require(scenario.backendRefs.size >= 2 && scenario.stressSpec == null) { "逐服判定只适用于多后端非压测集群" }
                 require((scenario.backendRefs + scenario.name).all { it.matches(Regex("[A-Za-z0-9_-]+")) }) {
                     "逐服判定的后端名和场景名只能包含字母、数字、短横线和下划线"
@@ -1292,8 +1292,8 @@ object McTestkitTasks {
                     val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
                     // 清上轮结果，避免误判：删不掉即抛（丢弃返回值会静默放过旧 PASS，见 deleteStaleResult）
                     clearPreviousScenarioResult(layout.resultsDir, scenario.name)
-                    val independent = if (scenario.requireAllBackends) {
-                        ClusterResults(layout.resultsDir, scenario.name, clusterBackends.map { it.name }).also { it.prepare() }
+                    val independent = if (scenario.requireAllBackends || scenario.expectedExit != null) {
+                        ClusterResults(layout.resultsDir, scenario.name, clusterBackends.map { it.name }).also { it.prepare(scenario.expectedExit) }
                     } else {
                         null
                     }
@@ -1329,7 +1329,7 @@ object McTestkitTasks {
                         clusterBackends,
                         runtime.proxies.getValue(proxy.name),
                         layout.proxyRunDir,
-                        localOnly = native != null || scenario.requireAllBackends,
+                        localOnly = native != null || independent != null,
                     )
                     // ①' 场景前钩子：后端与代理运行目录已备、全部进程未起——钩子可安全向
                     //     plugins/ 等目录写入（外部依赖进程、接入配置、外部插件 jar）。
@@ -1384,28 +1384,43 @@ object McTestkitTasks {
                     // ②'' 节点就绪后钩子：服务端已可连，此时做依赖服务端的初始化
                     //      （注册审批、造数、下发配置）——必须先于 bot 启动，否则 bot 会被未审批的鉴权拒绝
                     runReadyHooks(ctx, scenario.readyHooks, clusterHookCtx)
-                    // ③ 起全部 bot：经代理端口，CLUSTER_BACKENDS 下发 /server 切换目标（每个 bot 都能切），
-                    //    协议版本固定为后端版本；多 bot 各唯一 username、同质复制下发 BOT_INDEX（单场景多 bot）
-                    if (native != null) {
-                        native.connect(ctx, proxy.port, scenario.resultTimeoutSeconds, scenario.barriers)
-                    } else {
-                        botProcesses += launchScenarioBots(
-                            ctx,
-                            scenario,
-                            backendVersion = clusterBackends.first().version,
-                            backendPort = proxy.port,
-                            protocolVersion = ProxyProtocolVersion.forBackend(clusterBackends.first().version),
-                            sharedExtraEnv = mapOf(
-                                McTestkitEnv.CLUSTER_BACKENDS to clusterBackends.joinToString(",") { it.name },
-                            ),
-                        )
+                    val expectedExit = scenario.expectedExit?.let { expected ->
+                        ClusterExit(checkNotNull(independent), expected, backendProcesses.getValue(expected.backend))
                     }
-                    if (independent != null) {
-                        independent.await(scenario.resultTimeoutSeconds) { ctx.checkRunHealthy() }
-                        ctx.info("集群场景 ${scenario.name} 所有后端的独立结果均通过")
-                    } else {
-                        awaitClusterResult(ctx, resultFile, scenario.name, scenario.resultTimeoutSeconds)
-                        verifyScenarioResult(ctx, scenario.name)
+                    withClusterExit(expectedExit) {
+                        // ③ 起全部 bot：经代理端口，CLUSTER_BACKENDS 下发 /server 切换目标（每个 bot 都能切），
+                        //    协议版本固定为后端版本；多 bot 各唯一 username、同质复制下发 BOT_INDEX（单场景多 bot）
+                        if (native != null) {
+                            native.connect(ctx, proxy.port, scenario.resultTimeoutSeconds, scenario.barriers, expectedExit)
+                        } else {
+                            botProcesses += launchScenarioBots(
+                                ctx,
+                                scenario,
+                                backendVersion = clusterBackends.first().version,
+                                backendPort = proxy.port,
+                                protocolVersion = ProxyProtocolVersion.forBackend(clusterBackends.first().version),
+                                sharedExtraEnv = mapOf(
+                                    McTestkitEnv.CLUSTER_BACKENDS to clusterBackends.joinToString(",") { it.name },
+                                ),
+                            )
+                        }
+                        if (independent != null) {
+                            independent.await(scenario.resultTimeoutSeconds, expectedExit) {
+                                ctx.checkRunHealthy()
+                                if (expectedExit != null) {
+                                    check(proxyProcess.isAlive) { "接管期间代理意外退出" }
+                                    val survivor = clusterBackends.last().name
+                                    val target = backendProcesses.getValue(survivor)
+                                    check(target.isAlive || (target.exitValue() == 0 && independent.file(survivor).isFile)) {
+                                        "存活服 $survivor 意外退出或缺少判定"
+                                    }
+                                }
+                            }
+                            ctx.info("集群场景 ${scenario.name} 的后端判定通过")
+                        } else {
+                            awaitClusterResult(ctx, resultFile, scenario.name, scenario.resultTimeoutSeconds)
+                            verifyScenarioResult(ctx, scenario.name)
+                        }
                     }
                 } finally {
                     try {

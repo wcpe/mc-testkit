@@ -79,6 +79,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
     @Volatile private var payloadUnregistered = false
     private var commandTrial: CommandTrial? = null
     private lateinit var cross: CrossServerTrial
+    private lateinit var takeover: TakeoverTrial
 
     // ── 受控重连场景（quit → 离场 ≥N 秒 → 同身份重进）三态观测状态机 ──
     // 状态机迁移：FIRST_JOIN（首进采样）→ QUIT_SEEN（quit 瞬间采样 + 挂中段采样）→
@@ -126,6 +127,9 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
         if (resolved == ScenarioName.CROSS_SERVER) {
             cross = CrossServerTrial(harnessBackendName())
             server.messenger.registerOutgoingPluginChannel(this, "BungeeCord")
+        }
+        if (resolved == ScenarioName.CRASH_TAKEOVER) {
+            takeover = TakeoverTrial(harnessBackendName(), resultFile, plannedBots)
         }
         if (resolved == ScenarioName.PLUGIN_PAYLOAD) registerPayloadChannel()
         if (resolved == ScenarioName.EXEC_COMMAND_DEMO || resolved == ScenarioName.BOT_COMMAND) {
@@ -186,7 +190,7 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
 
     /** 场景启动：无机器人的 smoke 直接判定；需要玩家的场景挂等待超时。 */
     private fun bootstrapScenario() {
-        if (scenario == ScenarioName.CROSS_SERVER) {
+        if (scenario == ScenarioName.CROSS_SERVER || scenario == ScenarioName.CRASH_TAKEOVER) {
             try {
                 val ready = File(resultFile.parentFile, "${resultFile.nameWithoutExtension}.ready")
                 if (!ready.createNewFile()) {
@@ -387,18 +391,30 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
         }
     }
 
-    /**
-     * 崩溃接管 fallback 示例场景（崩溃接管，照抄物，刻意最薄）。
-     *
-     * 桩对称：每个后端的桩都「装备 + 发就绪信号 + 挂超时」，差异全在 [onPlayerChat]——
-     * **默认后端**收到机器人发的 [TRIGGER_CRASH_MARKER] 即 [simulateCrash] 模拟宕机（不写结果）；
-     * 机器人经代理 fallback 落到**存活后端**后发 [CLUSTER_ARRIVED_MARKER]，存活桩收到即判 PASS。
-     * 只验**框架层** fallback 路由通；真实「存活服在归属租约 TTL 过期后接管上线」由消费方在存活桩查共享 DB 改判。
-     */
-    private fun prepareCrashTakeoverScenario(player: Player) {
-        prepareTestPlayer(player)
-        sendReadySignal(player)
+    private fun takeoverEvidence(block: () -> Unit) {
+        if (isFinished()) return
+        try {
+            block()
+        } catch (invalid: IllegalStateException) {
+            fail(invalid.message ?: "接管状态异常")
+        } catch (io: IOException) {
+            fail("无法核对接管标记")
+        }
+    }
+
+    private fun prepareCrashTakeoverScenario(player: Player) = takeoverEvidence {
+        takeover.join(player.name, player.uniqueId)
+        player.inventory.heldItemSlot = 0
         armScenarioTimeout()
+        if (harnessBackendName() == "hub") {
+            sendControlMessage(player, "KIT_READY:hub")
+        } else {
+            when (System.getenv("KIT_RECOVERY_MODE")) {
+                "reject" -> fail("存活服拒绝接管", mapOf("backendName" to "game", "reason" to "rejected"))
+                "timeout" -> logger.info("[E2E] 存活服保留连接，不发送接管就绪")
+                else -> sendControlMessage(player, "KIT_READY:game")
+            }
+        }
     }
 
     /**
@@ -566,6 +582,22 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
     }
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, args: Array<out String>): Boolean {
+        if (scenario == ScenarioName.CRASH_TAKEOVER && sender is Player && command.name in setOf("kitfailover", "kitrecover")) {
+            takeoverEvidence {
+                check(args.isEmpty()) { "接管动作不接受参数" }
+                val slot = sender.inventory.heldItemSlot
+                if (command.name == "kitfailover") {
+                    check(!System.getProperty("mc-testkit.launch-token").isNullOrEmpty()) { "仅允许编排启动的隔离后端" }
+                    takeover.trigger(sender.uniqueId, slot, ProcessHandle.current().pid())
+                    simulateCrash()
+                } else {
+                    val facts = takeover.verify(sender.uniqueId, slot)
+                    sendControlMessage(sender, "KIT_CHECKED:game")
+                    pass("存活服已核实同一身份、命令及实际选中槽", facts)
+                }
+            }
+            return true
+        }
         if (scenario == ScenarioName.CROSS_SERVER && sender is Player && command.name in setOf("kitvisit", "kitroute")) {
             crossCommand(sender, command.name, args)
             return true
@@ -791,31 +823,6 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
             finalizeQuitReconnect(event.player)
             return
         }
-        // 崩溃接管：默认后端收到崩溃触发标记 → 模拟宕机（不写结果，由存活后端判定）
-        if (scenario == ScenarioName.CRASH_TAKEOVER && message == TRIGGER_CRASH_MARKER) {
-            simulateCrash()
-            return
-        }
-        // 到达标记仅用于旧的崩溃接管示例。跨服验收以真实的玩家事件及槽位变化为准。
-        if (scenario != ScenarioName.CRASH_TAKEOVER) {
-            return
-        }
-        if (message != CLUSTER_ARRIVED_MARKER) {
-            return
-        }
-        val playerName = event.player.name
-        // 异步聊天事件：切回主线程 / 全局区域写结果 + 关服（Folia 兼容，基类处理）
-        runOnMainThread {
-            pass(
-                "机器人经代理到达本服并确认到达（跨服切换 / 崩溃接管 fallback 落存活后端），链路通",
-                // backendName 即本到达服的声明名（编排下发 MC_TESTKIT_E2E_BACKEND_NAME，每后端身份注入）：消费方据此判断「切到了哪台」
-                mapOf(
-                    "player" to playerName,
-                    "arrivedServer" to Bukkit.getServer().name,
-                    "backendName" to harnessBackendName(),
-                ),
-            )
-        }
     }
 
     /** 发送就绪信号（幂等）：`E2E_READY:<scenario>`，通知机器人可开始驱动。 */
@@ -841,8 +848,8 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
      * **刻意不写结果文件**（崩溃的后端无从判定，由存活后端判 PASS）。
      */
     private fun simulateCrash() {
-        logger.warning("[E2E][CRASH-TAKEOVER] 收到崩溃触发标记，模拟本后端宕机（halt $CRASH_EXIT_CODE），端口随之关闭")
-        Runtime.getRuntime().halt(CRASH_EXIT_CODE)
+        logger.warning("[E2E] 默认服已核对身份和本轮许可，模拟退出")
+        Runtime.getRuntime().halt(TakeoverTrial.EXIT_CODE)
     }
 
     /** 本后端声明名（基类场景环境读取；集群 / 压测下各服不同）。 */
@@ -867,15 +874,6 @@ class McTestkitE2eHarnessPlugin : McTestkitHarnessPlugin(), Listener, PluginMess
 
         /** 示例权限节点（消费方按被测插件真实节点替换）。 */
         const val EXAMPLE_PERMISSION = "mctestkit.e2e.example"
-
-        /** 跨服 / 崩溃接管：机器人到达目标 / 存活后端后发的「到达确认」标记（聊天）；桩收到即判 PASS（template 约定）。 */
-        const val CLUSTER_ARRIVED_MARKER = "E2E_CLUSTER_ARRIVED"
-
-        /** 崩溃接管：机器人发给默认后端的「立即崩溃」触发标记（聊天）；桩收到即 halt 模拟宕机（template 约定，非冻结契约）。 */
-        const val TRIGGER_CRASH_MARKER = "E2E_TRIGGER_CRASH"
-
-        /** 模拟崩溃的 JVM 退出码（`Runtime.halt`）。 */
-        const val CRASH_EXIT_CODE = 70
 
         /**
          * 受控重连场景的离场窗口下界（毫秒，template 约定，非冻结契约）：

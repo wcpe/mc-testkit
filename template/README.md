@@ -69,6 +69,25 @@ mcbot {
 - 跨服示例需要本机 BungeeCord，已在 build 2104 验收。可用 MC_TESTKIT_E2E_BUNGEECORD_JAR 指向可信的本地程序，设置 MC_TESTKIT_JAVA_HOME_17。测试使用三个连续端口，可用 -PtestPort 设置首个端口。代理只监听回环地址。依次访问 hub、game、hub、game、hub，每次切换到对应快捷栏并由服务端命令读取。通过后端发送标准 Connect 消息，不依赖代理命令模块。
 - 结果目录 build/mc-testkit/results/cluster-cross-server 包含 hub.properties 和 game.properties。前者应有第 1、3、5 次访问，后者有第 2、4 次。两个文件都要通过。结果保留原有的 `backendName` 字段，`backend` 与它一致。目标服缺失、错误身份、错槽、重复访问或提前离场均不能判成功。其他使用单一结果文件的集群无需改动。
 
+## 故障接管
+
+仅在隔离测试目录和已接受相应条款的本地服务端上运行。任务会模拟默认后端崩溃，**不会执行该后端的关服钩子**。请勿指向需要保留数据的世界、常驻后端或外部服务。本例只验证 BungeeCord 回退和存活服动作，业务数据恢复与租约过期需由消费方另加服务端断言。
+
+使用包含 `expectBackendExit` 的本地插件源码，现有插件 0.32.0 尚无该接口。按[网络示例](#受控离场与跨服)配置 Java 与 BungeeCord，选择两个 Paper 1.21.1 或两个 Folia 1.20.1 后端。每次仅运行一组，复用同一组端口前先确认上轮已收尾。以下命令从仓库根目录执行。
+
+~~~sh
+./gradlew -p template --include-build "$PWD" -Pnetwork=true -Ptarget=paper e2eCrashTakeoverCluster
+./gradlew -p template --include-build "$PWD" -Pnetwork=true -Ptarget=paper -Pruntime=mineflayer e2eCrashTakeoverCluster
+~~~
+
+改用 `-Ptarget=folia` 可以复验 Folia。原生驱动无需 Node.js，Mineflayer 对照需要 Node.js 与 npm。两种驱动共用同一份桩和身份。
+
+1. `hub` 和 `game` 的桩均完成初始化后，框架为 `hub` 建立一次性故障许可。只有计划内的玩家在默认服选中槽 2，执行 `/kitfailover`，且许可匹配当前测试 JVM 时，默认服才会以 70 退出。
+2. 代理可保持上游连接直接回退，也可能断开连接。mcbot 仅在核对默认服退出后尝试一次同身份重连。两种驱动都必须收到存活服的专属就绪信号，再切到槽 6 并执行 `/kitrecover`。存活服核对独立的离线身份与实际槽位。
+3. 检查 `build/mc-testkit/results/cluster-crash-takeover/` 下的 `hub.fault`、`hub.exit`（`exitCode=70`）和 `game.properties`（`status=PASS`、`backendName=game`、`sameIdentity=true`、`heldSlot=6`、`commands=1`）。主服不写业务结论。存活服提前写出结果时，默认服拒绝触发故障。下一轮会清除旧记录。
+
+用 `-PrecoveryMode=reject` 让存活服明确拒绝并写出 FAIL。`-PrecoveryMode=unavailable` 仅从本轮代理的回退路由移除备用服，保持备用 JVM 运行，模拟无可用后端。`-PrecoveryMode=timeout` 保留连接但不发存活服就绪信号。三种反例都应失败。验证取消时，可在最后一种模式下等玩家进入存活服后中断本轮等待，核对三个端口和进程台账。
+
 ## 插件频道和命令示例
 
 以下命令从仓库根目录运行，使用正式桩库 0.5.1。已发布的 0.5.0 桩库在 Folia 上可能拒绝命令反馈发送器。
@@ -160,7 +179,7 @@ template/
 模板与 mc-testkit 编排之间靠三件**已冻结的契约**对接（详见 mc-testkit 的 `docs/API.md`）：
 
 1. **结果文件**：桩把结论写成 `<scenario>.properties`，键 `status`（`PASS`/`FAIL`）+ `message`。编排的 verify 任务**只认这个文件**判定。写出逻辑在 `harness-core` 的 `McTestkitResultWriter` 中。
-2. **控制协议**：桩经聊天通道向机器人发 `E2E_READY:<scenario>` 等消息（载荷走 `:` 后缀）。见桩里的 `sendControlMessage`、Kotlin 的 `waitReady()` 和 JS 内核的 `lib/messages.js`。跨服 / 崩溃接管示例还另用 **template 约定标记**（`E2E_CLUSTER_ARRIVED` 到达确认、`E2E_TRIGGER_CRASH` 触发默认后端模拟宕机）——属示例约定、**非冻结契约**，消费方可按业务替换。
+2. **控制协议**：桩经聊天通道向机器人发 `E2E_READY:<scenario>` 等消息（载荷走 `:` 后缀）。见桩里的 `sendControlMessage`、Kotlin 的 `waitReady()` 和 JS 内核的 `lib/messages.js`。接管示例使用场景专属命令，旧的聊天标记不能触发退出或作为通过依据。
 3. **环境变量**：Mineflayer 的连接 / 超时等参数以 `MC_TESTKIT_E2E_BOT_` 为前缀（如 `MC_TESTKIT_E2E_BOT_HOST` / `_PORT` / `_USERNAME` / `_VERSION` / `_CONNECT_TIMEOUT_MS` / `_RETRY_DELAY_MS` / `_READY_TIMEOUT_MS` / `_RECONNECT_DELAY_MS`）。由编排在启动机器人时注入。见 `connectAndWait.js`。
 
 > 这些名字是 mc-testkit 的冻结契约，**不要在模板里改名**，否则编排与桩 / 机器人对不上。改场景逻辑、加新场景是自由的；改协议 / 结果文件键 / env 名不是。

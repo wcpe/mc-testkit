@@ -4,13 +4,16 @@ import org.gradle.api.GradleException
 import top.wcpe.mc.testkit.bot.BotConnectionDefaults
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotConnectException
+import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotRoleFailure
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotSession
 import top.wcpe.mc.testkit.dsl.BarrierSpec
+import top.wcpe.mc.testkit.dsl.McbotFailurePolicy
 import top.wcpe.mc.testkit.dsl.McbotSpec
 import top.wcpe.mc.testkit.dsl.McbotStep
 import java.io.Serializable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -35,6 +38,7 @@ internal class McbotRoles(
     private val start = System.nanoTime()
     private val budget = TimeUnit.SECONDS.toMillis(timeoutSeconds)
     private val outcome = CompletableFuture<Unit>()
+    private val isolated = ConcurrentHashMap<String, String>()
 
     private fun remaining(limit: Long = budget): Long {
         val left = minOf(budget, limit) - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
@@ -53,7 +57,7 @@ internal class McbotRoles(
             for (role in roles) {
                 pool.execute {
                     try {
-                        if (!outcome.isDone) execute(role, exit)
+                        if (!outcome.isDone) runRole(role, exit)
                         if (pending.decrementAndGet() == 0) outcome.complete(Unit)
                     } catch (e: Throwable) {
                         outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 角色 ${role.id} 执行失败", e))
@@ -77,17 +81,60 @@ internal class McbotRoles(
                 if (failure == null) throw cleanup
                 failure.addSuppressed(cleanup)
             } finally {
+                // 不在 IPC 读线程中调用日志回调。每个展开身份至多保留一条脱敏原因。
+                isolated.toSortedMap().forEach { (id, detail) ->
+                    info("mcbot 场景 $scenario 角色 $id 已隔离 $detail")
+                }
                 if (failure is InterruptedException) Thread.currentThread().interrupt()
             }
         }
     }
 
-    private fun execute(role: NativeRole, exit: ClusterExit?) {
+    private fun runRole(role: NativeRole, exit: ClusterExit?) {
+        val gates = role.spec.actions.filterIsInstance<McbotStep.Barrier>()
+        fun canIsolate() = role.spec.failurePolicy == McbotFailurePolicy.ISOLATE &&
+            gates.all { barriers.completed(it.name, it.round) }
+
+        var current: McbotSession? = null
+        try {
+            execute(role, exit) { session ->
+                current = session
+                session.ended.whenComplete { _, cause ->
+                    if (outcome.isDone) return@whenComplete
+                    if (cause != null) {
+                        outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 进程连接终止", cause))
+                    } else if (!session.disconnecting) {
+                        if (canIsolate()) {
+                            isolated.putIfAbsent(role.id, "generation=${session.generation} reason=DISCONNECTED")
+                        } else {
+                            outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 角色 ${role.id} 意外断开"))
+                        }
+                    }
+                }
+            }
+        } catch (failure: Exception) {
+            val session = current ?: throw failure
+            if (outcome.isDone || !canIsolate() || Thread.currentThread().isInterrupted) throw failure
+            // 只按本次异常归因。退订时迟到的 disconnected 不能覆盖此前的超时或协议错误。
+            val local = generateSequence<Throwable>(failure) { it.cause }.last() as? McbotRoleFailure ?: throw failure
+            if (failure.suppressed.any { it !is McbotRoleFailure }) throw failure
+            // 动作终态可能先于 disconnected 到达。显式收回该连接，收尾失败仍须中止整个场景。
+            try {
+                session.close()
+            } catch (cleanup: Exception) {
+                failure.addSuppressed(cleanup)
+                throw failure
+            }
+            isolated.putIfAbsent(role.id, "generation=${session.generation} reason=${local.code}")
+        }
+    }
+
+    private fun execute(role: NativeRole, exit: ClusterExit?, watch: (McbotSession) -> CompletableFuture<Unit>) {
         val spec = role.spec
         val actions = spec.actions
         val required = requiredMcbotActions(actions)
         var session = spawn(role, actions.any { it is McbotStep.Wait }, required)
-        watch(session)
+        var observedEnd = watch(session)
         barriers.bind(role.id, session.generation)
         // 世界切换只重建明确声明的频道，旧轮次队列由前一段收尾清空，不重放消息或命令。
         val channels = linkedMapOf<String, McbotStep.RegisterChannel>()
@@ -127,7 +174,7 @@ internal class McbotRoles(
                     exit.awaitExit(minOf(remaining(), left))
                 }
                 if (before !== session) {
-                    watch(session)
+                    observedEnd = watch(session)
                     barriers.rebind(role.id, before.generation, session.generation)
                     info("mcbot 角色 ${role.id} 经代理重连，代次 ${before.generation} → ${session.generation}")
                 }
@@ -137,7 +184,7 @@ internal class McbotRoles(
                 channels.clear()
                 val previous = session.generation
                 session = client.reconnect(session, boundary.delayMs, boundary.attempts, minOf(remaining(), boundary.timeoutMs))
-                watch(session)
+                observedEnd = watch(session)
                 barriers.rebind(role.id, previous, session.generation)
                 info("mcbot 角色 ${role.id} 已重连，连接代次 $previous → ${session.generation}")
             }
@@ -145,7 +192,15 @@ internal class McbotRoles(
         }
         spec.disconnectAfterMs?.let { delay ->
             check(delay < remaining()) { "mcbot 离场等待超过剩余时间" }
-            if (delay > 0) Thread.sleep(delay)
+            if (delay > 0) {
+                try {
+                    // 先让断线回调确定场景结论，避免最后一个角色抢先报告正常结束。
+                    observedEnd.get(delay, TimeUnit.MILLISECONDS)
+                    return
+                } catch (_: TimeoutException) {
+                    // 离场等待到期后才主动断开，提前掉线已由连接回调处理。
+                }
+            }
             session.close()
         }
     }
@@ -163,14 +218,6 @@ internal class McbotRoles(
             budgetMs,
             required = required,
         )
-    }
-
-    private fun watch(session: McbotSession) {
-        session.ended.whenComplete { _, cause ->
-            if (!session.disconnecting) {
-                outcome.completeExceptionally(GradleException("mcbot 场景 $scenario 角色 ${session.id} 意外断开", cause))
-            }
-        }
     }
 
     private fun spawn(role: NativeRole, messages: Boolean, required: Set<String>): McbotSession {
@@ -195,5 +242,33 @@ internal class McbotRoles(
                 Thread.sleep(delayMs)
             }
         }
+    }
+}
+
+private const val ROLE_REPORT_GRACE_MS = 2_000L
+
+/**
+ * 共享进程退场后，后端可能尚未处理完离场事件。只给桩短暂的写入窗口，
+ * 不重新启动场景时限，也不让迟到的结果或清理异常覆盖原始故障。
+ */
+internal fun withRoleFailureGrace(
+    finished: () -> Boolean,
+    run: () -> Unit,
+    graceMs: Long = ROLE_REPORT_GRACE_MS,
+) {
+    try {
+        run()
+    } catch (failure: Exception) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMs)
+        try {
+            while (!finished()) {
+                val remaining = deadline - System.nanoTime()
+                if (remaining <= 0) break
+                TimeUnit.NANOSECONDS.sleep(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(50)))
+            }
+        } catch (cleanup: Exception) {
+            if (cleanup !== failure) failure.addSuppressed(cleanup)
+        }
+        throw failure
     }
 }

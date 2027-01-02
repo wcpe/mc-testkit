@@ -17,13 +17,22 @@ internal class McbotTelemetry(
 ) : McbotStream {
     private val queue = ArrayBlockingQueue<McbotTelemetryEvent>(32)
 
+    @Volatile private var failure: IllegalStateException? = null
+
+    override fun close(cause: IllegalStateException) {
+        if (failure != null) return
+        failure = cause
+        queue.clear()
+        queue.offer(McbotTelemetryEvent.Closed)
+    }
+
     override fun matches(event: McbotFrame): Boolean =
         event["id"] == id && event["generation"] == generation &&
             event["subscription_id"] == subscription && event["category"] == category &&
             ("spawn_round" !in event || event["spawn_round"] == round)
 
     override fun receive(event: McbotFrame) {
-        if (!matches(event)) return
+        if (failure != null || !matches(event)) return
         val sequence = event["sequence"] as? Long ?: 0L
         val payload = when (category) {
             "position_correction" -> {
@@ -52,13 +61,20 @@ internal class McbotTelemetry(
         queue.offer(payload)
     }
 
-    fun await(timeoutMs: Long): McbotTelemetryEvent =
-        queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
-            ?: throw java.util.concurrent.TimeoutException("mcbot 遥测等待超时")
+    fun await(timeoutMs: Long): McbotTelemetryEvent {
+        failure?.let { throw it }
+        val event = queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+        failure?.let { throw it }
+        return event ?: throw java.util.concurrent.TimeoutException("mcbot 遥测等待超时")
+    }
 }
 
 internal sealed interface McbotTelemetryEvent {
     val sequence: Long
+
+    object Closed : McbotTelemetryEvent {
+        override val sequence = -1L
+    }
 
     data class PositionCorrection(
         override val sequence: Long,

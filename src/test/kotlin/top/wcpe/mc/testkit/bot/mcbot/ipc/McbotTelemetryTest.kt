@@ -2,9 +2,31 @@ package top.wcpe.mc.testkit.bot.mcbot.ipc
 
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class McbotTelemetryTest {
+    @Test
+    @DisplayName("连接关闭时立即唤醒长期等待遥测的角色")
+    fun wakesTelemetryWaitOnClose() {
+        val stream = McbotTelemetry("bot", 2, 1, "position", "position_correction")
+        val waiting = FutureTask { stream.await(60_000) }
+        val worker = thread(isDaemon = true) { waiting.run() }
+        try {
+            stream.close(McbotRoleFailure.disconnected())
+            val error = assertFailsWith<ExecutionException> { waiting.get(3, TimeUnit.SECONDS) }
+            assertTrue(error.cause is McbotRoleFailure)
+            assertFailsWith<McbotRoleFailure> { stream.await(50) }
+        } finally {
+            worker.interrupt()
+        }
+    }
+
     @Test
     @DisplayName("共享管道只把当前身份和轮次的遥测交给对应订阅")
     fun routesTelemetryFrames() = McbotPeer().use { peer ->

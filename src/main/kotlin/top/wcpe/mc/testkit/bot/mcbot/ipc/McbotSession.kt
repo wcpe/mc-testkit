@@ -65,7 +65,7 @@ internal class McbotSession(
             disconnecting = true
             signal.complete(null)
         } else {
-            signal?.completeExceptionally(cause ?: IllegalStateException("切服期间连接已断开"))
+            signal?.completeExceptionally(cause ?: McbotRoleFailure.disconnected())
         }
         val state = if (cause == null) BotEvent.Connection.State.DISCONNECTED else BotEvent.Connection.State.PROCESS_ENDED
         lifecycle = lifecycle.copy(state = state)

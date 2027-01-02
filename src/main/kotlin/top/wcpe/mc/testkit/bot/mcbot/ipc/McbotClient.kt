@@ -90,6 +90,11 @@ internal class McbotClient(process: Process) : AutoCloseable {
         request(deadline, "negotiate", mapOf("ipc_versions" to listOf(IPC_VERSION)))
     }
 
+    /** 在同一临界区获取资源计数，不保留角色身份、请求内容或订阅正文。 */
+    fun resourceCounts(): McbotResources = synchronized(lock) {
+        McbotResources(spawned.size, pending.size, subscriptions.size)
+    }
+
     fun ping(timeoutMs: Long) {
         request(Deadline(timeoutMs), "ping", emptyMap())
     }
@@ -218,7 +223,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
 
     fun subscribeMessages(id: String, timeoutMs: Long, capture: Boolean = false, owner: McbotSession? = null): McbotMessages {
         val stream = synchronized(lock) {
-            val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+            val active = spawned[id] ?: throw (failure ?: McbotRoleFailure.disconnected())
             McbotMessages(id, checkNotNull(active.generation), active.round, nextKey(), if (capture) McbotInbox() else null)
         }
         val fields = mapOf("category" to "message", "subscription_id" to stream.subscription)
@@ -228,7 +233,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
 
     fun subscribePayload(id: String, channel: String, timeoutMs: Long, owner: McbotSession? = null): McbotPayloads {
         val stream = synchronized(lock) {
-            val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+            val active = spawned[id] ?: throw (failure ?: McbotRoleFailure.disconnected())
             McbotPayloads(id, checkNotNull(active.generation), active.round, nextKey(), channel)
         }
         val fields = mapOf("category" to "payload", "channel" to channel, "subscription_id" to stream.subscription)
@@ -244,7 +249,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
     ): McbotTelemetry {
         require(category == "position_correction" || category == "block_change") { "mcbot 遥测类别不受支持" }
         val stream = synchronized(lock) {
-            val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+            val active = spawned[id] ?: throw (failure ?: McbotRoleFailure.disconnected())
             McbotTelemetry(id, checkNotNull(active.generation), active.round, nextKey(), category)
         }
         val fields = mapOf("category" to category, "subscription_id" to stream.subscription)
@@ -259,6 +264,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
     fun unsubscribe(stream: McbotStream, timeoutMs: Long) {
         val fields = mapOf("subscription_id" to stream.subscription)
         request(Deadline(timeoutMs), "unsubscribe", fields, stream.id, stream = stream)
+        // 即使最后一个步骤没有消费队列，也不能把订阅溢出当作完整交付。
+        if (stream is McbotPayloads) stream.checkOverflow()
     }
 
     fun registerChannel(id: String, channel: String, timeoutMs: Long, owner: McbotSession? = null) {
@@ -339,7 +346,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
     }
 
     private fun generation(id: String): Long = synchronized(lock) {
-        spawned[id]?.generation ?: error("mcbot 角色尚未出生或连接已结束")
+        spawned[id]?.generation ?: throw (failure ?: McbotRoleFailure.disconnected())
     }
 
     /** 在发起动作前取得连接的接收进度。实时队列可能丢样本，不能用最后一个推送代替。 */
@@ -493,9 +500,10 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 request.username = username
             }
             // 动作帧没有代次字段，必须在入队的同一临界区挡住旧会话。
+            if ((owner != null || stream != null) && spawned[id] == null) throw McbotRoleFailure.disconnected()
             check(owner == null || spawned[id]?.session === owner) { "mcbot 角色会话已失效" }
             if (cmd in ipcActions || cmd == "subscribe") {
-                val active = spawned[id] ?: error("mcbot 尚未出生或连接已结束")
+                val active = spawned[id] ?: throw (failure ?: McbotRoleFailure.disconnected())
                 val action = if (cmd == "subscribe") {
                     when (fields["category"]) {
                         "inventory" -> "inventory"
@@ -608,10 +616,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             ) {
                 active.round = round
                 active.session?.respawn(round, event["reason"] as? String)
-                subscriptions.values.filterIsInstance<McbotInventoryStream>().filter { it.id == id }.forEach { it.close() }
-                subscriptions.values.filterIsInstance<McbotPayloads>().filter { it.id == id }.forEach {
-                    it.close("出生轮次已变化")
-                }
+                subscriptions.values.filter { it.id == id }.forEach { it.close(IllegalStateException("出生轮次已变化")) }
                 // 重生不能重启步骤，也不能让旧轮次的等待跨轮完成。
                 pending.values.filter { it.id == id && it.stream != null && it.cmd != "unsubscribe" }.forEach {
                     finish(it, IllegalStateException("mcbot 出生轮次已变化"))
@@ -626,13 +631,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 spawned.remove(id)
                 subscriptions.entries.removeIf {
                     if (it.value.id != id) return@removeIf false
-                    (it.value as? McbotPayloads)?.close("连接已断开")
-                    (it.value as? McbotInventoryStream)?.close()
+                    it.value.close(McbotRoleFailure.disconnected())
                     true
                 }
                 active.session?.finish()
                 pending.values.filter { it.id == id && it.generation == generation }.forEach {
-                    finish(it, event.failure("disconnected"))
+                    finish(it, McbotRoleFailure.disconnected())
                 }
                 return true
             }
@@ -680,6 +684,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
         if (id != null && id != request.id) return true
         if ("generation" in event && request.generation != null && request.generation != generation) return true
         when {
+            type == "action_error" && request.cmd in ipcActions && id == request.id &&
+                generation != null && generation == request.generation -> finish(request, event.actionFailure(request.cmd))
             type in ERRORS -> finish(request, event.failure(request.cmd))
             type == "pong" && request.cmd == "ping" -> finish(request)
             request.stream != null && type in STREAM_REPLIES && id == request.id && generation == request.generation ->
@@ -764,7 +770,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             request.cmd == "unsubscribe" && event["event"] == "unsubscribed" -> {
                 if (stream is McbotMessages) stream.recordDrops(event)
                 subscriptions.remove(stream.subscription)
-                (stream as? McbotPayloads)?.close("订阅已取消")
+                stream.close(IllegalStateException("订阅已取消"))
             }
             else -> return
         }
@@ -786,7 +792,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
         when (outcome) {
             BotEvent.Action.Status.ACCEPTED -> request.accepted = true
             BotEvent.Action.Status.COMPLETED -> finish(request, reply = event)
-            else -> finish(request, event.failure(request.cmd + " " + status))
+            BotEvent.Action.Status.TIMEOUT -> finish(request, event.failure(request.cmd + " timeout"))
+            else -> finish(request, event.actionFailure(request.cmd + " " + status))
         }
     }
 
@@ -838,8 +845,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             pending.clear()
             spawned.values.forEach { it.session?.finish(cause) }
             spawned.clear()
-            subscriptions.values.forEach { (it as? McbotPayloads)?.close("进程已关闭") }
-            subscriptions.values.forEach { (it as? McbotInventoryStream)?.close() }
+            subscriptions.values.forEach { it.close(cause) }
             subscriptions.clear()
             writes.clear()
         }
@@ -860,3 +866,5 @@ internal class McbotClient(process: Process) : AutoCloseable {
         private val ERRORS = setOf("protocol_error", "action_error")
     }
 }
+
+internal data class McbotResources(val connections: Int, val requests: Int, val subscriptions: Int)

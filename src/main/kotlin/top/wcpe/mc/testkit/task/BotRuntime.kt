@@ -13,6 +13,7 @@ import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.WAIT_MESSAGE
 import top.wcpe.mc.testkit.dsl.BackendPlatform
 import top.wcpe.mc.testkit.dsl.BarrierSpec
+import top.wcpe.mc.testkit.dsl.McbotFailurePolicy
 import top.wcpe.mc.testkit.dsl.McbotStep
 import top.wcpe.mc.testkit.dsl.ProxyPlatform
 import top.wcpe.mc.testkit.dsl.ScenarioSpec
@@ -132,6 +133,9 @@ internal sealed interface BotRuntime : Serializable {
             require(roles.distinctBy { it.id }.size == roles.size && roles.distinctBy { it.username.lowercase() }.size == roles.size) {
                 "场景 ${scenario.name} 的 mcbot 展开后标识或用户名重复"
             }
+            require(roles.any { it.spec.failurePolicy == McbotFailurePolicy.FAIL_FAST }) {
+                "场景 ${scenario.name} 必须至少保留一个不可隔离的 mcbot 角色"
+            }
             validateBarriers(scenario, roles)
             val protocol = directProtocols[version]
                 ?: throw GradleException("mcbot 未验证直连版本 $version，支持的版本为 ${directProtocols.keys.joinToString()}")
@@ -214,6 +218,7 @@ internal class NativeRuntime(
     private val offline: Boolean,
 ) : BotRuntime {
     override val requiresNpm = false
+    val sharedProcess = roles.size > 1
     val processKey = if (roles.size == 1) roles.single().id else "$scenarioName-mcbot"
 
     override fun launch(ctx: TaskExecutionContext, scenario: ScenarioSpec, backend: ResolvedBackend) {
@@ -235,7 +240,7 @@ internal class NativeRuntime(
         )
         try {
             val client = McbotClient(handle.process)
-            val process = McbotProcess(handle, client)
+            val process = McbotProcess(handle, client, ctx::info)
             try {
                 process.negotiate(spec.version)
                 val platform = McbotPlatform.current()
@@ -271,10 +276,11 @@ internal class NativeRuntime(
         } catch (failure: Throwable) {
             // 先让玩家离场，服务端仍能记录本轮失败。清理异常不得替换首个角色错误。
             val interrupted = Thread.interrupted() || failure is InterruptedException
-            try {
-                runCatching { process.close() }.onFailure(failure::addSuppressed)
-            } finally {
-                if (interrupted) Thread.currentThread().interrupt()
+            runCatching { process.close() }.onFailure(failure::addSuppressed)
+            // Gradle 会复用当前任务线程。通过异常链保留取消原因，避免后续收尾任务带中断标志取锁。
+            if (interrupted) {
+                Thread.interrupted()
+                throw GradleException("mcbot 场景 $scenarioName 已取消，开始收尾", failure)
             }
             throw failure
         }
@@ -317,6 +323,7 @@ internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> =
 internal class McbotProcess(
     private val handle: BotProcessHandle,
     private val client: McbotClient,
+    private val log: (String) -> Unit,
 ) : AutoCloseable {
     private val closed = AtomicBoolean()
 
@@ -356,6 +363,11 @@ internal class McbotProcess(
                 handle.stop()
             } finally {
                 client.close()
+                val counts = client.resourceCounts()
+                log(
+                    "mcbot 已回收 connections=${counts.connections} requests=${counts.requests} " +
+                        "subscriptions=${counts.subscriptions} alive=${handle.process.isAlive}",
+                )
             }
         }
     }

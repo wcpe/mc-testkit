@@ -18,7 +18,7 @@ val slots = if (profile == "trio") {
 val serverFiles = providers.gradleProperty("serverFiles").orElse("server").get()
 val testPort = providers.gradleProperty("testPort").orNull?.toInt()
 val localBot = providers.gradleProperty("mcbotBin").orNull?.let { file(it) }
-val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.37.0").get()
+val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.38.1").get()
 
 mcTestkit {
     backend(target) {

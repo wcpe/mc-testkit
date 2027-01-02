@@ -28,8 +28,10 @@ class McbotReconnectTest {
         for (mode in listOf("success", "cancel", "rejected", "exhausted", "missing")) {
             McbotPeer().use { p ->
                 p.negotiate()
-                fun caps(text: String) = text.replace("\"events\":[", "\"events\":[\"reconnect\",")
-                val join = p.start { spawn("b", "Demo", "example.invalid:25565", 763, McbotPeer.WAIT, required = setOf("reconnect")) }
+                fun caps(text: String) = text
+                    .replace("\"events\":[", "\"events\":[\"reconnect\",\"telemetry\",")
+                    .replace("\"categories\":[", "\"categories\":[\"state\",")
+                val join = p.start { spawn("b", "Demo", "example.invalid:25565", 763, McbotPeer.WAIT, required = setOf("reconnect", "state")) }
                 p.capabilities(caps(McbotPeer.CAPABILITIES), required = emptyList())
                 val key = p.request("spawn")["request_id"]
                 p.send("""{"event":"connected","id":"b","generation":1,"request_id":"$key","game_protocol":763}""")
@@ -75,6 +77,12 @@ class McbotReconnectTest {
                         assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
                     } else {
                         p.connection(2, body = caps(McbotPeer.CONNECTION), required = emptyList())
+                        val snapshot = p.request("state")
+                        val state = """{"status":"ready","ready":true,"spawn_round":1,"position":{"x":1,"y":70,"z":2}}"""
+                        val keyField = """"request_id":"${snapshot["request_id"]}""""
+                        p.send("""{"event":"state","id":"b","generation":1,$keyField,"state":$state}""")
+                        assertFailsWith<IllegalStateException> { p.client.session("b") }
+                        p.send("""{"event":"state","id":"b","generation":2,$keyField,"state":$state}""")
                         result.get(3, TimeUnit.SECONDS)
                     }
                 }

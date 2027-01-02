@@ -15,6 +15,8 @@ internal class McbotInbox {
 
     fun poll(): McbotMessage? = messages.poll()
 
+    internal fun clear() = messages.clear()
+
     internal fun offer(cursor: Long, message: Map<*, *>) {
         val kind = message["kind"] as? String ?: error("mcbot 订阅消息缺少来源")
         val text = (message["text"] as? String)?.takeIf { message["text_omitted"] != true && it.toByteArray().size <= 64 * 1024 }
@@ -51,6 +53,10 @@ internal class McbotMessages(
         lastCursor = cursor
         delivered++
         inbox?.offer(cursor, message)
+    }
+
+    override fun close(cause: IllegalStateException) {
+        inbox?.clear()
     }
 
     fun recordDrops(event: McbotFrame) {

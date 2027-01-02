@@ -1,6 +1,6 @@
 # 重连前后的插件消息取证
 
-这个独立消费工程使用 mc-testkit 0.33.0、harness-core 0.5.1 和 BungeeCord。Kotlin 通过普通 IPC 控制 mcbot v0.37.0，Mineflayer 作为对照。两个驱动使用同一个独立后端观察插件。无需把 `network-forensics` 加入通用业务桩的场景枚举，也不需要部署生产探针或数据库。
+这个独立消费工程使用 mc-testkit 0.33.0、harness-core 0.5.1 和 BungeeCord。Kotlin 通过普通 IPC 控制 mcbot v0.38.1，Mineflayer 作为对照。两个驱动使用同一个独立后端观察插件。无需把 `network-forensics` 加入通用业务桩的场景枚举，也不需要部署生产探针或数据库。
 
 ## 运行
 

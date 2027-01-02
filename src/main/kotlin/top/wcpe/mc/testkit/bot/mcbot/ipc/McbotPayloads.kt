@@ -68,8 +68,19 @@ internal class McbotPayloads(
         queue.offer(terminal)
     }
 
+    fun awaitTarget(timeoutMs: Long, prefix: ByteArray): Int {
+        val data = next(timeoutMs) { bytes ->
+            bytes.size == prefix.size + Int.SIZE_BYTES && prefix.indices.all { prefix[it] == bytes[it] }
+        }.data
+        return java.nio.ByteBuffer.wrap(data, prefix.size, Int.SIZE_BYTES).int
+    }
+
     fun await(timeoutMs: Long, channel: String, expected: ByteArray? = null): McbotPayload {
         require(channel == this.channel) { "插件消息等待频道与订阅不符" }
+        return next(timeoutMs) { expected == null || Arrays.equals(it, expected) }
+    }
+
+    private fun next(timeoutMs: Long, matches: (ByteArray) -> Boolean): McbotPayload {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         while (true) {
             failure?.let { throw it }
@@ -78,7 +89,7 @@ internal class McbotPayloads(
             val value = queue.poll(remaining, TimeUnit.NANOSECONDS)
                 ?: throw java.util.concurrent.TimeoutException("mcbot 插件消息等待超时")
             failure?.let { throw it }
-            if (expected == null || Arrays.equals(value.data, expected)) return value
+            if (matches(value.data)) return value
         }
     }
 

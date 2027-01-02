@@ -27,6 +27,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
     ) {
         val done = CompletableFuture<McbotFrame>()
         var round = 1L
+        var transitionTrigger = false
+        var restoring = false
         var generation: Long? = null
         var connectionCheck: String? = null
         var accepted = false
@@ -95,6 +97,15 @@ internal class McbotClient(process: Process) : AutoCloseable {
         McbotResources(spawned.size, pending.size, subscriptions.size)
     }
 
+    /** 边界采样只统计当前角色，不能将其他玩家仍在等待的请求视为泄漏。 */
+    fun resourceCounts(id: String): McbotResources = synchronized(lock) {
+        McbotResources(
+            if (id in spawned) 1 else 0,
+            pending.values.count { it.id == id },
+            subscriptions.values.count { it.id == id },
+        )
+    }
+
     fun ping(timeoutMs: Long) {
         request(Deadline(timeoutMs), "ping", emptyMap())
     }
@@ -143,7 +154,9 @@ internal class McbotClient(process: Process) : AutoCloseable {
 
     /** 仅在收到与连接代次匹配的首次出生事件后交付角色。 */
     fun session(id: String): McbotSession = synchronized(lock) {
-        spawned[id]?.session?.takeUnless { it.disconnecting } ?: error("mcbot 角色尚未出生或已断开")
+        val active = spawned[id] ?: throw (failure ?: McbotRoleFailure.disconnected())
+        check(!active.restoring) { "mcbot 新世界尚未就绪" }
+        active.session?.takeUnless { it.disconnecting } ?: error("mcbot 角色尚未出生或已断开")
     }
 
     fun switchServer(
@@ -153,26 +166,49 @@ internal class McbotClient(process: Process) : AutoCloseable {
         timeoutMs: Long,
         recover: ((Long) -> McbotSession)? = null,
     ): McbotSession {
+        require(command.isNotBlank()) { "mcbot 切服命令不能为空" }
+        return changeWorld(owner, command, ready, timeoutMs, recover)
+    }
+
+    fun respawn(owner: McbotSession, ready: String, timeoutMs: Long): McbotSession =
+        changeWorld(owner, null, ready, timeoutMs, null)
+
+    // 先登记目标边界，再发唯一一次触发动作。新世界必须重新预检，且只能消费本轮的业务就绪。
+    private fun changeWorld(
+        owner: McbotSession,
+        command: String?,
+        ready: String,
+        timeoutMs: Long,
+        recover: ((Long) -> McbotSession)?,
+    ): McbotSession {
         val deadline = Deadline(timeoutMs)
-        val pending = owner.expectTransfer(allowDisconnect = recover != null)
+        val pending = owner.expectTransfer(allowDisconnect = recover != null, respawn = command == null)
         try {
-            this.command(owner.id, command, deadline.remainingMs(), owner = owner)
-            val round = deadline.await("切服", pending)
+            if (command == null) {
+                request(deadline, "respawn", emptyMap(), owner.id, owner = owner, transitionTrigger = true)
+            } else {
+                request(deadline, "command", mapOf("text" to command), owner.id, owner = owner, transitionTrigger = true)
+            }
+            val round = deadline.await(if (command == null) "重生" else "切服", pending)
             val current = if (round == null) {
                 // 代理断开连接时最多新建一次相同身份，不能重新执行触发命令或先前动作。
                 checkNotNull(recover)(deadline.remainingMs()).also {
                     check(it.id == owner.id && it.generation > owner.generation) { "接管没有产生同角色的新连接" }
                 }
             } else {
-                val active = synchronized(lock) {
-                    checkNotNull(spawned[owner.id]?.takeIf { it.session === owner && it.round == round }) { "目标世界已失效" }
+                val (active, next) = synchronized(lock) {
+                    val active = checkNotNull(spawned[owner.id]?.takeIf { it.generation == owner.generation && it.round == round }) {
+                        "目标世界已失效"
+                    }
+                    active to checkNotNull(active.session)
                 }
                 val actions = active.required.filterNot { it in telemetryRequirements }
                 val fields = mapOf("required_actions" to actions)
-                request(deadline, "capabilities", fields, owner.id, active.protocol, required = active.required, owner = owner)
-                owner
+                request(deadline, "capabilities", fields, owner.id, active.protocol, required = active.required, owner = next)
+                next
             }
             val arrival = round ?: 1L
+            awaitWorldState(current, deadline)
             val stream = subscribeMessages(current.id, deadline.remainingMs(), owner = current)
             try {
                 check(stream.round == arrival) { "切服后出生轮次已改变" }
@@ -181,7 +217,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             } finally {
                 if (!Thread.currentThread().isInterrupted) unsubscribe(stream, deadline.remainingMs())
             }
-            return current
+            return publishWorld(current, arrival)
         } finally {
             owner.cancelTransfer(pending)
         }
@@ -192,8 +228,9 @@ internal class McbotClient(process: Process) : AutoCloseable {
             checkNotNull(spawned[owner.id]?.takeIf { it.session === owner && !owner.disconnecting }) { "重连的原连接已失效" }
         }
         check("reconnect" in active.required) { "场景未预检重连能力" }
+        val deadline = Deadline(timeoutMs)
         val reply = request(
-            Deadline(timeoutMs),
+            deadline,
             "disconnect",
             mapOf("generation" to owner.generation, "reconnect" to mapOf("delay_ms" to delayMs, "max_attempts" to attempts)),
             owner.id,
@@ -201,7 +238,17 @@ internal class McbotClient(process: Process) : AutoCloseable {
             required = active.required,
             owner = owner,
         )
-        return checkNotNull(reply.session) { "重连未产生新会话" }
+        val current = checkNotNull(reply.session) { "重连未产生新会话" }
+        awaitWorldState(current, deadline)
+        return publishWorld(current, 1L)
+    }
+
+    /** 只允许完成本轮核验的调用方开放动作，不能放行核验期间再次切换的会话。 */
+    private fun publishWorld(current: McbotSession, round: Long): McbotSession = synchronized(lock) {
+        val active = checkNotNull(spawned[current.id]) { "新连接已结束" }
+        check(active.session === current && active.round == round && !current.ended.isDone) { "目标世界已失效" }
+        active.restoring = false
+        current
     }
 
     private fun disconnect(session: McbotSession) {
@@ -301,7 +348,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         )
     }
 
-    /** 增量只负责唤醒，基线和最终断言均取自连接自己的窗口 0。 */
+    /** 增量只负责唤醒，每次重查先核对玩家窗口 0，再按需读取当前活动容器。 */
     fun inventory(owner: McbotSession, expected: McbotInventory, wait: Boolean, timeoutMs: Long): InventorySnapshot {
         val deadline = Deadline(timeoutMs)
         val stream = McbotInventoryStream(owner.id, owner.generation, owner.lifecycle.round, nextKey())
@@ -309,20 +356,38 @@ internal class McbotClient(process: Process) : AutoCloseable {
         request(deadline, "subscribe", fields, owner.id, stream = stream, owner = owner)
         try {
             while (deadline.remaining() > 0) {
-                val result = request(
+                val frame = request(
                     deadline,
                     "inventory",
                     mapOf("generation" to owner.generation),
                     owner.id,
                     stream = stream,
                     owner = owner,
-                ).frame.inventorySnapshot()
-                if (stream.current(result) && result.matches(expected)) {
+                ).frame
+                val result = if (expected.container) {
+                    val number = (frame["inventory"] as? Map<*, *>)?.get("active_window_id") as? Long
+                    frame.inventorySnapshot()
+                    if (number == null || number !in 1L..Int.MAX_VALUE.toLong()) {
+                        null
+                    } else {
+                        request(
+                            deadline,
+                            "inventory",
+                            mapOf("generation" to owner.generation, "window_id" to number),
+                            owner.id,
+                            stream = stream,
+                            owner = owner,
+                        ).frame.inventorySnapshot(number)
+                    }
+                } else {
+                    frame.inventorySnapshot()
+                }
+                if (result != null && stream.current(result) && result.matches(expected)) {
                     unsubscribe(stream, deadline.remainingMs())
                     check(!owner.ended.isDone && owner.lifecycle.round == stream.round) { "背包所属连接或出生轮次已失效" }
                     return result
                 }
-                check(wait) { "mcbot 背包快照未满足条件，修订号 ${result.revision}" }
+                check(wait) { "mcbot 背包快照未满足条件，修订号 ${result?.revision}" }
                 if (!stream.awaitChange(deadline.remaining())) break
             }
             throw TimeoutException("mcbot 等待背包变化超时")
@@ -362,6 +427,16 @@ internal class McbotClient(process: Process) : AutoCloseable {
         return match.matchedCursor(event.frame, stream.round, afterCursor)
     }
 
+    private fun awaitWorldState(owner: McbotSession, deadline: Deadline) {
+        val round = owner.lifecycle.round
+        while (deadline.remaining() > 0) {
+            val frame = request(deadline, "state", mapOf("generation" to owner.generation), owner.id, owner = owner).frame
+            if (frame.readyPosition(round) != null) return
+            Thread.sleep(minOf(50L, deadline.remainingMs()))
+        }
+        throw TimeoutException("mcbot 新世界位置快照未就绪")
+    }
+
     /** 轮询服务端权威状态快照，避免只依赖可能早于订阅到达的增量校正事件。 */
     fun waitStateAt(
         id: String,
@@ -374,21 +449,19 @@ internal class McbotClient(process: Process) : AutoCloseable {
     ) {
         require(listOf(x, y, z, radius).all(Double::isFinite) && radius >= 0.0) { "mcbot 状态目标无效" }
         val deadline = Deadline(timeoutMs)
+        val bound = owner ?: session(id)
+        val round = bound.lifecycle.round
         while (true) {
             val frame = request(
                 deadline,
                 "state",
                 mapOf("generation" to generation(id)),
                 id,
-                owner = owner,
+                owner = bound,
             ).frame
-            val snapshot = frame["state"] as? Map<*, *> ?: error("mcbot 状态快照缺少 state")
-            val position = snapshot["position"] as? Map<*, *>
-            val ready = snapshot["status"] == "ready" && snapshot["ready"] == true
-            val px = position?.positionNumber("x")
-            val py = position?.positionNumber("y")
-            val pz = position?.positionNumber("z")
-            if (ready && px != null && py != null && pz != null) {
+            val position = frame.readyPosition(round)
+            if (position != null) {
+                val (px, py, pz) = position
                 val dx = px - x
                 val dy = py - y
                 val dz = pz - z
@@ -396,6 +469,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
             }
             Thread.sleep(minOf(100L, deadline.remainingMs()))
         }
+    }
+
+    /** 只允许用产生目标的同一条有效订阅执行，旧订阅即使编号复用也不能发送动作。 */
+    fun interactEntity(owner: McbotSession, stream: McbotPayloads, entityId: Int, timeoutMs: Long) {
+        require(entityId >= 0) { "实体编号无效" }
+        request(Deadline(timeoutMs), "interact_entity", mapOf("entity" to entityId), owner.id, stream = stream, owner = owner)
     }
 
     fun switchItem(id: String, slot: Int, timeoutMs: Long, stream: McbotMessages? = null, owner: McbotSession? = null) {
@@ -465,6 +544,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
         stream: McbotStream? = null,
         required: Set<String> = emptySet(),
         owner: McbotSession? = null,
+        transitionTrigger: Boolean = false,
     ): Reply {
         val request = Request(nextKey(), cmd, id, protocol, stream, required)
         val frame = buildMap {
@@ -490,6 +570,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 check(negotiated) { "mcbot 尚未完成协商" }
             }
             check(id == null || spawned[id]?.session?.disconnecting != true) { "mcbot 角色正在断开" }
+            if (spawned[id]?.restoring == true) {
+                // 业务动作在当前世界快照和就绪核验结束前均不得入队。
+                check(cmd in RESTORE_COMMANDS && (cmd != "subscribe" || stream is McbotMessages)) {
+                    "mcbot 世界恢复期间禁止发送动作"
+                }
+            }
             if (cmd == "capabilities" && owner != null) request.generation = owner.generation
             if (cmd == "spawn") {
                 val username = fields["username"] as String
@@ -521,6 +607,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             }
             if (stream != null) {
                 val active = spawned[id]
+                check(id == stream.id) { "订阅不属于当前角色" }
                 check(active?.generation == stream.generation && (cmd == "unsubscribe" || active.round == stream.round)) {
                     "mcbot 消息连接代次或出生轮次已失效"
                 }
@@ -537,9 +624,12 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 }
                 request.generation = stream.generation
             }
+            request.transitionTrigger = transitionTrigger
+            if (request.generation != null) request.round = checkNotNull(spawned[id]).round
             if (deadline.remaining() <= 0) throw TimeoutException("mcbot $cmd 超时")
             if (Thread.currentThread().isInterrupted) throw InterruptedException("mcbot $cmd 已中断")
             check(writes.offer(Write(bytes, request))) { "mcbot 写入队列已满" }
+            if (transitionTrigger) checkNotNull(spawned[id]).restoring = true
             if (cmd == "disconnect") {
                 val former = checkNotNull(owner)
                 request.reconnect = ReconnectAttempt(former)
@@ -615,12 +705,11 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 event["game_protocol"] == active.protocol
             ) {
                 active.round = round
-                active.session?.respawn(round, event["reason"] as? String)
-                subscriptions.values.filter { it.id == id }.forEach { it.close(IllegalStateException("出生轮次已变化")) }
-                // 重生不能重启步骤，也不能让旧轮次的等待跨轮完成。
-                pending.values.filter { it.id == id && it.stream != null && it.cmd != "unsubscribe" }.forEach {
-                    finish(it, IllegalStateException("mcbot 出生轮次已变化"))
-                    abandon(it)
+                active.session?.let { previous ->
+                    active.session = McbotSession(previous.id, previous.generation, active.key, ::disconnect).apply { respawn(round) }
+                    previous.respawn(round, event["reason"] as? String)
+                    previous.retire()
+                    invalidateWorld(previous, round)
                 }
             }
             return true
@@ -683,6 +772,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
         }
         if (id != null && id != request.id) return true
         if ("generation" in event && request.generation != null && request.generation != generation) return true
+        // 有些协议回执不携带轮次，只能结合请求号和本地所有者检查；若携带则必须一致。
+        if (type in ROUND_REPLIES && "spawn_round" in event && event["spawn_round"] != request.round) return true
         when {
             type == "action_error" && request.cmd in ipcActions && id == request.id &&
                 generation != null && generation == request.generation -> finish(request, event.actionFailure(request.cmd))
@@ -727,6 +818,35 @@ internal class McbotClient(process: Process) : AutoCloseable {
         true
     }
 
+    // 读线程只做非阻塞失效处理。切换命令本身、连接控制和已在途的退订仍有各自的终态。
+    private fun invalidateWorld(previous: McbotSession, round: Long) {
+        val expired = pending.values.filter {
+            it.id == previous.id && it.generation == previous.generation && it.round < round &&
+                !it.transitionTrigger && it.cmd != "unsubscribe" && it.cmd != "disconnect"
+        }
+        for (old in expired) {
+            finish(old, IllegalStateException("mcbot 出生轮次已变化"))
+            abandon(old)
+        }
+        val retired = subscriptions.values.filter {
+            it.id == previous.id && it.generation == previous.generation && it.round < round
+        }
+        for (stream in retired) {
+            stream.close(IllegalStateException("mcbot 出生轮次已变化"))
+            if (pending.values.any { it.cmd == "unsubscribe" && it.stream === stream }) continue
+            subscriptions.remove(stream.subscription)
+            val fields = mapOf(
+                "cmd" to "unsubscribe",
+                "id" to stream.id,
+                "generation" to stream.generation,
+                "request_id" to nextKey(),
+                "subscription_id" to stream.subscription,
+                "ipc_version" to IPC_VERSION,
+            )
+            check(writes.offer(Write(encodeCommand(fields), null))) { "mcbot 退订队列已满" }
+        }
+    }
+
     // 读线程只入队。保留原出生请求及其时限，断线仍按原请求号关联，超时或中断走原断开路径。
     private fun checkConnection(request: Request) {
         val key = nextKey()
@@ -749,6 +869,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
                 val id = checkNotNull(request.id)
                 val session = McbotSession(id, checkNotNull(request.generation), request.key, ::disconnect)
                 if (request.round > 1) session.respawn(request.round)
+                request.restoring = request.reconnect != null
                 request.session = session
                 spawned[id] = request
             }
@@ -770,7 +891,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
             request.cmd == "unsubscribe" && event["event"] == "unsubscribed" -> {
                 if (stream is McbotMessages) stream.recordDrops(event)
                 subscriptions.remove(stream.subscription)
-                stream.close(IllegalStateException("订阅已取消"))
+                // 正常退订允许调用方读完已收到的消息，失效与断连才清空收件箱。
+                if (stream !is McbotMessages) stream.close(IllegalStateException("订阅已取消"))
             }
             else -> return
         }
@@ -788,7 +910,7 @@ internal class McbotClient(process: Process) : AutoCloseable {
             status == "timeout" -> BotEvent.Action.Status.TIMEOUT
             else -> return finish(request, IllegalStateException("mcbot 动作终态无效或缺少受理回执"))
         }
-        spawned[request.id]?.session?.action(request.key, request.cmd, outcome)
+        spawned[request.id]?.takeIf { it.round == request.round }?.session?.action(request.key, request.cmd, outcome)
         when (outcome) {
             BotEvent.Action.Status.ACCEPTED -> request.accepted = true
             BotEvent.Action.Status.COMPLETED -> finish(request, reply = event)
@@ -861,6 +983,8 @@ internal class McbotClient(process: Process) : AutoCloseable {
     companion object {
         const val MAX_PENDING = 32
         private const val MAX_ACTION_MS = 86_400_000L
+        private val ROUND_REPLIES = setOf("inventory", "action", "action_error")
+        private val RESTORE_COMMANDS = setOf("state", "capabilities", "subscribe", "unsubscribe", WAIT_MESSAGE)
         private val STREAM_WITH_GENERATION = setOf("subscribe", "unsubscribe", WAIT_MESSAGE)
         private val STREAM_REPLIES = setOf("subscribed", "unsubscribed", "capabilities")
         private val ERRORS = setOf("protocol_error", "action_error")
@@ -868,3 +992,16 @@ internal class McbotClient(process: Process) : AutoCloseable {
 }
 
 internal data class McbotResources(val connections: Int, val requests: Int, val subscriptions: Int)
+
+/** 同一连接可以多次切换世界。即便坐标完全相同，也只接纳当前出生轮次的权威读数。 */
+internal fun McbotFrame.readyPosition(round: Long): Triple<Double, Double, Double>? {
+    val state = this["state"] as? Map<*, *> ?: error("mcbot 状态快照缺少 state")
+    if (state["status"] != "ready" || state["ready"] != true || state["spawn_round"] != round) return null
+    if ("spawn_round" in this && this["spawn_round"] != round) return null
+    val point = state["position"] as? Map<*, *> ?: return null
+    return Triple(
+        point.positionNumber("x") ?: return null,
+        point.positionNumber("y") ?: return null,
+        point.positionNumber("z") ?: return null,
+    )
+}

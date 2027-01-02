@@ -67,6 +67,7 @@ internal class InventoryStack(private val status: String, val count: Long, val i
 }
 
 internal class InventorySnapshot(
+    val window: Long,
     val revision: Long,
     val complete: Boolean,
     val selected: Long?,
@@ -96,22 +97,25 @@ private fun stack(raw: Any?): InventoryStack {
     return InventoryStack(status, count, id)
 }
 
-internal fun McbotFrame.inventorySnapshot(): InventorySnapshot {
+internal fun McbotFrame.inventorySnapshot(window: Long = 0): InventorySnapshot {
     val data = this["inventory"] as? Map<*, *> ?: error("背包快照缺失")
-    check(data["kind"] == "snapshot" && data["window_id"] == 0L) { "背包快照窗口不符" }
+    check(data["kind"] == "snapshot" && data["window_id"] == window) { "背包快照窗口不符" }
+    if (window != 0L) check(data["active_window_id"] == window) { "活动窗口已经变化" }
     val revision = data["revision"] as? Long ?: error("背包缺少修订号")
     val selected = data["selected_slot"] as? Long
     check(revision >= 0 && (selected == null || selected in 0L..8L)) { "背包修订号或快捷栏无效" }
     val slots = mutableMapOf<Int, InventoryStack>()
     val entries = (data["slots"] as? List<*>).orEmpty()
-    check(entries.size <= 46) { "玩家背包槽位过多" }
+    val capacity = if (window == 0L) 46 else 1024
+    check(entries.size <= capacity) { "窗口槽位过多" }
     for (entry in entries) {
         val value = entry as? Map<*, *> ?: error("背包槽位格式无效")
         val index = value["slot"] as? Long ?: error("背包槽号缺失")
-        check(index in 0L..45L && index.toInt() !in slots) { "背包槽号重复或越界" }
+        check(index >= 0 && index < capacity && index.toInt() !in slots) { "背包槽号重复或越界" }
         slots[index.toInt()] = stack(value["item"])
     }
     return InventorySnapshot(
+        window,
         revision,
         data["complete"] as? Boolean ?: error("背包缺少同步标识"),
         selected,

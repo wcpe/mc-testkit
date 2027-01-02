@@ -8,7 +8,7 @@ internal val telemetryRequirements = listOf("inventory", "reconnect", "telemetry
 
 internal const val WAIT_MESSAGE = "wait_message"
 internal val messageActions = requiredActions + playerActions + WAIT_MESSAGE
-internal val ipcActions = messageActions + payloadActions + telemetryRequirements
+internal val ipcActions = messageActions + payloadActions + telemetryRequirements + listOf("respawn", "interact_entity")
 private val lifecycleEvents = listOf("login", "connected", "spawned", "respawned", "disconnected")
 private val messageEvents = listOf("message", "subscribed", "unsubscribed")
 

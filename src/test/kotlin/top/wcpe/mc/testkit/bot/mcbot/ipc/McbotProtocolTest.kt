@@ -25,7 +25,7 @@ class McbotProtocolTest {
     fun checksDirectProtocolAtBothStages() {
         val required = linkedSetOf("wait_message", "switch_item", "command")
         for (protocol in listOf(764, 765, 766, 770, 772)) {
-            McbotPeer("v0.37.0").use { peer ->
+            McbotPeer("v0.38.1").use { peer ->
                 peer.negotiate()
                 val join = peer.start { spawn("b", "Demo", "example.invalid:25565", protocol, WAIT, required = required) }
                 fun caps(body: String) = body.replace("763", protocol.toString())

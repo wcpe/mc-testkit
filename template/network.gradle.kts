@@ -11,7 +11,7 @@ val runtime = providers.gradleProperty("runtime").orElse("mcbot").get()
 val basePort = providers.gradleProperty("testPort").orElse("25680").get().toInt()
 val serverFiles = providers.gradleProperty("serverFiles").orElse("server").get()
 val localBot = providers.gradleProperty("mcbotBin").orNull?.let { file(it) }
-val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.37.0").get()
+val botVersion = providers.gradleProperty("mcbotVersion").orElse("v0.38.1").get()
 require(target in setOf("folia", "paper") && runtime in setOf("mineflayer", "mcbot"))
 require(basePort in 1..65533)
 

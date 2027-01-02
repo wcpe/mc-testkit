@@ -19,11 +19,15 @@ class McbotTakeoverTest {
     fun reconnectsOnceWithoutReplayingTrigger() = McbotPeer().use { peer ->
         peer.negotiate()
         peer.spawn(messages = true)
+        fun caps(body: String) = body
+            .replace("\"events\":[", "\"events\":[\"telemetry\",")
+            .replace("\"categories\":[", "\"categories\":[\"state\",")
+        val requirements = McbotPeer.actions(true).toSet() + "state"
         val attempts = AtomicInteger()
         val call = peer.start {
             val current = switchServer(session("b"), "kitfailover", "KIT_READY:game", WAIT) { timeout ->
                 attempts.incrementAndGet()
-                spawn("b", "DemoBot", "example.com:25565", 763, timeout, messages = true)
+                spawn("b", "DemoBot", "example.com:25565", 763, timeout, required = requirements)
             }
             assertEquals(2L, current.generation)
         }
@@ -32,14 +36,17 @@ class McbotTakeoverTest {
         peer.action(key, "command", "completed")
         peer.send("""{"event":"disconnected","id":"b","generation":1}""")
         // 接管回调已发起创建请求，对端只响应这一份，不能用 spawn 辅助方法再创建一次。
-        peer.capabilities(messages = true)
+        peer.capabilities(body = caps(McbotPeer.CAPABILITIES), messages = true)
         val retry = peer.request("spawn")
         assertEquals("b", retry["id"])
         assertEquals("DemoBot", retry["username"])
         val identity = """"id":"b","generation":2,"game_protocol":763"""
         peer.send("""{"event":"connected",$identity,"request_id":"${retry["request_id"]}"}""")
         peer.send("""{"event":"spawned",$identity,"spawn_round":1}""")
-        peer.connection(generation = 2, required = McbotPeer.actions(true))
+        peer.connection(generation = 2, required = McbotPeer.actions(true), body = caps(McbotPeer.CONNECTION))
+        val snapshot = peer.request("state")
+        val state = """{"status":"ready","ready":true,"spawn_round":1,"position":{"x":1,"y":70,"z":2}}"""
+        peer.send("""{"event":"state",$identity,"request_id":"${snapshot["request_id"]}","state":$state}""")
         fun subscription(cmd: String) {
             val frame = peer.request(cmd)
             assertEquals(2L, frame["generation"])

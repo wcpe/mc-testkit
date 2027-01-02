@@ -101,7 +101,7 @@ class NativeBotRuntimeTest {
     @DisplayName("默认使用正式版，出生时限只能声明一次，拒绝超长匹配串或无界等待")
     fun validatesMessageSteps() {
         val bot = McbotSpec()
-        assertEquals("v0.37.0", bot.version)
+        assertEquals("v0.38.1", bot.version)
         assertFailsWith<IllegalArgumentException> { bot.waitSpawn(0L) }
         bot.waitSpawn()
         assertFailsWith<IllegalArgumentException> { bot.waitSpawn() }

@@ -141,7 +141,11 @@ internal class McbotRoles(
         var startIndex = 0
         for (index in 0..actions.size) {
             val boundary = actions.getOrNull(index)
-            if (boundary != null && boundary !is McbotStep.Reconnect && boundary !is McbotStep.Transfer) continue
+            if (boundary != null && boundary !is McbotStep.Reconnect &&
+                boundary !is McbotStep.Transfer && boundary !is McbotStep.Respawn
+            ) {
+                continue
+            }
             if (index > startIndex) {
                 val segment = actions.subList(startIndex, index)
                 val steps = channels.values + segment
@@ -157,6 +161,11 @@ internal class McbotRoles(
                     }
                 }
             }
+            if (boundary is McbotStep.Respawn) {
+                session = client.respawn(session, boundary.ready, minOf(remaining(), boundary.timeoutMs))
+                observedEnd = watch(session)
+                info("mcbot 角色 ${role.id} 已重生，代次 ${session.generation}，轮次 ${session.lifecycle.round}")
+            }
             if (boundary is McbotStep.Transfer) {
                 val before = session
                 val started = System.nanoTime()
@@ -167,14 +176,14 @@ internal class McbotRoles(
                     { timeout -> recoverAfterExit(exit, role, required, timeout) }
                 }
                 session = client.switchServer(before, boundary.command, boundary.ready, budgetMs, recover)
-                if (exit != null && before === session) {
+                if (exit != null && before.generation == session.generation) {
                     // 代理可能保持上游连接，仍须核对故障退出后才能向目标服下发动作。
                     val left = budgetMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
                     if (left <= 0) throw TimeoutException("确认默认服退出超时")
                     exit.awaitExit(minOf(remaining(), left))
                 }
-                if (before !== session) {
-                    observedEnd = watch(session)
+                observedEnd = watch(session)
+                if (before.generation != session.generation) {
                     barriers.rebind(role.id, before.generation, session.generation)
                     info("mcbot 角色 ${role.id} 经代理重连，代次 ${before.generation} → ${session.generation}")
                 }
@@ -187,6 +196,13 @@ internal class McbotRoles(
                 observedEnd = watch(session)
                 barriers.rebind(role.id, previous, session.generation)
                 info("mcbot 角色 ${role.id} 已重连，连接代次 $previous → ${session.generation}")
+            }
+            if (boundary != null) {
+                val counts = client.resourceCounts(session.id)
+                info(
+                    "mcbot 角色 ${session.id} 恢复完成 generation=${session.generation} round=${session.lifecycle.round} " +
+                        "requests=${counts.requests} subscriptions=${counts.subscriptions}",
+                )
             }
             startIndex = index + 1
         }

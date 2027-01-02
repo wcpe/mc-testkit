@@ -5,6 +5,7 @@ import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotClient
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotMatch
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotPayloads
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotSession
+import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotTelemetryEvent
 import top.wcpe.mc.testkit.contract.McTestkitControlProtocol
 import top.wcpe.mc.testkit.dsl.McbotStep
 import top.wcpe.mc.testkit.dsl.stepLocation
@@ -66,6 +67,9 @@ internal class McbotSteps(
             registeredChannels.add(channel)
             return listener
         }
+        fun blockStream(limit: Long) = telemetryStreams.getOrPut("block_change") {
+            client.subscribeTelemetry(id, "block_change", timeout(limit), session)
+        }
         var cursor = 0L
         var failure: Throwable? = null
         try {
@@ -81,12 +85,40 @@ internal class McbotSteps(
                     }
                     val started = System.nanoTime()
                     fun budget(): Long = timeout(limit - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
+                    // 方块遥测无历史回看。把相邻触发动作与等待配对，先订阅再发命令。
+                    if (actions.getOrNull(index + 1) is McbotStep.BlockChange && step is McbotStep.Command) {
+                        blockStream(budget())
+                    }
                     when (step) {
+                        is McbotStep.EntityTarget -> {
+                            val targets = payloadStreams[step.channel] ?: error("实体目标频道尚未注册")
+                            val entityId = targets.awaitTarget(budget(), step.prefix)
+                            client.interactEntity(session, targets, entityId, budget())
+                        }
+                        is McbotStep.BlockChange -> {
+                            val changes = blockStream(budget())
+                            while (true) {
+                                val event = changes.await(budget()) as McbotTelemetryEvent.BlockChange
+                                if (event.x == step.x.toLong() && event.y == step.y.toLong() && event.z == step.z.toLong() &&
+                                    event.stateId == step.stateId.toLong()
+                                ) {
+                                    break
+                                }
+                            }
+                            client.unsubscribe(changes, budget())
+                            telemetryStreams.remove("block_change")
+                        }
+                        is McbotStep.Respawn -> error("重生步骤应由角色控制器更新世界")
                         is McbotStep.Transfer -> error("切服步骤应由角色控制器切换世界")
                         is McbotStep.Reconnect -> error("离场步骤应由角色控制器切换会话")
-                        is McbotStep.Inventory -> client.inventory(session, step.expected, step.wait, budget())
+                        is McbotStep.Inventory -> {
+                            val snapshot = client.inventory(session, step.expected, step.wait, budget())
+                            if (step.expected.container) {
+                                info("mcbot 角色 $id 窗口已同步 window=${snapshot.window} generation=${session.generation} round=${session.lifecycle.round}")
+                            }
+                        }
                         is McbotStep.SwitchItem -> client.switchItem(id, step.slot, timeout(limit), stream, session)
-                        is McbotStep.Command -> client.command(id, step.text, timeout(limit), stream, session)
+                        is McbotStep.Command -> client.command(id, step.text, budget(), stream, session)
                         is McbotStep.Chat -> client.chat(id, step.text, timeout(limit), stream, session)
                         is McbotStep.MoveTo -> client.moveTo(id, step.x, step.y, step.z, step.radius, timeout(limit), stream, session)
                         is McbotStep.Look -> client.look(id, step.yaw, step.pitch, timeout(limit), stream, session)

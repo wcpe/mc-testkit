@@ -48,7 +48,7 @@ sh harness/gradlew e2eMultiBotWithBot
 
 ```kotlin
 mcbot {
-    version = "v0.37.0"
+    version = "v0.38.1"
     waitSpawn()
     waitReady()
     chat("mc-testkit example bot says hello")
@@ -65,7 +65,7 @@ mcbot {
 ./gradlew -p template --include-build "$PWD" -Pnetwork=true -Ptarget=paper -Pruntime=mineflayer e2eCrossServerCluster
 ~~~
 
-- 默认 mcbot v0.37.0。受控离场设置 30.5 秒延迟，服务端用单调时钟检查实际离场至少 30 秒，并验证同一身份重进与新连接的业务消息。旧脚本路径仍由 Mineflayer 内核控制离场。重连示例的结果只提供 `sameIdentity=true`，身份比对在服务端进行，读取旧版 `uuid` 字段的脚本需改用该标志。
+- 默认 mcbot v0.38.1。受控离场设置 30.5 秒延迟，服务端用单调时钟检查实际离场至少 30 秒，并验证同一身份重进与新连接的业务消息。旧脚本路径仍由 Mineflayer 内核控制离场。重连示例的结果只提供 `sameIdentity=true`，身份比对在服务端进行，读取旧版 `uuid` 字段的脚本需改用该标志。
 - 跨服示例需要本机 BungeeCord，已在 build 2104 验收。可用 MC_TESTKIT_E2E_BUNGEECORD_JAR 指向可信的本地程序，设置 MC_TESTKIT_JAVA_HOME_17。测试使用三个连续端口，可用 -PtestPort 设置首个端口。代理只监听回环地址。依次访问 hub、game、hub、game、hub，每次切换到对应快捷栏并由服务端命令读取。通过后端发送标准 Connect 消息，不依赖代理命令模块。
 - 结果目录 build/mc-testkit/results/cluster-cross-server 包含 hub.properties 和 game.properties。前者应有第 1、3、5 次访问，后者有第 2、4 次。两个文件都要通过。结果保留原有的 `backendName` 字段，`backend` 与它一致。目标服缺失、错误身份、错槽、重复访问或提前离场均不能判成功。其他使用单一结果文件的集群无需改动。
 
@@ -111,14 +111,14 @@ console 命令场景使用 `execCommand` 或按顺序使用 `execCommands`。命
 ## 固定版本、安装与离线复跑
 
 - [插件版本](build.gradle.kts)固定为 `0.30.0`，[桩依赖](harness/build.gradle.kts)固定为 `top.wcpe.mc:harness-core:0.5.1`。模板自带 [插件仓库配置](settings.gradle.kts)。0.5.1 已包含 Folia 控制台分派兼容修复。
-- 默认 `-PmcbotVersion=v0.37.0`，内含 mcproto v0.16.0。插件按本机系统和架构从 [mcbot Release](https://github.com/wcpe/mcbot/releases/tag/v0.37.0) 获取程序，校验清单、大小、SHA-256、版本和平台。热缓存位于 Gradle 用户目录的 `caches/mc-testkit-jars/mcbot/<版本>/<平台>/`，包含程序、`manifest.json` 和 `checksums.txt`。启动日志显示实际来源和版本。
+- 默认 `-PmcbotVersion=v0.38.1`，内含 mcproto v0.17.2。插件按本机系统和架构从 [mcbot Release](https://github.com/wcpe/mcbot/releases/tag/v0.38.1) 获取程序，校验清单、大小、SHA-256、版本和平台。热缓存位于 Gradle 用户目录的 `caches/mc-testkit-jars/mcbot/<版本>/<平台>/`，包含程序、`manifest.json` 和 `checksums.txt`。启动日志显示实际来源和版本。
 - 自备程序可传 `-PmcbotBin=tools/mcbot`，Windows 传 `-PmcbotBin=tools/mcbot.exe`。路径相对于副本根目录或使用绝对路径。自行核对可信发布的校验文件，Linux 赋予执行权限。覆盖优先于缓存和下载，版本、平台不符会停止。不要把程序、缓存、结果、账号或凭据提交进项目。
 - 离线前在同系统、同架构、同 Gradle 用户目录在线运行各目标场景，保留 Wrapper、编译依赖与 mcbot 缓存。如需离线跑桩单测，还要先联网运行一次 `:harness:test` 以缓存测试依赖。也可通过本地路径提供 mcbot。用 `MC_TESTKIT_E2E_PAPER_JAR` 或 `MC_TESTKIT_E2E_FOLIA_JAR` 指向对应的可启动服务端 jar，避免启动时查询下载源。
 - Paperclip 初次启动还会准备原版服务端。可将已验证的对应版本文件放在副本的 `server/cache/`，文件名按该 jar 的 `META-INF/download-context`，例如 `mojang_1.21.1.jar`。也可用 `-PserverFiles=目录` 整体替换 [server](server/) 模板，保留回环监听配置。Gradle 的 `--offline` 约束依赖获取，无法限制第三方服务器和插件自己的网络请求。在隔离网络中复跑时，使用独立预热的 Gradle 用户目录，避免与其他网络中的守护进程争用缓存锁。
 
 ```sh
-sh harness/gradlew e2eExampleBotWithBot --offline -PmcbotVersion=v0.37.0
-sh harness/gradlew e2eMultiBotWithBot --offline -PmcbotVersion=v0.37.0 -PmcbotBin=tools/mcbot
+sh harness/gradlew e2eExampleBotWithBot --offline -PmcbotVersion=v0.38.1
+sh harness/gradlew e2eMultiBotWithBot --offline -PmcbotVersion=v0.38.1 -PmcbotBin=tools/mcbot
 ```
 
 ## 能力诊断
@@ -130,13 +130,13 @@ sh harness/gradlew e2eMultiBotWithBot --offline -PmcbotVersion=v0.37.0 -PmcbotBi
 ./tools/mcbot capabilities --json --protocol 767 --require wait_message,chat,command,switch_item
 ```
 
-检查实际版本、`ipc_version=1`、`protocol_supported=true` 和命令退出码。离线检查时 `session_ready=false` 正常。v0.37.0 声明协议 763–774。这里仅对照表内两个直连后端，不推断其余协议、代理、跨服、压测、重连、模组握手或 GUI 等价。真实客户端 Driver 如 Calcite 需要单独安装客户端、对应 Java、图形环境及驱动自身依赖。使用其 Node.js 入口时仍需 Node.js。
+检查实际版本、`ipc_version=1`、`protocol_supported=true` 和命令退出码。离线检查时 `session_ready=false` 正常。v0.38.1 声明 54 个稳定协议，覆盖 Java 1.7.2 到 26.4.1。插件仍按[直连版本表](../docs/specs/mcbot-capabilities.md#paper-直连)校验后端。这里仅对照表内两个直连后端，不推断其余协议、代理、跨服、压测、重连、模组握手或 GUI 等价。真实客户端 Driver 如 Calcite 需要单独安装客户端、对应 Java、图形环境及驱动自身依赖。使用其 Node.js 入口时仍需 Node.js。
 
 | 现象 | 检查位置和处理 |
 | --- | --- |
 | 进程已报 `ready` 但没有玩家 | 这只表示 IPC 已启动。检查后端 Java、端口、协议和登录错误，`waitSpawn()` 等待本连接首次出生。 |
 | 已出生但 `waitReady()` 超时 | 核对桩已加载、场景名和当前连接收到的完整系统消息 `E2E_READY:<场景名>`。多角色还要匹配本人的 `MULTI_READY:<玩家名>`。 |
-| `ACTION_UNSUPPORTED` 或消息能力缺失 | v0.34.0 缺少 `wait_message`。恢复 v0.37.0 并检查是否仍传了旧的 `mcbotBin`。 |
+| `ACTION_UNSUPPORTED` 或消息能力缺失 | v0.34.0 缺少 `wait_message`。恢复 v0.38.1 并检查是否仍传了旧的 `mcbotBin`。 |
 | 离线缺件、摘要异常或版本不符 | 核对实际 Gradle 用户目录、程序来源、平台、版本和服务端原版缓存。联网修复目标版本缓存或指定可信本地文件。 |
 | 某角色提前退出、报到或退出超时 | 按本轮结果的 `message`、`actions`、`joinedBots`、`departedBots` 定位角色，再查 bot 日志、后端日志和进程台账。 |
 

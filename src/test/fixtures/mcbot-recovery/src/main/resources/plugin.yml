@@ -1,0 +1,8 @@
+name: RecoveryProbe
+version: 1.0.0
+main: probe.RecoveryProbe
+api-version: '1.20'
+folia-supported: true
+commands:
+  recover:
+    description: 验证本轮玩家和交互状态

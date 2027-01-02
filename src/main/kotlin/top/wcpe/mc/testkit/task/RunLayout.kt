@@ -37,6 +37,12 @@ class RunLayout(
      */
     fun isPersistentBackendRunDir(backendName: String): Boolean = backendName in backendRunDirOverrides
 
+    internal fun overlapsPersistent(path: File): Boolean = backendRunDirOverrides.values.any {
+        val owned = path.canonicalFile.toPath()
+        val persistent = it.canonicalFile.toPath()
+        owned.startsWith(persistent) || persistent.startsWith(owned)
+    }
+
     /** E2E 工作根：`build/mc-testkit`（clean 即清，含运行目录 / 结果 / 代理运行目录）。 */
     val workRoot: File get() = File(buildDir, McTestkitRunDirectories.WORK_DIR_NAME)
 

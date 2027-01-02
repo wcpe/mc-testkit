@@ -63,7 +63,7 @@ internal class RuntimeIndex(val file: File, private val key: String) {
  * 只允许完整的 Paperclip 运行库及版本包。未由 Loom 提供的原版包须满足下载上下文校验。
  */
 internal class RuntimeSeed private constructor(
-    private val index: RuntimeIndex,
+    val index: RuntimeIndex,
     private val expected: Map<String, String>,
     private val vanilla: Pair<String, String>?,
 ) {

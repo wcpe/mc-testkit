@@ -82,6 +82,7 @@
   - 终态任务自动触发 `syncE2eRuntimeCache`，成功写入清单后释放本轮已停机后端中与共享对象逐字节相同的文件，包括 JAR、校验文件和资源，并移除框架的 Paperclip 引导副本。即使场景失败也会尝试回写。单独同步只处理与当前配置匹配、已由新版准备的目录。自定义 `runDirectory`、代理及注入目录 `server-libraries` 不参加。
   - 使用 WCPE Loom 时，Paper 或 Folia 的 Paperclip 若声明了原版包校验值，启动前可只读复用 `<GRADLE_USER_HOME>/caches/fabric-loom/<版本>/minecraft-server.jar`。已设置 `-Dfabric.loom.cache.dir=...` 时只查该目录。保留已有运行文件，只在缺失时复制到私有临时文件，同时计算实际复制字节的摘要，按 Paperclip 的 `META-INF/download-context` 校验 SHA-256 后使用。未命中或校验失败时保留原有启动流程。
   - 停服时，若 Loom 仍保存内容一致的原版包，mc-testkit 不再为它写入新对象。后续清理 Loom 可能需要 Paperclip 重新下载原版包，离线使用时请保留该文件。已有的 mc-testkit 对象仍按原策略回收。Loom 的解包、映射和补丁产物不参与，清理任务也不会写入 Loom。
+  - 若需保留其它工作树引用和失败证据，请先用 [previewE2eRetention](#retention) 预览。后述强制淘汰任务不受这些保留策略约束。
   - `./gradlew e2eRuntimeCacheInfo` 查看共享库对象数、字节数、种子索引数（存在不代表全部引用有效），以及本项目所有清单的引用、不同内容及缺失对象数。
   - `./gradlew purgeE2eRuntimeCache` 清理当前子项目的新清单。要让默认后端冷启动，还需在停机后清理对应运行目录。旧版目录缺少版本标记，升级后首次运行按冷启动处理。确认无人使用后再清理旧版的四个子目录，保留新版 `.index` 文件。
   - `./gradlew pruneE2eRuntimeCache -PmcTestkit.cacheMaxAgeDays=30 -PmcTestkit.cacheMaxMiB=4096` 先按最后使用时间，再按剩余总容量回收最旧的对象。两个参数可以单独使用。数值为非负整数，容量设为 0 会清空共享对象。最后使用时间按小时更新。此操作影响整个 Gradle 用户目录，运行中的私有副本不受影响，缺失对象的清单在下次准备时会失效，可能需要重新下载。离线环境请先确认可重新提供运行库。
@@ -107,3 +108,33 @@
   - 同一时刻只允许**一个**附加终端（两个终端抢同一个 pty 会互相踩）；后连的会被拒绝并在日志里说明。
   - attach 后终端显示错乱 / 卡住：按 `Ctrl+]` 退出即可（客户端会恢复终端设置）；若客户端被强杀导致终端留在原始模式，执行 `stty sane` 恢复。
 - 详细排障随 `template/` 的 README 提供（针对具体场景）。
+
+<a id="retention"></a>
+### 查看并回收缓存和验收资料
+
+在消费工程先执行只读盘点。传入相同参数即可先看预览再决定是否回收。
+
+```bash
+./gradlew previewE2eRetention
+./gradlew previewE2eRetention -PmcTestkit.indexMaxAgeDays=30 -PmcTestkit.seedMaxAgeDays=60 -PmcTestkit.cacheMaxMiB=4096
+./gradlew pruneE2eRetention -PmcTestkit.indexMaxAgeDays=30 -PmcTestkit.seedMaxAgeDays=60 -PmcTestkit.cacheMaxMiB=4096
+```
+
+盘点列出归属、文件名、逻辑字节、最后使用时间和保留原因或预计回收量。共享对象额外按实际 SHA-256 汇总唯一内容。最近使用取最后修改时间，对象和命中清单的时间刷新粒度为一小时。文件系统分配、写时复制和仍被进程打开的文件会影响实际腾出的空间。执行前会重新加锁盘点，最终列出本次完成回收的逻辑字节。失败中断后可以原参数重跑。
+
+参数统一带 `-PmcTestkit.` 前缀。天数和容量为非负整数，未指定的类别保留。零天表示立即过期。执行回收至少要指定一项天数或容量。
+
+| 参数 | 作用范围 |
+| --- | --- |
+| `cacheMaxAgeDays`、`cacheMaxMiB` | 共享库按最近使用时间优先清理无引用对象。受保护对象可能使容量仍超过上限 |
+| `indexMaxAgeDays` | 当前子项目的运行库清单与对应匿名引用 |
+| `seedMaxAgeDays` | 同一 Gradle 用户目录的全局基础种子，过期后新工程可能需要冷启动 |
+| `temporaryMaxAgeDays` | 共享库和历史结果目录下由框架原子写入留下的临时文件 |
+| `archiveResults=true` | 下次替换同场景的结果文件前，将旧文件复制到 `build/mc-testkit/history`。默认关闭，随 `clean` 清除 |
+| `reportMaxAgeDays`、`keepRecentSuccesses` | 过期成功报告，每个场景最近成功记录默认保留一份。保留数可指定为零 |
+| `failureMaxAgeDays` | 历史失败报告及带本工程隔离完成标记的中断现场，独立于成功报告 |
+| `autoPrune=true` | 显式开启在本工程后端收尾后的维护，使用上述参数，默认关闭 |
+
+需要长期保留某一项时，在项目清单、种子、对象、历史报告或中断目录同级创建同名加 `.keep` 的文件。中断目录内的 `.keep` 也有效。标记仅约束上述保留任务，无法阻止 Gradle 的 `clean`、旧的强制淘汰或手工删除。正式归档请另行保存。
+
+回收跳过正在使用或状态不明的现场，保护仍被其它工程和保留种子引用的对象。旧版未登记对象、引用损坏、摘要不符和未知归属均保留。移走工作树前可在原项目运行 `purgeE2eRuntimeCache` 释放其清单和引用。不会搜索任意工作树，也不会清扫源码、工程 `.tmp`、其它工具的缓存、显式持久目录或当前场景结果。维护根有符号链接或与持久目录重叠时应先检查布局。历史报告可能包含业务信息，勿直接公开。

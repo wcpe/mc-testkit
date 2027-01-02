@@ -1,5 +1,6 @@
 package top.wcpe.mc.testkit.task
 
+import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import top.wcpe.mc.testkit.contract.McTestkitEnv
@@ -146,6 +147,43 @@ class RuntimeSeedTest {
         assertFalse(layout.run().resolve("libraries/private.jar").exists())
         assertEquals(0, load(layout, launcher("replacement"), "one"))
         assertFalse(layout.run().resolve("libraries/org/demo/base.jar").exists())
+    }
+
+    @Test
+    @DisplayName("第二个插件同名等长换包只恢复基础种子，切回原插件组合可恢复扫描结果")
+    fun changedPluginInvalidatesOnlyProjectScans() {
+        val layout = layout("plugins")
+        val jar = launcher("paper")
+        val scan = layout.run().resolve("cache/taboolib/group/binary/test.cache")
+        fun stage(bytes: String): Int {
+            val cache = BackendRuntimeCache(layout, backend)
+            cache.beginStaging()
+            layout.run().put("plugins/main.jar", "constant")
+            val peer = layout.run().put("plugins/peer.jar", bytes)
+            assertTrue(peer.setLastModified(1000000000L), "无法设置相同时间戳")
+            return cache.prepareLaunch(jar, java)
+        }
+
+        assertEquals(0, stage("one"), "首次启动应为空")
+        assertTrue(publish(layout, jar).isNotEmpty(), "未发布项目清单")
+        assertEquals(2, stage("two"), "换包后只应恢复启动包声明的文件")
+        assertFalse(scan.exists(), "旧扫描结果泄漏至新插件组合")
+        assertEquals(5, stage("one"), "切回原插件组合应命中原项目清单")
+        assertEquals("private", scan.readText(), "扫描结果未恢复")
+    }
+
+    @Test
+    @DisplayName("启动包字节相同但声明版本不同的工程不能命中已有种子")
+    fun sameLauncherDifferentGameVersionMissesSeed() {
+        val first = layout("first")
+        val jar = launcher("paper")
+        load(first, jar)
+        assertTrue(publish(first, jar).isNotEmpty(), "未发布基础种子")
+        val other = layout("other")
+        val cache = BackendRuntimeCache(other, backend.copy(version = "1.21.1"))
+        cache.beginStaging()
+        assertEquals(0, cache.prepareLaunch(jar, java), "不同版本误命中")
+        assertFalse(other.run().resolve("versions/1/server.jar").exists(), "不应混入其他版本")
     }
 
     @Test

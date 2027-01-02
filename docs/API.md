@@ -166,6 +166,8 @@ mcTestkit {
 
 两服各自生成 `.ready` 后，编排在同一结果目录创建 `<默认服>.armed`，内容为本轮后端进程号和退出码，以冒号分隔。默认服桩确认本机进程号与预期码，将一次性许可文件改名为 `<默认服>.fault`，只模拟当前测试 JVM 退出，不写业务结论。编排观察真实进程并记录 `<默认服>.exit`。若任一后端在授权前已有结论，或存活服在故障触发前写出结果，本轮失败。只有故障证据、退出码和存活服的 `<存活服>.properties` 都通过才能完成。轮次开始前清理旧证据，收尾时撤销剩余许可。应直接启动测试 JVM，不能用不同进程号的包装程序代替它。详见[模板与反例](../template/README.md#故障接管)。
 
+[逐连接取证示例](../template/forensics/README.md)组合频道注册、二进制发送、重连和按来源等待消息。采集结束信号和每帧摘要字段仅供该独立观察插件使用。
+
 玩家背包支持 checkInventory 和 waitInventory。前者核对单份快照，后者等待同一修订上所有条件匹配。语义及示例见[背包和光标](specs/fr-37-native-bot.md#背包和光标)。
 
 控制端在登录前及每次首次出生后执行[动作能力预检](specs/mcbot-capabilities.md)。只声明 `waitSpawn` 时不要求切槽、命令、消息、插件频道或 console 命令能力。仅执行 `disconnectAfterMs` 对应的角色离场不会退出控制进程，进程由本次构建收尾。详见 [Kotlin 原生 Bot](specs/fr-37-native-bot.md) 和[发行程序验收](specs/fr-37-mcbot-distribution.md)。

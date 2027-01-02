@@ -1,0 +1,16 @@
+# 独立观察端，仅注入到取证夹具的后端。
+name: NetworkTraceObserver
+# 示例版本。
+version: 1.0.0
+# 观察端入口，不使用通用业务桩的场景枚举。
+main: com.example.forensics.NetworkTraceObserver
+# 针对受控测试后端的最低接口版本。
+api-version: '1.20'
+# 玩家事件只在当前玩家的所属区域处理。
+folia-supported: true
+# 结束本连接的观察窗口。
+commands:
+  # 只接受本轮玩家执行，不接受外部输入。
+  traceend:
+    # 结束信号不改变判定状态。
+    description: 标记本连接已完成测试消息发送

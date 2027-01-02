@@ -69,6 +69,10 @@ mcbot {
 - 跨服示例需要本机 BungeeCord，已在 build 2104 验收。可用 MC_TESTKIT_E2E_BUNGEECORD_JAR 指向可信的本地程序，设置 MC_TESTKIT_JAVA_HOME_17。测试使用三个连续端口，可用 -PtestPort 设置首个端口。代理只监听回环地址。依次访问 hub、game、hub、game、hub，每次切换到对应快捷栏并由服务端命令读取。通过后端发送标准 Connect 消息，不依赖代理命令模块。
 - 结果目录 build/mc-testkit/results/cluster-cross-server 包含 hub.properties 和 game.properties。前者应有第 1、3、5 次访问，后者有第 2、4 次。两个文件都要通过。结果保留原有的 `backendName` 字段，`backend` 与它一致。目标服缺失、错误身份、错槽、重复访问或提前离场均不能判成功。其他使用单一结果文件的集群无需改动。
 
+## 网络取证
+
+[独立取证工程](forensics/README.md)提供 Kotlin IPC 和 Mineflayer 两种驱动。经 BungeeCord 重连后，由独立观察插件验证 24 条 1 KiB 消息和一条 24 KiB 消息。仅汇总频道、长度、序号及完整摘要。该工程独立运行，通用业务桩无需登记新场景。
+
 ## 故障接管
 
 仅在隔离测试目录和已接受相应条款的本地服务端上运行。任务会模拟默认后端崩溃，**不会执行该后端的关服钩子**。请勿指向需要保留数据的世界、常驻后端或外部服务。本例只验证 BungeeCord 回退和存活服动作，业务数据恢复与租约过期需由消费方另加服务端断言。

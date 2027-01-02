@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit
 
 /** 同一 Gradle 用户目录内只保存一份内容。锁覆盖缓存事务，不跨越服务器运行期。 */
 internal class RuntimeObjectStore(private val root: File) {
+    val seedDirectory: File get() = root.resolve("seeds")
     private val objects = root.resolve("objects")
 
     /** 文件锁覆盖不同 JVM。不同插件类加载器也可能在同一 JVM 遇到重叠锁。 */
@@ -101,12 +102,13 @@ internal class RuntimeObjectStore(private val root: File) {
 }
 
 /** 临时文件和目标同目录。不能原子提交时保留原文件，由调用方报告失败。 */
-internal fun atomicWrite(target: File, write: (File) -> Unit) {
+internal fun <T> atomicWrite(target: File, write: (File) -> T): T {
     val dir = Files.createDirectories(target.toPath().parent)
     val tmp = Files.createTempFile(dir, ".mct-", ".part")
     try {
-        write(tmp.toFile())
+        val result = write(tmp.toFile())
         Files.move(tmp, target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        return result
     } finally {
         Files.deleteIfExists(tmp)
     }

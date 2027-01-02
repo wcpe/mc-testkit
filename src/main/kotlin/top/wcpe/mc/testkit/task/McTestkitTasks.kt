@@ -575,10 +575,13 @@ object McTestkitTasks {
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 val active = ProcessLedger.records(ctx.layout.resultsDir).filter { it.isAlive() }.map { it.key }.toSet()
-                val inactive = backends.filter { "$LEDGER_KEY_BACKEND/${it.name}" !in active }
-                val written = syncBackendRuntimeCaches(ctx.layout, inactive, ctx::readEnv) {
-                    it in ctx.outputService.get().preparedBackends
+                val prepared = ctx.outputService.get().preparedBackends
+                // 独立调用同步时仍可修复已准备的目录。自动收尾只处理本次构建涉及的后端。
+                val inactive = backends.filter {
+                    "$LEDGER_KEY_BACKEND/${it.name}" !in active &&
+                        (prepared.isEmpty() || ctx.layout.backendRunDir(it.name) in prepared)
                 }
+                val written = syncBackendRuntimeCaches(ctx.layout, inactive, ctx::readEnv) { it in prepared }
                 if (written.isEmpty()) {
                     ctx.info("没有可回写的运行库（运行目录为空）；持久缓存：${ctx.layout.persistentServerBaseDir.absolutePath}")
                 } else {
@@ -4103,10 +4106,17 @@ object McTestkitTasks {
         version = backend.version,
         mavenCoordinate = backend.mavenServer,
         sources = sources,
-    ).also { jar ->
+    ).let { source ->
+        if (ctx.layout.isPersistentBackendRunDir(backend.name)) return@let source
+        val jar = BackendRuntimeCache(ctx.layout, backend, ctx::readEnv).stageLauncher(
+            source,
+            resolveBackendJava(ctx, backend),
+            ctx::info,
+        )
         if (LoomServerJar.find(ctx.layout, backend, jar)?.seed() == true) {
             ctx.info("后端 ${backend.name} 从 Loom 缓存复用原版服务端 ${backend.version}，Paperclip SHA-256 校验通过")
         }
+        jar
     }
 
     /**

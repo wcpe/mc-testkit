@@ -168,14 +168,13 @@ internal fun stageBackendRuntime(
     if (persistent) {
         refreshPersistentRunDir(runDirectory)
     } else if (cache != null) {
-        val restored = cache.prepare()
-        if (restored > 0) logger("已从持久缓存恢复后端 ${backend.name} 的运行库 $restored 个文件")
+        cache.beginStaging()
     } else {
         cleanRunDirPreservingRuntimeCaches(runDirectory)
     }
     requireDirectory(runDirectory, "后端「${backend.name}」运行目录")
     resources.templateDirectory?.let { template ->
-        copyTemplate(template, runDirectory, BACKEND_TEMPLATE_EXCLUDES)
+        copyTemplate(template, runDirectory, BACKEND_TEMPLATE_EXCLUDES, skipScans = !persistent && cache != null)
         logger("已铺后端 ${backend.name} 模板：${template.absolutePath} → ${runDirectory.name}")
     }
     writeBackendAuthority(runDirectory, backend)
@@ -418,9 +417,18 @@ private fun requireDirectory(directory: File, label: String) {
     }
 }
 
-private fun copyTemplate(source: File, target: File, excludedTopLevelEntries: Set<String>) {
+private fun copyTemplate(
+    source: File,
+    target: File,
+    excludedTopLevelEntries: Set<String>,
+    skipScans: Boolean = false,
+) {
     source.walkTopDown()
-        .onEnter { directory -> !isExcluded(source, directory, excludedTopLevelEntries) }
+        .onEnter { directory ->
+            val path = directory.relativeTo(source).invariantSeparatorsPath
+            // 成套实例模板中的扫描结果属于原插件集，不应覆盖本轮私有快照。
+            !isExcluded(source, directory, excludedTopLevelEntries) && !(skipScans && TEMPLATE_SCANS.matches(path))
+        }
         .forEach { entry ->
             if (entry == source) return@forEach
             val relative = entry.relativeTo(source).invariantSeparatorsPath
@@ -439,5 +447,6 @@ private fun isExcluded(source: File, entry: File, excludedTopLevelEntries: Set<S
 private fun isRuntimeArtifact(relative: String, entry: File): Boolean =
     entry.name.endsWith(".pid", ignoreCase = true) || (!relative.contains('/') && entry.name.endsWith(".log", ignoreCase = true))
 
+private val TEMPLATE_SCANS = Regex("cache/taboolib/[^/]+/binary")
 private val BACKEND_TEMPLATE_EXCLUDES = setOf("world", "world_nether", "world_the_end", "logs")
 private val PROXY_TEMPLATE_EXCLUDES = setOf("logs")

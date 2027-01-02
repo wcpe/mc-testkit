@@ -2,6 +2,7 @@ package top.wcpe.mc.testkit.task
 
 import top.wcpe.mc.testkit.dsl.BackendPlatform
 import top.wcpe.mc.testkit.provision.PAPERCLIP_MAIN_CLASS_PREFIX
+import top.wcpe.mc.testkit.provision.copyWithDigest
 import top.wcpe.mc.testkit.provision.sha256
 import top.wcpe.mc.testkit.topology.ResolvedBackend
 import java.io.File
@@ -24,8 +25,7 @@ internal class LoomServerJar private constructor(
         return try {
             val tmp = Files.createTempFile(Files.createDirectories(path.parent), ".loom-", ".part")
             try {
-                Files.copy(source.toPath(), tmp, java.nio.file.StandardCopyOption.REPLACE_EXISTING, NOFOLLOW_LINKS)
-                if (!Files.isRegularFile(tmp, NOFOLLOW_LINKS) || tmp.toFile().sha256() != digest) return false
+                if (source.copyWithDigest(tmp.toFile()) != digest) return false
                 Files.move(tmp, path)
                 true
             } finally {

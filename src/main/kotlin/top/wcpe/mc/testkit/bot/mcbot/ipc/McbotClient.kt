@@ -378,9 +378,9 @@ internal class McbotClient(process: Process) : AutoCloseable {
             val snapshot = frame["state"] as? Map<*, *> ?: error("mcbot 状态快照缺少 state")
             val position = snapshot["position"] as? Map<*, *>
             val ready = snapshot["status"] == "ready" && snapshot["ready"] == true
-            val px = position?.get("x") as? Double
-            val py = position?.get("y") as? Double
-            val pz = position?.get("z") as? Double
+            val px = position?.positionNumber("x")
+            val py = position?.positionNumber("y")
+            val pz = position?.positionNumber("z")
             if (ready && px != null && py != null && pz != null) {
                 val dx = px - x
                 val dy = py - y
@@ -587,6 +587,11 @@ internal class McbotClient(process: Process) : AutoCloseable {
         val generation = event["generation"] as? Long
         if (type == "inventory" && key == null) {
             val listener = subscriptions[event["subscription_id"] as? String] as? McbotInventoryStream
+            listener?.receive(event)
+            return true
+        }
+        if (type == "telemetry") {
+            val listener = subscriptions[event["subscription_id"] as? String] as? McbotTelemetry
             listener?.receive(event)
             return true
         }

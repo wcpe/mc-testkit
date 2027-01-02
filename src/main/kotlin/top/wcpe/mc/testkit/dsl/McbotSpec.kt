@@ -30,7 +30,7 @@ class McbotSpec : Serializable {
     var failurePolicy: McbotFailurePolicy = McbotFailurePolicy.FAIL_FAST
 
     /** 固定版本用于下载和本地覆盖校验。 */
-    var version: String = "v0.37.0"
+    var version: String = "v0.38.1"
 
     /** 省略时按平台从对应发行版获取。 */
     var executable: File? = null

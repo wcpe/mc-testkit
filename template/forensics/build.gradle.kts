@@ -118,7 +118,7 @@ mcTestkit {
                 env("TRACE_OBSERVER_MODE", fault)
             } else {
                 mcbot {
-                    version = "v0.37.0"
+                    version = "v0.38.1"
                     executable = localBot
                     include(traffic)
                 }

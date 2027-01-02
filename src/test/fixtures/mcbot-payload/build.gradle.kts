@@ -31,7 +31,7 @@ tasks.compileJava { options.encoding = "UTF-8"; options.release.set(17); options
 val target = providers.gradleProperty("target").orElse("folia").get()
 val testPort = providers.gradleProperty("testPort").orNull?.toInt()
 val binary = providers.environmentVariable("NATIVE_PROBE_BIN").orNull?.let { file(it) }
-val fixedVersion = providers.gradleProperty("mcbotVersion").orElse("v0.37.0").get()
+val fixedVersion = providers.gradleProperty("mcbotVersion").orElse("v0.38.1").get()
 val template = providers.environmentVariable("NATIVE_PROBE_TEMPLATE").orNull
 val probe = tasks.jar
 

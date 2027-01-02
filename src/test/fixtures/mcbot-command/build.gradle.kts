@@ -30,7 +30,7 @@ tasks.compileJava { options.encoding = "UTF-8"; options.release.set(17); options
 val target = providers.gradleProperty("target").orElse("folia").get()
 val testPort = providers.gradleProperty("testPort").orNull?.toInt()
 val binary = providers.environmentVariable("NATIVE_PROBE_BIN").orNull?.let { file(it) }
-val fixedVersion = providers.gradleProperty("mcbotVersion").orElse("v0.37.0").get()
+val fixedVersion = providers.gradleProperty("mcbotVersion").orElse("v0.38.1").get()
 val template = providers.environmentVariable("NATIVE_PROBE_TEMPLATE").orNull
 // 指定负例时必须由本轮服务端产生 FAIL，禁止用客户端异常代替业务证据。
 val negative = providers.gradleProperty("commandNegative").orNull

@@ -69,6 +69,12 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     fun commandChannelToken(): String =
         commandChannelTokenValue ?: generateCommandChannelToken().also { commandChannelTokenValue = it }
     private val states = linkedSetOf<File>()
+    private val maintenance = mutableMapOf<File, Pair<RunLayout, RetentionPolicy>>()
+
+    @Synchronized
+    internal fun scheduleMaintenance(layout: RunLayout, policy: RetentionPolicy) {
+        maintenance[layout.workRoot] = layout to policy
+    }
 
     /** 本次接手的状态文件。拒绝接手的保持原样，拒绝就会持续到隐患消除，而不是只挡住一次构建。 */
     private val owned = linkedSetOf<File>()
@@ -77,7 +83,8 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
     fun attach(resultsDir: File): OutputBudget {
         require(budget.runLimit >= 32768) { "构建级输出预算至少要留 32 KiB 给运行元数据" }
         val state = File(resultsDir, RunOutputState.FILE_NAME)
-        if (states.add(state)) {
+        if (state in states) return budget
+        withRuntimeLock(resultsDir.runGuard, true) {
             resultsDir.mkdirs()
             val writers by lazy { liveWriters(resultsDir) }
             when (val prior = RunOutputState.read(state) { writers }) {
@@ -107,6 +114,7 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
 
                 RunOutputState.Prior.None, RunOutputState.Prior.ClosedOk -> own(state)
             }
+            states.add(state)
         }
         return budget
     }
@@ -200,6 +208,9 @@ abstract class RunOutputService : BuildService<BuildServiceParameters.None>, Aut
         val record = RunOutputState.closed(runId, budget.usedBytes(), budget.failureReason(), supervisor.survivors())
         owned.forEach { writeStateAtomic(it, record) }
         checkHealthy()
+        for ((layout, policy) in maintenance.values) {
+            layout.maintainRetention(policy, apply = true) { logger.info("[mc-testkit] $it") }
+        }
     }
 
     /** 状态文件一律原子写：先写同目录临时文件再改名——截空再写会让并发接手方读到空文件误判可接手。 */

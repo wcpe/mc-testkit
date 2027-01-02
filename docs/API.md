@@ -314,6 +314,8 @@ dependencies {
 | `npmInstallE2eBot` | 安装机器人 mineflayer 依赖（固定名） |
 | `syncE2eRuntimeCache` | 自动收尾时把本版本准备过的默认后端运行库回写为共享对象和项目清单，单独调用时保留运行副本 |
 | `e2eRuntimeCacheInfo` | 显示共享库的对象数、字节数、基础种子索引数以及本项目的清单引用和缺失数 |
+| `previewE2eRetention` | 只读盘点与回收预览，见[保留策略](OPERATIONS.md#retention) |
+| `pruneE2eRetention` | 按显式策略清理无引用对象、过期清单与历史资料，保护运行现场 |
 | `pruneE2eRuntimeCache` | 按 `-PmcTestkit.cacheMaxAgeDays=N` 或 `-PmcTestkit.cacheMaxMiB=N` 回收共享对象，至少指定一个非负整数 |
 | `purgeE2eRuntimeCache` | 清除本子项目所有版本的运行库清单。保留共享对象、旧版目录和其它项目清单。详见[缓存管理](OPERATIONS.md#runtime-cache) |
 | `stopE2eProcesses` | 收掉之前的构建留下的全部后端、代理、机器人与钩子进程（固定名，不论声明了哪些拓扑都注册，只有直连场景的工程靠它收尾）：只认进程台账与 `output-run.state` 里身份核对得上的进程，连同子孙进程一起收；不按 pid 文件停（之前的构建留下的 pid 文件可能已指向复用了该 pid 的无关进程），本次构建仍在监管的进程留给监管，不接手结果目录（见 §3.7）。同一条命令里的场景、钩子与 serve 任务都排在它之后：`./gradlew stopE2eProcesses e2e<Key>` 先收尾再开跑。直连场景端口被占、结果目录拒绝接手时的报错都指向它 |

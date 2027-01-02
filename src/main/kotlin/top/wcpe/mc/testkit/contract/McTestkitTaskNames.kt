@@ -17,6 +17,9 @@ object McTestkitTaskNames {
     const val RUNTIME_CACHE_INFO = "e2eRuntimeCacheInfo"
     const val PRUNE_RUNTIME_CACHE = "pruneE2eRuntimeCache"
 
+    const val PREVIEW_RETENTION = "previewE2eRetention"
+    const val PRUNE_RETENTION = "pruneE2eRetention"
+
     /** 清空当前工程的持久缓存清单。 */
     const val PURGE_RUNTIME_CACHE = "purgeE2eRuntimeCache"
 

@@ -59,7 +59,7 @@ internal class BackendRuntimeCache(
     fun beginStaging() {
         require(!Files.isSymbolicLink(run.toPath()) && !Files.isSymbolicLink(directory.toPath()))
         Files.deleteIfExists(marker.toPath())
-        val recovery by lazy { Files.createTempDirectory(layout.workRoot.toPath(), "interrupted-${backend.name}-") }
+        val recovery = lazy { Files.createTempDirectory(layout.workRoot.toPath(), "interrupted-${backend.name}-") }
         for (name in RunLayout.PRESERVED_RUNTIME_CACHE_ENTRIES) {
             val old = run.resolve(name).toPath()
             if (!Files.exists(old, NOFOLLOW_LINKS)) continue
@@ -67,9 +67,11 @@ internal class BackendRuntimeCache(
             if (emptyTree) {
                 deleteCacheTree(old.toFile())
             } else {
-                Files.move(old, recovery.resolve(name))
+                Files.move(old, recovery.value.resolve(name))
             }
         }
+        // 只在隔离完成后标记。旧现场、移动中断或归属不明的目录不进入回收范围。
+        if (recovery.isInitialized()) layout.markInterrupted(recovery.value.toFile())
         cleanRunDirPreservingRuntimeCaches(run)
         Files.createDirectories(run.toPath())
     }
@@ -126,8 +128,14 @@ internal class BackendRuntimeCache(
         logger: (String) -> Unit = {},
         owner: String = declaration,
     ): Int = store.locked {
-        val project = index(scope).read()?.takeIf(::usable)
+        val local = index(scope)
+        val project = local.read()?.takeIf(::usable)
+        if (project != null) {
+            store.pin(local.file, project.values)
+            store.touch(local.file)
+        }
         val seed = if (project == null) candidate?.restore()?.takeIf(::usable) else null
+        if (seed != null) store.touch(checkNotNull(candidate).index.file)
         val entries = project ?: seed.orEmpty()
         val copier = PrivateRuntimeCopy()
         var restored = 0
@@ -199,7 +207,12 @@ internal class BackendRuntimeCache(
         if (seed != null && !seed.hasRequiredPaths(files.keys)) return@locked emptySet()
         val entries = files.filterValues { it != external?.target }.mapValues { store.publish(it.value) }
         if (seed != null && !seed.publish(entries)) return@locked emptySet()
+        // 先登记新旧引用的并集，再发布清单、缩小引用。中断只会多保留，不会漏保护旧快照。
+        store.pin(project.file, previous.orEmpty().values + entries.values)
         project.write(entries)
+        if (previous != null && !entries.values.toSet().containsAll(previous.values)) {
+            store.pin(project.file, entries.values)
+        }
         if (release) {
             atomicWrite(marker) { it.writeText("stored:$scope") }
             Files.deleteIfExists(staged.toPath())
@@ -236,9 +249,9 @@ internal fun deleteCacheTree(root: File) {
 }
 
 /** 根工程下可以有多个同名后端。清理范围只覆盖本子项目写出的索引。 */
-private fun RunLayout.indexPrefix() = "v1-${workRoot.absolutePath.runtimeDigest()}-"
+internal fun RunLayout.indexPrefix() = "v1-${workRoot.absolutePath.runtimeDigest()}-"
 
-private fun RunLayout.indexes(): List<File> {
+internal fun RunLayout.indexes(): List<File> {
     val prefix = indexPrefix()
     return persistentServerBaseDir.listFiles().orEmpty()
         .filter { Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) }
@@ -251,7 +264,11 @@ private fun RunLayout.indexes(): List<File> {
 
 internal fun RunLayout.purgeRuntimeIndexes(): Int = runtimeStore.locked {
     val indexes = indexes()
-    indexes.forEach { Files.delete(it.toPath()) }
+    val store = runtimeStore
+    indexes.forEach {
+        Files.delete(it.toPath())
+        if (!Files.isSymbolicLink(store.references.toPath())) Files.deleteIfExists(store.reference(it).toPath())
+    }
     indexes.size
 }
 

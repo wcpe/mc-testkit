@@ -167,7 +167,13 @@ internal class TaskExecutionContext(
     val botDir: File,
     val dependencies: DependencyDeclarations,
     val outputService: Provider<RunOutputService>,
+    val retention: RetentionPolicy = RetentionPolicy { null },
 ) : java.io.Serializable {
+    fun clearResult(scenario: String) {
+        if (retention.archive) layout.archiveResult(scenario)
+        clearPreviousScenarioResult(layout.resultsDir, scenario)
+    }
+
     /**
      * 本次构建共用的输出预算与进程监管，不接手结果目录：停进程、清理与场景后钩子这类收尾用它。
      *
@@ -521,6 +527,7 @@ object McTestkitTasks {
             logger = project.logger,
             layout = layout,
             outputService = runOutputService(project),
+            retention = RetentionPolicy { project.providers.gradleProperty("mcTestkit.$it").orNull },
             projectDir = project.projectDir,
             // Isolated Projects：不用 `project.findProperty(...)`——它会沿项目层级上溯到父项目，
             // IP 下报 `cannot dynamically look up a property in the parent project`。
@@ -582,6 +589,9 @@ object McTestkitTasks {
                         (prepared.isEmpty() || ctx.layout.backendRunDir(it.name) in prepared)
                 }
                 val written = syncBackendRuntimeCaches(ctx.layout, inactive, ctx::readEnv) { it in prepared }
+                if (ctx.retention.automatic && inactive.any { ctx.layout.backendRunDir(it.name) in prepared }) {
+                    ctx.outputService.get().scheduleMaintenance(ctx.layout, ctx.retention)
+                }
                 if (written.isEmpty()) {
                     ctx.info("没有可回写的运行库（运行目录为空）；持久缓存：${ctx.layout.persistentServerBaseDir.absolutePath}")
                 } else {
@@ -597,6 +607,15 @@ object McTestkitTasks {
             task.group = TASK_GROUP
             task.description = "统计共享运行库对象数量及字节数"
             task.doLast { ctx.info(ctx.layout.runtimeCacheInfo()) }
+        }
+
+        for (apply in listOf(false, true)) {
+            val name = if (apply) McTestkitTaskNames.PRUNE_RETENTION else McTestkitTaskNames.PREVIEW_RETENTION
+            registerTask(project, name, ownsRunOutput = false) { task ->
+                task.group = TASK_GROUP
+                task.description = if (apply) "按显式策略回收无引用的缓存和过期验收资料" else "只读盘点运行库和验收资料，预览保留原因及预计回收量"
+                task.doLast { ctx.layout.maintainRetention(ctx.retention, apply) { ctx.info(it) } }
+            }
         }
 
         val days = project.providers.gradleProperty("mcTestkit.cacheMaxAgeDays")
@@ -802,7 +821,7 @@ object McTestkitTasks {
             task.doLast {
                 // 动作闭包只捕获可序列化上下文快照（不含 Project），兼容 Gradle 配置缓存
                 val runtime = preflightRuntimeForTask(ctx, listOf(backend), mavenSources = prepareSources)
-                clearPreviousScenarioResult(ctx.layout.resultsDir, scenario.name)
+                ctx.clearResult(scenario.name)
                 val backendRunDir = ctx.layout.backendRunDir(backend.name)
                 prepareRunDirectory(
                     ctx,
@@ -1296,7 +1315,7 @@ object McTestkitTasks {
                     layout.resultsDir.mkdirs()
                     val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
                     // 清上轮结果，避免误判：删不掉即抛（丢弃返回值会静默放过旧 PASS，见 deleteStaleResult）
-                    clearPreviousScenarioResult(layout.resultsDir, scenario.name)
+                    ctx.clearResult(scenario.name)
                     val independent = if (scenario.requireAllBackends || scenario.expectedExit != null) {
                         ClusterResults(layout.resultsDir, scenario.name, clusterBackends.map { it.name }).also { it.prepare(scenario.expectedExit) }
                     } else {
@@ -3216,7 +3235,7 @@ object McTestkitTasks {
         requirePortsAvailable(listOf(PortTarget(backend.port, "后端 ${backend.name}")), stopTaskName = stopTaskName)
         // 起服前清掉上轮结果：直连与经代理共用同一个 <场景>.properties，而 prepare 一次构建只跑一次。
         // 少了这一步，同一条命令里的第二个入口一进轮询就看到上一个入口写下的旧文件，直接读成 PASS。
-        clearPreviousScenarioResult(layout.resultsDir, scenario)
+        ctx.clearResult(scenario)
         val jar = resolveBackendJar(ctx, backend, sources)
         // 桩↔编排交接：下发场景与结果文件绝对路径（= verify 读取处），桩据此选场景并写到对齐位置
         val resultFilePath = File(layout.resultsDir, McTestkitResultFile.fileName(scenario)).absolutePath
@@ -3446,7 +3465,7 @@ object McTestkitTasks {
         val layout = ctx.layout
         val resultFile = File(layout.resultsDir, McTestkitResultFile.fileName(scenario.name))
         // a. 清旧结果（删不掉即抛，同 deleteStaleResult 严格口径——防旧文件被当本轮结果）
-        clearPreviousScenarioResult(layout.resultsDir, scenario.name)
+        ctx.clearResult(scenario.name)
         val iterBots = mutableListOf<BotProcessHandle>()
         try {
             // b. rearm 沉降窗口（首场景不需要——桩启动即该场景，无复位竞态）。

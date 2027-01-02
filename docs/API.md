@@ -158,7 +158,7 @@ mcTestkit {
 
 **原生机器人（FR-37）**。直连协议由后端的 Minecraft 版本确定，见 [Paper 直连版本及已验动作](specs/mcbot-capabilities.md#paper-直连)。未列出的版本在配置期报错，不会自动切换驱动。在场景的各个 `bot` 内声明 `mcbot { … }` 选择原生路径。固定 `version: String`（默认 `v0.37.0`），可设 `executable: File?` 指向受信任的本地程序，`disconnectAfterMs: Long?` 为最后一个动作后等待离场的毫秒数（0–60000，默认保持在线）。用 `waitSpawn(timeoutMs)` 限定首次出生时限。出生后各角色按声明顺序执行 `waitReady()`、`waitMessage(...)`、`registerChannel(...)`、`unregisterChannel(...)`、`sendPayload(...)`、`waitPayload(...)`、`switchItem(...)`、`command(...)`、`chat(...)`、`look(...)`、`moveTo(...)` 和 `awaitBarrier(...)`。声明消息或插件消息等待时自动订阅与取消，`waitReady` 只接受场景名完全匹配的系统消息。通过 `include(scenario, parameters)` 展开可复用的 `McbotScenario`，参数为字符串映射，片段可读取场景名和角色名。`switchItem`、`command` 和插件消息动作支持可选的 `timeoutMs`。`step` 只分派文本参数动作，二进制插件消息使用类型安全的方法。旧的单参数方法继续可用。
 
-同身份离场使用 [reconnect](specs/fr-37-native-bot.md#同身份离场与重连)，代理切服使用 [switchServer](specs/fr-37-native-bot.md#bungeecord-代理)。
+死亡后使用 `respawn(readyMessage, timeoutMs)` 请求重生。新世界的快照、活动容器 `openWindow()`、目标交互 `interactEntityFromPayload` 与方块等待 `waitBlockChange` 见[交互状态恢复](specs/fr-37-world-recovery.md)。同身份离场使用 [reconnect](specs/fr-37-native-bot.md#同身份离场与重连)，代理切服使用 [switchServer](specs/fr-37-native-bot.md#bungeecord-代理)。
 
 集群可选 `requireAllBackends = true`，各服结果保存在 `results/cluster-场景名/后端名.properties`。各服桩完成初始化后在同目录创建 `后端名.ready`，编排等齐本轮标记才启动 Bot。就绪标记不参与判分。仅在所有本轮结果均为 PASS 时成功。见[跨服模板](../template/network.gradle.kts)和[运行方法](../template/README.md#受控离场与跨服)。
 

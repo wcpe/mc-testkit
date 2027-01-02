@@ -25,11 +25,13 @@ internal class McbotSession(
 
     private var transition: CompletableFuture<Long?>? = null
     private var allowFallback = false
+    private var awaitingRespawn = false
 
     @Synchronized
-    fun expectTransfer(allowDisconnect: Boolean = false): CompletableFuture<Long?> {
+    fun expectTransfer(allowDisconnect: Boolean = false, respawn: Boolean = false): CompletableFuture<Long?> {
         check(!ended.isDone && transition == null) { "连接已关闭或已有切换" }
         allowFallback = allowDisconnect
+        awaitingRespawn = respawn
         return CompletableFuture<Long?>().also { transition = it }
     }
 
@@ -43,13 +45,21 @@ internal class McbotSession(
         val prior = lifecycle.round
         if (round <= prior) return
         lifecycle = lifecycle.copy(round = round, state = BotEvent.Connection.State.RESPAWNED)
+        lastAction = null
         val signal = transition ?: return
         transition = null
-        if (round == prior + 1 && reason in setOf("transfer", "reconfiguration")) {
+        val expected = if (awaitingRespawn) setOf("death", "respawn") else setOf("transfer", "reconfiguration")
+        if (round == prior + 1 && reason in expected) {
             signal.complete(round)
         } else {
-            signal.completeExceptionally(IllegalStateException("目标世界没有有效切服事件"))
+            signal.completeExceptionally(IllegalStateException("新世界的出生轮次或切换原因不匹配"))
         }
+    }
+
+    /** 同一连接的旧句柄只用于诊断。结束其观察，close 不得再操作下一世界。 */
+    internal fun retire() {
+        disconnecting = true
+        ended.complete(Unit)
     }
 
     internal fun action(requestId: String, action: String, status: BotEvent.Action.Status) {

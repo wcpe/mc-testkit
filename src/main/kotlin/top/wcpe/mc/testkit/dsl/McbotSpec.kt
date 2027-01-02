@@ -251,6 +251,24 @@ class McbotSpec : Serializable {
         steps.add(McbotStep.Barrier(name, round, checkedTimeout("awaitBarrier", timeoutMs)))
     }
 
+    /** 在当前已注册频道等待指定前缀及大端实体编号。只对本轮目标执行一次主手交互。 */
+    fun interactEntityFromPayload(channel: String, prefix: ByteArray, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        require(prefix.size in 1..256) { "实体目标前缀须为 1 至 256 字节" }
+        steps.add(McbotStep.EntityTarget(validChannel(channel), prefix.copyOf(), checkedTimeout("interactEntityFromPayload", timeoutMs)))
+    }
+
+    /** 仅等待服务端新下发的方块变化，不用本地旧值补齐。 */
+    fun waitBlockChange(x: Int, y: Int, z: Int, stateId: Int, timeoutMs: Long = ACTION_TIMEOUT_MS) {
+        require(stateId >= 0) { "方块状态号须非负" }
+        steps.add(McbotStep.BlockChange(x, y, z, stateId, checkedTimeout("waitBlockChange", timeoutMs)))
+    }
+
+    /** 在服务端确认死亡后请求一次重生，等待下一轮权威位置和本轮就绪消息。 */
+    fun respawn(readyMessage: String, timeoutMs: Long = 60_000L) {
+        if (readyMessage.isBlank() || readyMessage.toByteArray().size > 1024) invalid("respawn", "必须指定重生就绪消息")
+        steps.add(McbotStep.Respawn(readyMessage, checkedTimeout("respawn", timeoutMs)))
+    }
+
     /** 等待同代次的切服事件，再从新世界的消息历史确认目标桩就绪。 */
     fun switchServer(target: String, readyMessage: String, command: String = "server $target", timeoutMs: Long = 60_000L) {
         if (!target.matches(Regex("[a-zA-Z0-9_-]{1,64}")) || readyMessage.isBlank() || readyMessage.toByteArray().size > 1024) {
@@ -320,6 +338,9 @@ internal sealed interface McbotStep : Serializable {
 
     val action: String
         get() = when (this) {
+            is EntityTarget -> "interactEntityFromPayload"
+            is BlockChange -> "waitBlockChange"
+            is Respawn -> "respawn"
             is Transfer -> "switchServer"
             is Reconnect -> "reconnect"
             is Inventory -> if (wait) "waitInventory" else "checkInventory"
@@ -340,6 +361,9 @@ internal sealed interface McbotStep : Serializable {
             is Barrier -> "awaitBarrier"
         }
 
+    class EntityTarget(val channel: String, val prefix: ByteArray, override val timeoutMs: Long) : McbotStep
+    class BlockChange(val x: Int, val y: Int, val z: Int, val stateId: Int, override val timeoutMs: Long) : McbotStep
+    class Respawn(val ready: String, override val timeoutMs: Long) : McbotStep
     class Transfer(val target: String, val command: String, val ready: String, override val timeoutMs: Long) : McbotStep
     class Reconnect(val delayMs: Long, val attempts: Int, override val timeoutMs: Long) : McbotStep
     class Inventory(val expected: McbotInventory, val wait: Boolean, override val timeoutMs: Long) : McbotStep

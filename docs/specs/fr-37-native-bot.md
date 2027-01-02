@@ -100,9 +100,11 @@ checkInventory { slot(37, 0) }
 
 玩家窗口槽号为 0 至 45，快捷栏对应 36 至 44，选中槽序号为 0 至 8。slot 和 cursor 可传非负的 itemId 约束非空物品。真实双角色例子见 [inventory-probe](../../src/test/fixtures/mcbot-inventory/build.gradle.kts)。
 
+活动容器和死亡重生使用[交互状态恢复](fr-37-world-recovery.md)中的接口。
+
 ## 同身份离场与重连
 
-在直连场景中，reconnect(delayMs = 30_500, maxAttempts = 2, timeoutMs = 120_000) 主动关闭当前连接并请求有限次重连。延迟从旧连接完成清理后开始，下一代必须重新出生并通过连接预检。这个步骤会自动在新连接上等待本场景的 E2E_READY，新连接业务就绪受独立的消息时限与场景总预算限制。旧请求和频道不会重放，需要的频道请重新注册。取消或等待超时会终止策略，登录拒绝和重试耗尽都会阻止后续步骤。
+在直连场景中，reconnect(delayMs = 30_500, maxAttempts = 2, timeoutMs = 120_000) 主动关闭当前连接并请求有限次重连。延迟从旧连接完成清理后开始，下一代必须重新出生并通过连接预检，取得本轮就绪的位置快照。这个步骤会自动在新连接上等待本场景的 E2E_READY，新连接业务就绪受独立的消息时限与场景总预算限制。旧请求和频道不会重放，需要的频道请重新注册。取消或等待超时会终止策略，登录拒绝和重试耗尽都会阻止后续步骤。
 
 使用 e2eQuitReconnectWithBot 对照两种运行时。桩使用单调时钟判断同一身份是否真正离场至少 30 秒，记录中段离线采样，拒绝过早的重进和错误身份。
 
@@ -110,7 +112,7 @@ checkInventory { slot(37, 0) }
 
 单后端声明 backend 和 via 后使用 `e2e<Key>Via<Proxy>` 入口。双后端声明 backends 和 via 后使用 `e2e<Key>Cluster`。将尖括号及其中的占位词替换成任务名对应的场景和代理。已有直连入口保留。只支持 BungeeCord 配合同平台、同版本的一个或两个 Paper 1.21.1 或 Folia 1.20.1 后端。Velocity、Waterfall、混合版本和超过两个后端在原生路径启动前拒绝。旧工程默认的 Mineflayer 路径保持原有拓扑策略。
 
-switchServer(target, readyMessage, command, timeoutMs) 默认发送 server 加目标名。代理须提供对应命令，或在 command 参数传入桩的切服命令。先登记下一轮切服，再发送命令。只接收同一代次的下一次 transfer 或 reconfiguration，重新检查连接能力后等待目标桩的专属消息。普通重生、断线或旧轮次消息不能替代到达。目标消息应包含本轮后端标识和访问序号。新世界就绪后才重建显式声明且尚未注销的频道，不重放业务命令。示例见 [BungeeCord 双后端夹具](../../src/test/fixtures/mcbot-proxy/build.gradle.kts)。
+switchServer(target, readyMessage, command, timeoutMs) 默认发送 server 加目标名。代理须提供对应命令，或在 command 参数传入桩的切服命令。先登记下一轮切服，再发送命令。只接收同一代次的下一次 transfer 或 reconfiguration，重新检查连接能力和本轮权威位置后等待目标桩的专属消息。普通重生、断线或旧轮次消息不能替代到达。目标消息应包含本轮后端标识和访问序号。新世界就绪后才重建显式声明且尚未注销的频道，不重放业务命令。示例见 [BungeeCord 双后端夹具](../../src/test/fixtures/mcbot-proxy/build.gradle.kts)。
 
 ## 逐后端判定
 

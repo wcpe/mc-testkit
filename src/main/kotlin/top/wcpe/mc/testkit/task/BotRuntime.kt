@@ -296,8 +296,11 @@ internal class NativeRuntime(
 internal fun requiredMcbotActions(steps: List<McbotStep>): Set<String> =
     steps.flatMapTo(linkedSetOf()) {
         when (it) {
-            is McbotStep.Transfer -> listOf("command", "reconnect", WAIT_MESSAGE)
-            is McbotStep.Reconnect -> listOf("reconnect")
+            is McbotStep.Transfer -> listOf("command", "reconnect", WAIT_MESSAGE, "state")
+            is McbotStep.EntityTarget -> listOf("register_channel", "interact_entity")
+            is McbotStep.BlockChange -> listOf("telemetry:block_change")
+            is McbotStep.Respawn -> listOf("respawn", WAIT_MESSAGE, "state")
+            is McbotStep.Reconnect -> listOf("reconnect", "state")
             is McbotStep.Inventory -> listOf("inventory")
             is McbotStep.Wait -> listOf(WAIT_MESSAGE)
             is McbotStep.SwitchItem -> listOf("switch_item")

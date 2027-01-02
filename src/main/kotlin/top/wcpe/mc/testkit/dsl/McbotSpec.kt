@@ -17,9 +17,18 @@ enum class McbotMessageKind(internal val wire: String) {
     ACTION_BAR("action_bar"),
 }
 
+/** 原生角色的故障策略。只有明确标为可隔离的角色可以在故障后让同伴继续。 */
+enum class McbotFailurePolicy {
+    FAIL_FAST,
+    ISOLATE,
+}
+
 /** 直连场景的原生机器人声明。只存放可序列化数据，任务执行时才接触进程。 */
 @McTestkitDsl
 class McbotSpec : Serializable {
+    /** 仅隔离已交付连接的局部故障，不改变屏障参与者、场景时限或服务端判据。 */
+    var failurePolicy: McbotFailurePolicy = McbotFailurePolicy.FAIL_FAST
+
     /** 固定版本用于下载和本地覆盖校验。 */
     var version: String = "v0.37.0"
 

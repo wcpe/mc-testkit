@@ -16,9 +16,13 @@ internal class ScenarioBarrier(
     private val expected = participants.toSet()
     private val generations = mutableMapOf<String, Long>()
     private val arrived = mutableSetOf<String>()
+
+    @Volatile
     private var round = 1L
     private var gate = CompletableFuture<Unit>()
     private var failure: Throwable? = null
+
+    fun completed(requiredRound: Long) = round > requiredRound
 
     /** 在首次出生后绑定。代次只在同一角色内有意义。 */
     @Synchronized
@@ -103,6 +107,9 @@ internal class ScenarioBarrierRegistry(specs: List<BarrierSpec>) {
     fun await(name: String, id: String, generation: Long, round: Long, timeoutMs: Long) {
         barriers.getValue(name).await(id, generation, round, timeoutMs)
     }
+
+    // 连接回调在 IPC 锁内运行，只读已完成的轮次，不等待屏障，也不缩减参与者。
+    fun completed(name: String, round: Long) = barriers.getValue(name).completed(round)
 
     fun cancelAll() {
         barriers.values.forEach { it.fail(CancellationException("场景已取消")) }

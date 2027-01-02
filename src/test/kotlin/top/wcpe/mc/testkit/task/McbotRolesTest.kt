@@ -4,7 +4,9 @@ import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Timeout
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotFrame
 import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotPeer
+import top.wcpe.mc.testkit.bot.mcbot.ipc.McbotResources
 import top.wcpe.mc.testkit.bot.mcbot.ipc.awaitSuccess
+import top.wcpe.mc.testkit.dsl.McbotFailurePolicy
 import top.wcpe.mc.testkit.dsl.McbotSpec
 import top.wcpe.mc.testkit.dsl.ScenarioSpec
 import java.util.concurrent.ExecutionException
@@ -24,10 +26,13 @@ class McbotRolesTest {
         barrier("meet") { participants("left", "right") }
     }
 
-    private fun McbotPeer.runPair(block: McbotSpec.(String) -> Unit): FutureTask<Unit> {
+    private fun McbotPeer.runPair(
+        log: (String) -> Unit = {},
+        block: McbotSpec.(String) -> Unit,
+    ): FutureTask<Unit> {
         negotiate()
         val roles = listOf("left", "right").map { id -> NativeRole(id, id, McbotSpec().apply { block(id) }) }
-        return start { McbotRoles(this, scenario.name, 25565, 763, scenario.barriers, 10) {}.run(roles) }
+        return start { McbotRoles(this, scenario.name, 25565, 763, scenario.barriers, 10, info = log).run(roles) }
     }
 
     private fun McbotPeer.pair(cmd: String): List<McbotFrame> {
@@ -40,9 +45,13 @@ class McbotRolesTest {
     }
 
     private fun McbotPeer.connectBoth(): Map<String, Any?> {
+        fun capabilities(body: String) = body
+            .replace("\"categories\":[", "\"categories\":[\"position_correction\",")
+            .replace("\"events\":[", "\"events\":[\"telemetry\",")
+
         for (query in pair("capabilities")) {
             assertFalse("barrier" in query["required_actions"].toString())
-            send("""{"event":"capabilities","request_id":"${query["request_id"]}","ipc_version":1,"game_protocol":763,"capabilities":${McbotPeer.CAPABILITIES}}""")
+            send("""{"event":"capabilities","request_id":"${query["request_id"]}","ipc_version":1,"game_protocol":763,"capabilities":${capabilities(McbotPeer.CAPABILITIES)}}""")
         }
         val keys = pair("spawn").associate { it["id"] as String to it["request_id"] }
         for ((id, key) in keys) {
@@ -51,7 +60,7 @@ class McbotRolesTest {
         }
         for (query in pair("capabilities")) {
             val identity = """"id":"${query["id"]}","generation":1,"request_id":"${query["request_id"]}""""
-            send("""{"event":"capabilities",$identity,"ipc_version":1,"game_protocol":763,"capabilities":${McbotPeer.CONNECTION}}""")
+            send("""{"event":"capabilities",$identity,"ipc_version":1,"game_protocol":763,"capabilities":${capabilities(McbotPeer.CONNECTION)}}""")
         }
         return keys
     }
@@ -182,6 +191,237 @@ class McbotRolesTest {
             assertFalse(it.isAlive)
         }
         peer.verifyNoExtraActions()
+    }
+
+    @Test
+    @DisplayName("已满足屏障的可隔离角色断线只终止本代等待，存活角色继续动作且隔离记录无原文")
+    fun isolatesOneDisconnect() = McbotPeer().use { peer ->
+        val log = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val call = peer.runPair(log::add) { id ->
+            if (id == "left") failurePolicy = McbotFailurePolicy.ISOLATE
+            awaitBarrier("meet")
+            waitMessage("continue")
+            switchItem(4)
+            disconnectAfterMs = 0
+        }
+        val keys = peer.connectBoth()
+        peer.streamReply("subscribe")
+        val waits = peer.pair("wait_message").associateBy { it["id"] }
+        peer.send("""{"event":"disconnected","id":"left","generation":1,"request_id":"${keys["left"]}","reason":"sentinel"}""")
+        peer.finishAction(waits.getValue("right"), ""","message":{"cursor":1,"spawn_round":1,"kind":"system","literal":true,"text":"continue"}""")
+        val action = peer.request("switch_item")
+        assertEquals("right", action["id"])
+        assertEquals(McbotResources(1, 1, 1), peer.client.resourceCounts())
+        peer.finishAction(action)
+        val end = peer.request("unsubscribe")
+        peer.send("""{"event":"unsubscribed","id":"right","generation":1,"request_id":"${end["request_id"]}","category":"message","subscription_id":"${end["subscription_id"]}"}""")
+        assertEquals("right", peer.request("disconnect")["id"])
+        peer.send("""{"event":"disconnected","id":"right","generation":1,"request_id":"${keys["right"]}"}""")
+        call.awaitSuccess()
+        assertEquals(McbotResources(0, 0, 0), peer.client.resourceCounts())
+        assertEquals(1, log.count { "left 已隔离 generation=1 reason=DISCONNECTED" in it })
+        assertFalse(log.any { "sentinel" in it })
+    }
+
+    @Test
+    @DisplayName("可隔离角色仍须完成所有已声明屏障，不能扣减参与者放行同伴")
+    fun preservesUnfinishedBarrier() = McbotPeer().use { peer ->
+        val call = peer.runPair { id ->
+            if (id == "left") failurePolicy = McbotFailurePolicy.ISOLATE
+            awaitBarrier("meet")
+            if (id == "left") command("hold")
+            awaitBarrier("meet")
+            switchItem(3)
+        }
+        val keys = peer.connectBoth()
+        peer.request("command")
+        peer.send("""{"event":"disconnected","generation":1,"id":"left","request_id":"${keys["left"]}"}""")
+        val cause = assertFailsWith<ExecutionException> { call.awaitSuccess() }
+        assertTrue("角色 left 意外断开" in cause.stackTraceToString())
+        peer.verifyNoExtraActions()
+    }
+
+    @Test
+    @DisplayName("已交付角色的动作执行失败可以隔离，协议错误和超时仍中止全场")
+    fun onlyIsolatesLocalActionFailure() {
+        for (code in listOf("ACTION_EXECUTION_FAILED", "ACTION_TIMEOUT", "ipc_invalid_field")) {
+            McbotPeer().use { peer ->
+                val log = java.util.concurrent.CopyOnWriteArrayList<String>()
+                val call = peer.runPair(log::add) { id ->
+                    if (id == "left") failurePolicy = McbotFailurePolicy.ISOLATE
+                    command("sentinel")
+                }
+                val keys = peer.connectBoth()
+                val frames = peer.pair("command").associateBy { it["id"] }
+                val request = frames.getValue("left")["request_id"]
+                peer.send("""{"event":"action_error","id":"left","generation":1,"request_id":"$request","error_code":"$code","error":"sentinel"}""")
+                if (code == "ACTION_EXECUTION_FAILED") {
+                    assertEquals("left", peer.request("disconnect")["id"])
+                    peer.send("""{"event":"disconnected","id":"left","generation":1,"request_id":"${keys["left"]}"}""")
+                    peer.finishAction(frames.getValue("right"))
+                    call.awaitSuccess()
+                    assertTrue(log.single().endsWith("reason=$code"))
+                } else {
+                    val error = assertFailsWith<ExecutionException> { call.awaitSuccess() }
+                    assertTrue(code in error.stackTraceToString())
+                    assertEquals("right", peer.request("cancel")["id"])
+                }
+                assertFalse(log.any { "sentinel" in it })
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("一个角色遥测等待中掉线，同伴仍能收到本代校正并结束订阅")
+    fun deliversTelemetryToSurvivor() = McbotPeer().use { peer ->
+        val call = peer.runPair { id ->
+            if (id == "left") failurePolicy = McbotFailurePolicy.ISOLATE
+            waitPositionCorrection(2_000)
+            switchItem(3)
+        }
+        val keys = peer.connectBoth()
+        val streams = peer.pair("subscribe").associateBy { it["id"] }
+        for ((id, frame) in streams) {
+            val fields = """"id":"$id","generation":1,"request_id":"${frame["request_id"]}""""
+            peer.send("""{"event":"subscribed",$fields,"category":"position_correction","subscription_id":"${frame["subscription_id"]}"}""")
+        }
+        peer.send("""{"event":"disconnected","id":"left","generation":1,"request_id":"${keys["left"]}"}""")
+        val subscription = streams.getValue("right")["subscription_id"]
+        val fields = """"id":"right","generation":1,"category":"position_correction","subscription_id":"$subscription""""
+        // 旧轮次缺少姿态。如果被错误路由，解码会中止共享进程。
+        peer.send("""{"event":"telemetry",$fields,"spawn_round":2}""")
+        peer.send("""{"event":"telemetry",$fields,"spawn_round":1,"position":{"x":0.5,"y":70.0,"z":0.5,"yaw":0.0,"pitch":0.0}}""")
+        val action = peer.request("switch_item")
+        assertEquals("right", action["id"])
+        peer.finishAction(action)
+        val end = peer.request("unsubscribe")
+        peer.send("""{"event":"unsubscribed",$fields,"request_id":"${end["request_id"]}"}""")
+        call.awaitSuccess()
+        assertEquals(McbotResources(1, 0, 0), peer.client.resourceCounts())
+    }
+
+    @Test
+    @DisplayName("退订期间掉线不能覆盖已收到的超时或协议错误")
+    fun preservesFailureBeforeLateDisconnect() {
+        for (code in listOf("ACTION_TIMEOUT", "ipc_invalid_field")) {
+            McbotPeer().use { peer ->
+                val call = peer.runPair { id ->
+                    if (id == "left") {
+                        failurePolicy = McbotFailurePolicy.ISOLATE
+                        waitReady()
+                    }
+                }
+                val keys = peer.connectBoth()
+                val sub = peer.request("subscribe")
+                val fields = """"id":"left","generation":1,"request_id":"${sub["request_id"]}""""
+                peer.send("""{"event":"subscribed",$fields,"category":"message","subscription_id":"${sub["subscription_id"]}"}""")
+                val wait = peer.request("wait_message")
+                peer.send("""{"event":"action_error","id":"left","generation":1,"request_id":"${wait["request_id"]}","error_code":"$code"}""")
+                peer.request("unsubscribe")
+                peer.send("""{"event":"disconnected","id":"left","generation":1,"request_id":"${keys["left"]}"}""")
+                val error = assertFailsWith<ExecutionException> { call.awaitSuccess() }
+                assertTrue(code in error.stackTraceToString())
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("隔离局部故障不能掩盖退订协议错误")
+    fun preservesCleanupFailure() = McbotPeer().use { peer ->
+        val call = peer.runPair { id ->
+            if (id == "left") {
+                failurePolicy = McbotFailurePolicy.ISOLATE
+                waitReady()
+            }
+        }
+        peer.connectBoth()
+        val sub = peer.request("subscribe")
+        val fields = """"id":"left","generation":1,"request_id":"${sub["request_id"]}""""
+        peer.send("""{"event":"subscribed",$fields,"category":"message","subscription_id":"${sub["subscription_id"]}"}""")
+        val wait = peer.request("wait_message")
+        peer.send("""{"event":"action_error","id":"left","generation":1,"request_id":"${wait["request_id"]}","error_code":"ACTION_EXECUTION_FAILED"}""")
+        val end = peer.request("unsubscribe")
+        peer.send("""{"event":"protocol_error","id":"left","generation":1,"request_id":"${end["request_id"]}","error_code":"ipc_invalid_field"}""")
+        val error = assertFailsWith<ExecutionException> { call.awaitSuccess() }
+        assertTrue("ipc_invalid_field" in error.stackTraceToString())
+    }
+
+    @Test
+    @DisplayName("共享进程失败时等候离场结果，文件迟到、始终缺失或探测异常都不能覆盖原始错误")
+    fun preservesOriginalFailureDuringReportGrace() {
+        val original = IllegalStateException("操作失败")
+        var checks = 0
+        val error = assertFailsWith<IllegalStateException> {
+            withRoleFailureGrace({ ++checks >= 2 }, { throw original })
+        }
+        assertTrue(error === original)
+        assertEquals(2, checks)
+        val missing = assertFailsWith<IllegalStateException> {
+            withRoleFailureGrace({ false }, { throw original }, graceMs = 10)
+        }
+        assertTrue(missing === original)
+        val cleanup = assertFailsWith<IllegalStateException> {
+            withRoleFailureGrace({ error("检查结果失败") }, { throw original })
+        }
+        assertTrue(cleanup === original)
+        assertEquals(1, original.suppressed.size)
+        withRoleFailureGrace({ error("成功时不应等待") }, {})
+    }
+
+    @Test
+    @DisplayName("角色允许隔离也不能吞掉场景超时，两个在途动作在同一期限被取消")
+    fun deadlineCancelsBoth() = McbotPeer().use { peer ->
+        peer.negotiate()
+        val roles = listOf("left", "right").map { id ->
+            NativeRole(
+                id,
+                id,
+                McbotSpec().apply {
+                    if (id == "left") failurePolicy = McbotFailurePolicy.ISOLATE
+                    switchItem(3, timeoutMs = 30_000)
+                },
+            )
+        }
+        val call = peer.start { McbotRoles(this, "timeout", 25565, 763, emptyList(), 2) {}.run(roles) }
+        peer.connectBoth()
+        val sent = peer.pair("switch_item").associate { it["id"] to it["request_id"] }
+        val failure = assertFailsWith<ExecutionException> { call.get(5, TimeUnit.SECONDS) }
+        assertTrue(generateSequence(failure.cause) { it.cause }.any { it is java.util.concurrent.TimeoutException })
+        assertEquals(sent, peer.pair("cancel").associate { it["id"] to it["target_request_id"] })
+        assertEquals(McbotResources(2, 0, 0), peer.client.resourceCounts())
+        peer.client.close()
+        assertEquals(McbotResources(0, 0, 0), peer.client.resourceCounts())
+    }
+
+    @Test
+    @DisplayName("共享管道结束时所有角色停止，清空等待、订阅和会话，即使单角色允许隔离")
+    fun eofStopsAllRoles() = McbotPeer().use { peer ->
+        val call = peer.runPair { id ->
+            if (id == "left") failurePolicy = McbotFailurePolicy.ISOLATE
+            waitReady()
+        }
+        peer.connectBoth()
+        peer.streamReply("subscribe")
+        peer.pair("wait_message")
+        assertEquals(McbotResources(2, 2, 2), peer.client.resourceCounts())
+        peer.events.close()
+        val error = assertFailsWith<ExecutionException> { call.awaitSuccess() }
+        assertTrue("标准输出已结束" in error.stackTraceToString())
+        assertEquals(McbotResources(0, 0, 0), peer.client.resourceCounts())
+    }
+
+    @Test
+    @DisplayName("不能将全部原生角色标为可隔离，副本也不能绕过该约束")
+    fun requiresMandatoryRole() {
+        val declaration = ScenarioSpec("party").apply {
+            bot("worker") {
+                username = "Worker"
+                count = 2
+                mcbot { failurePolicy = McbotFailurePolicy.ISOLATE }
+            }
+        }
+        val failure = assertFailsWith<IllegalArgumentException> { BotRuntime.select(declaration, "1.20.1", true) }
+        assertTrue("不可隔离" in failure.message.orEmpty())
     }
 
     private fun McbotPeer.verifyNoExtraActions() {

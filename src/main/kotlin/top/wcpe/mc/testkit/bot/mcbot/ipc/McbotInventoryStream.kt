@@ -15,7 +15,7 @@ internal class McbotInventoryStream(
     override val category = "inventory"
     private val wake = ArrayBlockingQueue<Unit>(1)
 
-    @Volatile private var closed = false
+    @Volatile private var failure: IllegalStateException? = null
 
     @Volatile private var revision = -1L
 
@@ -24,32 +24,35 @@ internal class McbotInventoryStream(
             event["category"] == category && ("spawn_round" !in event || event["spawn_round"] == round)
 
     override fun receive(event: McbotFrame) {
-        if (closed || !matches(event)) return
+        if (failure != null || !matches(event)) return
         val inventory = event["inventory"] as? Map<*, *> ?: return
         val next = inventory["revision"] as? Long ?: return
         if (next <= revision) return
         revision = next
-        if (inventory["kind"] == "reset") closed = true
+        if (inventory["kind"] == "reset") return close()
         wake.offer(Unit)
     }
 
-    fun close() {
-        closed = true
+    fun close() = close(IllegalStateException("背包订阅已失效"))
+
+    override fun close(cause: IllegalStateException) {
+        if (failure != null) return
+        failure = cause
         wake.offer(Unit)
     }
 
     fun current(snapshot: InventorySnapshot): Boolean {
-        check(!closed) { "背包订阅已失效" }
+        failure?.let { throw it }
         return snapshot.revision >= revision
     }
 
     /** 收到变更或到达补查间隔时才需要重读。总时限先到时，调用方直接退订。 */
     fun awaitChange(remainingNanos: Long): Boolean {
-        check(!closed) { "背包订阅已失效" }
+        failure?.let { throw it }
         // 保留不足一毫秒的尾数，避免提前唤醒并在退订前多发一次查询。
         val interval = TimeUnit.MILLISECONDS.toNanos(500L)
         val changed = wake.poll(minOf(remainingNanos, interval), TimeUnit.NANOSECONDS)
-        check(!closed) { "背包订阅已失效" }
+        failure?.let { throw it }
         return changed != null || remainingNanos > interval
     }
 }

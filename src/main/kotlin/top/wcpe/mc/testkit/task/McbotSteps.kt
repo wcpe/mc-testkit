@@ -71,6 +71,7 @@ internal class McbotSteps(
         try {
             actions.forEachIndexed { index, step ->
                 atStep(id, index) {
+                    payloadStreams.values.forEach { it.checkOverflow() }
                     // 取游标与随后发出的动作共用一个步骤时限，不能复用动作前的旧回复。
                     var limit = step.timeoutMs
                     if (stream != null && step !is McbotStep.Wait && step !is McbotStep.Barrier && followedByMessage(index)) {
@@ -155,13 +156,13 @@ internal class McbotSteps(
             // 一个注销失败不能跳过其余订阅的释放。中断或预算耗尽时由外层断开会话。
             var cleanupFailure: Exception? = null
             fun cleanup(action: () -> Unit) {
-                if (Thread.currentThread().isInterrupted) return
+                if (Thread.currentThread().isInterrupted || session.ended.isDone) return
                 try {
                     action()
                 } catch (e: Exception) {
                     if (e is InterruptedException) Thread.currentThread().interrupt()
                     val prior = failure ?: cleanupFailure
-                    if (prior == null) cleanupFailure = e else prior.addSuppressed(e)
+                    if (prior == null) cleanupFailure = e else if (prior !== e) prior.addSuppressed(e)
                 }
             }
             if (stream != null) {

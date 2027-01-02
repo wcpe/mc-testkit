@@ -945,6 +945,7 @@ object McTestkitTasks {
                         } else {
                             emptyMap()
                         },
+                        sharedMcbot = native?.sharedProcess == true,
                         onBackendReady = if (hasPostReadyDrivers || native != null) {
                             {
                                 if (hasPostReadyDrivers) {
@@ -1178,6 +1179,7 @@ object McTestkitTasks {
                         scenario.name,
                         scenario.resultTimeoutSeconds,
                         mavenSources,
+                        sharedMcbot = native?.sharedProcess == true,
                         onBackendReady = native?.let { controller ->
                             {
                                 awaitPortOpen(ctx, proxy.port, "代理 ${proxy.name}")
@@ -3204,6 +3206,7 @@ object McTestkitTasks {
         resultTimeoutSeconds: Long,
         sources: MavenCoordinateSources = MavenCoordinateSources.EMPTY,
         stopTaskName: String? = McTestkitTaskNames.STOP_PROCESSES,
+        sharedMcbot: Boolean = false,
         onBackendReady: (() -> Unit)? = null,
         recordEnv: Map<String, String> = emptyMap(),
         commandSenders: List<String> = emptyList(),
@@ -3244,7 +3247,12 @@ object McTestkitTasks {
             // 判据与集群路径就绪门同源（awaitPortOpen）：端口迟迟不开等满上限即中文失败收尾。
             if (onBackendReady != null) {
                 awaitPortOpen(ctx, backend.port, "后端 ${backend.name}", process = process)
-                onBackendReady()
+                if (sharedMcbot) {
+                    val report = File(resultFilePath)
+                    withRoleFailureGrace({ report.isFile || !tracker.isServerAlive() }, onBackendReady)
+                } else {
+                    onBackendReady()
+                }
             }
             // 等被测后端跑完：以「桩写出结果文件」为权威完成信号（结果文件是真源，见 verify/），
             // 而非死等 JVM 退出——真实后端的依赖（数据源 / Redis 连接池等非守护线程）常使 JVM 在

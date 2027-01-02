@@ -30,7 +30,7 @@ internal class McbotPayloads(
     override fun receive(event: McbotFrame) {
         if (!matches(event) || failure != null) return
         if ((event["dropped"] as? Long ?: 0L) > 0) {
-            close("订阅发生丢帧")
+            overflow("订阅发生丢帧")
             return
         }
         val encoded = event["data_base64"] as? String
@@ -47,13 +47,23 @@ internal class McbotPayloads(
         if (data.size > MAX_INBOUND || Base64.getEncoder().encodeToString(data) != encoded) {
             close("数据超限或编码不规范")
         } else if (!queue.offer(McbotPayload(channel, data))) {
-            close("接收队列已满")
+            overflow("接收队列已满")
         }
     }
 
-    fun close(reason: String) {
+    private fun overflow(reason: String) {
+        close(McbotRoleFailure("PAYLOAD_OVERFLOW", "mcbot 插件消息$reason"))
+    }
+
+    fun checkOverflow() {
+        (failure as? McbotRoleFailure)?.let { throw it }
+    }
+
+    fun close(reason: String) = close(IllegalStateException("mcbot 插件消息$reason"))
+
+    override fun close(cause: IllegalStateException) {
         if (failure != null) return
-        failure = IllegalStateException("mcbot 插件消息$reason")
+        failure = cause
         queue.clear()
         queue.offer(terminal)
     }
@@ -86,6 +96,9 @@ internal interface McbotStream {
     val category: String
     fun matches(event: McbotFrame): Boolean
     fun receive(event: McbotFrame)
+
+    /** 仅有本地等待队列的订阅需要唤醒消费者。远端等待通过在途请求结束。 */
+    fun close(cause: IllegalStateException) = Unit
 }
 
 internal class McbotPayload(

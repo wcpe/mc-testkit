@@ -134,8 +134,21 @@ private val errorCodes = setOf(
 private val McbotFrame.errorCode: String?
     get() = (this["error_code"] as? String)?.takeIf { it in errorCodes }
 
+/** 只有明确归属于单个连接的错误才有资格按角色隔离，不透传对端错误正文。 */
+internal class McbotRoleFailure(val code: String, message: String) : IllegalStateException(message) {
+    companion object {
+        fun disconnected() = McbotRoleFailure("DISCONNECTED", "mcbot disconnected，连接已断开")
+    }
+}
+
 internal fun McbotFrame.failure(operation: String): IllegalStateException =
     IllegalStateException("mcbot $operation 失败" + (errorCode?.let { " ($it)" } ?: ""))
+
+/** 只对请求号、身份和连接代次均已核实的动作回执分类。 */
+internal fun McbotFrame.actionFailure(operation: String): IllegalStateException = when (val code = errorCode) {
+    "ACTION_CONNECTION_ENDED", "ACTION_EXECUTION_FAILED" -> McbotRoleFailure(code, "mcbot $operation 失败 ($code)")
+    else -> failure(operation)
+}
 
 /** 仅连接交付前的明确临时失败可由编排器在首次入服预算内重试。 */
 internal class McbotConnectException(val errorCode: String?, val retryable: Boolean) :

@@ -137,10 +137,12 @@ class McbotPayloadTest {
         }
         val loss = McbotPayloads("player", 2, 3, "listener", "demo:reply")
         loss.receive(frame + ("dropped" to 1L))
-        assertFailsWith<IllegalStateException> { loss.await(100, "demo:reply") }
+        assertEquals("PAYLOAD_OVERFLOW", assertFailsWith<McbotRoleFailure> { loss.await(100, "demo:reply") }.code)
         val overflow = McbotPayloads("player", 2, 3, "listener", "demo:reply")
         repeat(33) { overflow.receive(frame) }
-        assertFailsWith<IllegalStateException> { overflow.await(100, "demo:reply") }
+        assertEquals("PAYLOAD_OVERFLOW", assertFailsWith<McbotRoleFailure> { overflow.await(100, "demo:reply") }.code)
+        overflow.close("已取消")
+        assertFailsWith<McbotRoleFailure> { overflow.checkOverflow() }
         val max = ByteArray(1 shl 20) { -1 }
         val valid = McbotPayloads("player", 2, 3, "listener", "demo:reply")
         valid.receive(frame + ("data_base64" to java.util.Base64.getEncoder().encodeToString(max)))
